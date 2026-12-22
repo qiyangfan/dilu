@@ -1,0 +1,381 @@
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::ToolDefinition;
+use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
+use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
+
+pub struct BashTool {
+    executable: PathBuf,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl BashTool {
+    pub fn new(executable: impl Into<PathBuf>, environment: Vec<(OsString, OsString)>) -> Self {
+        Self {
+            executable: executable.into(),
+            environment,
+        }
+    }
+}
+
+impl NativePlugin for BashTool {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "bash",
+            permissions: &[PluginPermission::CommandExecution],
+        }
+    }
+
+    fn capability(&self) -> PluginCapability<'_> {
+        PluginCapability::Tool(self)
+    }
+}
+
+impl Tool for BashTool {
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description: "Run an explicitly authorized Bash command in the selected workspace."
+                .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Bash command text"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Foreground timeout; an exceeded command moves to the background task table (default 60)"}
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+        const POLL_INTERVAL: Duration = Duration::from_millis(100);
+        let command_text = input
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+        let timeout_seconds = match input.get("timeout_seconds") {
+            None => DEFAULT_TIMEOUT_SECONDS,
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| (1..=600).contains(seconds))
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
+        };
+        let action = ToolAction::RunCommand {
+            command: command_text.to_owned(),
+            workspace: context.workspace_path().to_path_buf(),
+        };
+
+        context.run_authorized(&action, || {
+            let mut command = Command::new(&self.executable);
+            command
+                .args(["--noprofile", "--norc", "-c", command_text])
+                .current_dir(context.workspace_path())
+                .env_clear();
+            for (name, value) in &self.environment {
+                if !is_sensitive_environment_name(name) {
+                    command.env(name, value);
+                }
+            }
+            // spawn + 轮询 try_wait：超时不杀进程，转交后台任务表继续跑
+            let mut child = command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|_| ToolError::new(ToolErrorKind::CommandUnavailable))?;
+            let started = Instant::now();
+            loop {
+                if let Some(status) = child
+                    .try_wait()
+                    .map_err(|_| ToolError::new(ToolErrorKind::Io))?
+                {
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    if let Some(mut pipe) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = pipe.read_to_end(&mut stdout);
+                    }
+                    if let Some(mut pipe) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = pipe.read_to_end(&mut stderr);
+                    }
+                    return Ok(json!({
+                        "exit_code": status.code(),
+                        "stdout": String::from_utf8_lossy(&stdout),
+                        "stderr": String::from_utf8_lossy(&stderr)
+                    }));
+                }
+                if started.elapsed() >= Duration::from_secs(timeout_seconds) {
+                    return match context.background_tasks() {
+                        Some(table) => {
+                            let task_id = table.insert(command_text.to_owned(), child)?;
+                            Ok(json!({
+                                "backgrounded": true,
+                                "task_id": task_id,
+                                "timeout_seconds": timeout_seconds
+                            }))
+                        }
+                        None => Err(ToolError::new(ToolErrorKind::CommandTimeout)),
+                    };
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        })
+    }
+}
+
+fn is_sensitive_environment_name(name: &OsStr) -> bool {
+    name.to_string_lossy()
+        .to_ascii_uppercase()
+        .split('_')
+        .any(|part| matches!(part, "KEY" | "SECRET" | "TOKEN"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+
+    use crate::tools::{
+        AuthorizationDecision, BashTool, Tool, ToolAction, ToolAuthorizer, ToolContext,
+        ToolErrorKind,
+    };
+
+    struct TempDirectory(PathBuf);
+
+    impl TempDirectory {
+        fn new() -> io::Result<Self> {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "dilu-bash-tools-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct WorkspaceAuthorizer(PathBuf);
+
+    impl ToolAuthorizer for WorkspaceAuthorizer {
+        fn authorize(&self, action: &ToolAction) -> AuthorizationDecision {
+            match action {
+                ToolAction::RunCommand { workspace, .. } if workspace == &self.0 => {
+                    AuthorizationDecision::Allowed
+                }
+                _ => AuthorizationDecision::Denied,
+            }
+        }
+    }
+
+    struct DenyAll;
+
+    impl ToolAuthorizer for DenyAll {
+        fn authorize(&self, _: &ToolAction) -> AuthorizationDecision {
+            AuthorizationDecision::Denied
+        }
+    }
+
+    fn bash_tool() -> BashTool {
+        BashTool::new(
+            PathBuf::from("/bin/bash"),
+            vec![
+                (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+                (
+                    OsString::from("OPENAI_API_KEY"),
+                    OsString::from("should-not-reach-shell"),
+                ),
+                (OsString::from("service_secret"), OsString::from("hidden")),
+                (OsString::from("MCP_ACCESS_TOKEN"), OsString::from("hidden")),
+            ],
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_authorized_command_in_workspace_with_clean_environment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let tool = bash_tool();
+
+        let result = tool.execute(
+            &json!({
+                "command": "printf '%s|%s|%s|%s' \"$PWD\" \"${OPENAI_API_KEY-unset}\" \"${service_secret-unset}\" \"${MCP_ACCESS_TOKEN-unset}\"; printf 'failure' >&2; exit 7"
+            }),
+            &context,
+        )?;
+
+        assert_eq!(result["exit_code"], json!(7));
+        let canonical_workspace = std::fs::canonicalize(&workspace_path)?;
+        assert_eq!(
+            result["stdout"],
+            json!(format!(
+                "{}|unset|unset|unset",
+                canonical_workspace.display()
+            ))
+        );
+        assert_eq!(result["stderr"], json!("failure"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_command_does_not_start_a_process() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = DenyAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let tool = bash_tool();
+
+        let result = tool.execute(&json!({"command": "printf started > marker"}), &context);
+
+        assert!(matches!(
+            result,
+            Err(error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+        assert!(!workspace_path.join("marker").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_moves_command_to_background_without_killing_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let table = crate::tools::background::BackgroundTaskTable::new();
+        let context =
+            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+        let tool = bash_tool();
+
+        let result = tool.execute(
+            &json!({"command": "sleep 2; printf done > marker", "timeout_seconds": 1}),
+            &context,
+        )?;
+
+        assert_eq!(result["backgrounded"], json!(true));
+        let task_id = result["task_id"].as_u64().ok_or("missing task id")?;
+        let status = table.status(task_id).ok_or("task not recorded")?;
+        assert!(status["running"].as_bool().ok_or("missing running flag")?);
+        // 后台任务不被杀：等它自然退出并写出标记文件
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let status = table.status(task_id).ok_or("task disappeared")?;
+        assert_eq!(status["exit_code"], json!(0));
+        assert!(workspace_path.join("marker").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_status_lists_and_reports_by_id() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let table = crate::tools::background::BackgroundTaskTable::new();
+        let context =
+            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+        let tool = bash_tool();
+
+        let first = tool.execute(
+            &json!({"command": "sleep 2; echo one", "timeout_seconds": 1}),
+            &context,
+        )?;
+        let first_id = first["task_id"].as_u64().ok_or("missing id")?;
+        let second = tool.execute(
+            &json!({"command": "sleep 2; echo two", "timeout_seconds": 1}),
+            &context,
+        )?;
+        let second_id = second["task_id"].as_u64().ok_or("missing id")?;
+
+        let listing = table.list();
+        assert_eq!(listing.as_array().map(Vec::len), Some(2));
+
+        // 等后台任务自然退出后查单个任务，验证输出被收进状态里
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let single = table.status(first_id).ok_or("first missing")?;
+        assert!(single["stdout"].as_str().is_some_and(|s| s.contains("one")));
+        assert!(table.status(second_id).is_some());
+        assert!(table.status(9999).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_without_table_returns_typed_error() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let tool = bash_tool();
+
+        let result = tool.execute(
+            &json!({"command": "sleep 2", "timeout_seconds": 1}),
+            &context,
+        );
+
+        assert!(matches!(
+            result,
+            Err(error) if error.kind == ToolErrorKind::CommandTimeout
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_tool_is_read_only_and_denies_bash() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer =
+            crate::tools::ApplicationAuthorizer::new(crate::tools::PermissionTier::ReadOnly);
+        let table = crate::tools::background::BackgroundTaskTable::new();
+        let context =
+            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+
+        let bash_result = bash_tool().execute(&json!({"command": "echo no"}), &context);
+        assert!(matches!(
+            bash_result,
+            Err(error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+
+        let status_tool = crate::tools::background::BackgroundStatusTool::new();
+        let listing = status_tool.execute(&json!({}), &context)?;
+        assert_eq!(listing.as_array().map(Vec::len), Some(0));
+        Ok(())
+    }
+}

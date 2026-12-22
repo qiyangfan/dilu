@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/dilu", "crates/dilu-core", "crates/dilu-providers", "crates/dilu-session"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+cap-std = "=4.0.3"
+crossterm = "=0.29.0"
+dilu-core = { version = "0.0.0", path = "crates/dilu-core" }
+dilu-providers = { version = "0.0.0", path = "crates/dilu-providers" }
+dilu-session = { version = "0.0.0", path = "crates/dilu-session" }
+native-tls = "0.2"
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "=0.11.3"
+tree-sitter = "=0.25.10"
+tree-sitter-language = "=0.1.9"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
+ureq = { version = "=2.12.1", default-features = false, features = ["json", "native-tls"] }
+
+[workspace.lints.rust]
+# unsafe 不全局禁用——沙箱 FFI（Landlock/seccomp/Seatbelt）必需（ADR-0005）；
+# 但必须逐块 SAFETY 注释、集中封装在沙箱模块，新增 unsafe 面先立 ADR（宪法 Article 9）。
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# unwrap/expect 一律拒绝：harness 持有用户密钥与会话，panic 路径必须显式设计。
+# 测试代码在 crate 内用 cfg_attr(test, allow(...)) 放行（GATES.md 阈值台账）。
+unwrap_used = "deny"
+expect_used = "deny"

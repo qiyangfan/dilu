@@ -1,0 +1,121 @@
+mod support;
+
+use dilu_core::{Message, ModelRequest, Provider, Role, TokenUsage, ToolCall, ToolDefinition};
+use serde_json::{Value, json};
+
+use dilu_providers::OpenAiResponsesProvider;
+
+#[test]
+fn responses_preserves_text_tools_usage_and_function_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]},{"type":"function_call","call_id":"call-current","name":"read_file","arguments":"{\"path\":\"Cargo.toml\"}"}],"usage":{"input_tokens":13,"output_tokens":5}}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: vec![
+            Message {
+                role: Role::System,
+                content: "Be concise".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::User,
+                content: "Read the Cargo file".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-old".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({"path":"Cargo.toml"}),
+                    provider_metadata: None,
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Tool,
+                content: "[package]".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call-old".to_owned()),
+            },
+        ],
+        tools: vec![ToolDefinition {
+            name: "read_file".to_owned(),
+            description: "Read a workspace file".to_owned(),
+            input_schema: json!({"type":"object"}),
+        }],
+        max_output_tokens: Some(256),
+        temperature: None,
+    };
+
+    let response = provider.complete(&request)?;
+    assert_eq!(response.text, "done");
+    assert_eq!(response.tool_calls.len(), 1);
+    assert_eq!(response.tool_calls[0].id, "call-current");
+    assert_eq!(
+        response.tool_calls[0].arguments,
+        json!({"path":"Cargo.toml"})
+    );
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 13,
+            output_tokens: 5
+        })
+    );
+
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    assert!(
+        raw_request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer test-key")
+    );
+    let body = raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?;
+    let body: Value = serde_json::from_str(body)?;
+    assert_eq!(body["instructions"], "Be concise");
+    assert_eq!(body["input"][1]["type"], "function_call");
+    assert_eq!(body["input"][2]["type"], "function_call_output");
+    assert_eq!(body["tools"][0]["name"], "read_file");
+    assert_eq!(body["max_output_tokens"], 256);
+    Ok(())
+}
+
+#[test]
+fn responses_http_error_keeps_status_without_response_or_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once("401 Unauthorized", "test-key")?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+
+    let error = match provider.complete(&request) {
+        Err(error) => error,
+        Ok(_) => return Err("expected provider HTTP error".into()),
+    };
+    assert_eq!(error.kind, dilu_core::ProviderErrorKind::HttpStatus);
+    assert_eq!(error.status, Some(401));
+    assert!(!error.to_string().contains("test-key"));
+    worker.join().map_err(|_| "mock server panicked")??;
+    Ok(())
+}
+
+#[test]
+fn missing_openai_responses_key_is_rejected() {
+    let result = OpenAiResponsesProvider::with_endpoint("http://127.0.0.1:1/", "");
+    assert!(matches!(
+        result,
+        Err(error) if error.kind == dilu_core::ProviderErrorKind::MissingCredential
+    ));
+}

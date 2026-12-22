@@ -1,0 +1,30 @@
+# 的卢 ADR 索引
+
+| 编号 | 决策 | 状态 |
+| --- | --- | --- |
+| [0001](0001-rust-single-binary.md) | 核心用 Rust，单仓多 crate，发布单二进制 | 已接受（2026-12-22） |
+| [0002](0002-license-and-contribution.md) | Apache-2.0 + CLA 先行 + M0–M1 只收 issue | 已接受（2026-12-22） |
+| [0003](0003-compat-agents-standard.md) | `.agents` 开放标准一等公民；`.claude` 只读兼容 opt-in | 已接受（2026-12-22） |
+| [0004](0004-own-provider-layer.md) | 四协议模型直连层自研 | 已接受（2026-12-22） |
+| [0005](0005-sandbox-foundation.md) | 安全 P0 底座搬 sandbox-runtime；Linux 默认 Landlock+seccomp；Windows 简版 | 已接受（2026-12-22） |
+| [0006](0006-mcp-bet-and-hedges.md) | 押 MCP：rmcp 薄封装 + 版本钉死 + ACP 预留 | 已接受（2026-12-22） |
+| [0007](0007-context-compression-pipeline.md) | 上下文压缩五层渐进管道，无损优先 | 已接受（2026-12-22） |
+| [0008](0008-memory-flat-files.md) | 记忆走扁平文件，不上向量库/知识图 | 已接受（2026-12-22） |
+| [0009](0009-m0-crate-boundaries.md) | M0 workspace 初始 crate 边界 | 已接受（2026-12-22） |
+| [0010](0010-provider-http-transport.md) | provider 使用 ureq 作为同步 HTTP 传输层 | 已取代（ADR-0011） |
+| [0011](0011-provider-system-tls.md) | provider 使用操作系统 TLS 与证书库 | 已取代（ADR-0012） |
+| [0012](0012-provider-ureq-v2.md) | provider 使用 ureq 2 与系统 TLS | 已接受（2026-12-22） |
+| [0013](0013-tool-filesystem-capabilities.md) | 文件工具用目录能力约束路径、用 SHA-256 校验编辑锚点 | 已接受（2026-12-22） |
+| [0014](0014-editing-navigation-stack.md) | 编辑与导航三层栈：锚点 / AST / LSP opt-in 增强 | 已接受（2026-12-22） |
+| [0015](0015-code-mode-sandbox.md) | code mode 批量调用沙箱提前到 M1：QuickJS + tool_search | 已接受（2026-12-22） |
+| [0016](0016-extension-ladder.md) | native 级万物皆插件：统一插件内核 + 扩展阶梯（内核/能力两分） | 已接受（2026-12-22） |
+| [0017](0017-steering-and-timetravel.md) | 运行控制面与会话时间旅行：排队/插入/打断/btw/回溯分三批 | 已接受（2026-12-22） |
+| [0018](0018-background-tasks.md) | 后台任务域：bash/子代理后台运行、打断隔离、完成回调走事件总线 | 已接受（2026-12-22） |
+| [0019](0019-search-layering.md) | 搜索分层：引擎搬运（ripgrep）、形化层自研、结构搜索走符号索引 | 已接受（2026-12-22） |
+
+约定：
+
+- 只增不删；被取代的决策标 `Superseded by ADR-xxxx`，保留原文。
+- 每条 ADR 写清被否决的备选与翻转触发条件；没有翻转条件的决策视为偏好，不入 ADR。
+- 论证依据在立项报告与三份技术附录的，ADR 引用章节，不复制论证。
+- 本目录只收单仓决策；跨仓决策在 longzhong 聚合层 `docs/adr/`。

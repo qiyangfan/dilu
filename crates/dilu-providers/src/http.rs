@@ -1,0 +1,263 @@
+use std::io::Read;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dilu_core::{ProviderError, ProviderErrorKind};
+use serde_json::Value;
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn validate_loopback_endpoint(endpoint: &str) -> Result<(), ProviderError> {
+    let invalid_endpoint = || ProviderError::new(ProviderErrorKind::InvalidEndpoint, None);
+    let Some((scheme, remainder)) = endpoint.split_once("://") else {
+        return Err(invalid_endpoint());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(invalid_endpoint());
+    }
+
+    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid_endpoint());
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return Err(invalid_endpoint());
+        };
+        if !suffix.is_empty() && !suffix.starts_with(':') {
+            return Err(invalid_endpoint());
+        }
+        host
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if loopback {
+        Ok(())
+    } else {
+        Err(invalid_endpoint())
+    }
+}
+
+pub(crate) struct ProviderHttpClient {
+    agent: ureq::Agent,
+}
+
+impl ProviderHttpClient {
+    pub(crate) fn new() -> Result<Self, ProviderError> {
+        Self::with_timeout(Duration::from_secs(60))
+    }
+
+    fn with_timeout(timeout: Duration) -> Result<Self, ProviderError> {
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .redirects(0)
+            .tls_connector(Arc::new(connector))
+            .build();
+
+        Ok(Self { agent })
+    }
+
+    pub(crate) fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+    ) -> Result<Value, ProviderError> {
+        let mut request = self.agent.post(url);
+        for (name, value) in headers {
+            request = request.set(name, value);
+        }
+
+        let response = match request.send_json(body) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(status, _)) => {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::HttpStatus,
+                    Some(status),
+                ));
+            }
+            Err(_) => return Err(ProviderError::new(ProviderErrorKind::Transport, None)),
+        };
+
+        let status = response.status();
+        if !(200..300).contains(&status) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::HttpStatus,
+                Some(status),
+            ));
+        }
+
+        let mut body = Vec::new();
+        let mut reader = response.into_reader().take((MAX_RESPONSE_BYTES + 1) as u64);
+        reader
+            .read_to_end(&mut body)
+            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?;
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::new(
+                ProviderErrorKind::ResponseTooLarge,
+                Some(status),
+            ));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| ProviderError::new(ProviderErrorKind::InvalidResponse, Some(status)))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use dilu_core::ProviderErrorKind;
+    use serde_json::{Value, json};
+
+    use super::{MAX_RESPONSE_BYTES, ProviderHttpClient};
+
+    fn serve_once(status: &str, headers: &str, body: &str) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = body.to_owned();
+        let status = status.to_owned();
+        let headers = headers.to_owned();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        (format!("http://{address}/"), worker)
+    }
+
+    fn read_request(stream: &mut TcpStream) {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut content_length = 0;
+
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).unwrap();
+    }
+
+    fn client(timeout: Duration) -> ProviderHttpClient {
+        ProviderHttpClient::with_timeout(timeout).unwrap()
+    }
+
+    #[test]
+    fn post_json_returns_valid_response() {
+        let (url, worker) = serve_once("200 OK", "", r#"{"ok":true}"#);
+
+        let response = client(Duration::from_secs(1))
+            .post_json(&url, &[], &json!({"input": "hello"}))
+            .unwrap();
+
+        assert_eq!(response, json!({"ok": true}));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn http_error_does_not_include_response_or_credential() {
+        let secret = "secret-value";
+        let auth = format!("Bearer {secret}");
+        let (url, worker) = serve_once("401 Unauthorized", "", secret);
+
+        let error = client(Duration::from_secs(1))
+            .post_json(
+                &url,
+                &[("Authorization", auth.as_str())],
+                &json!({"input": "hello"}),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProviderErrorKind::HttpStatus);
+        assert_eq!(error.status, Some(401));
+        assert!(!error.to_string().contains(secret));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_json_has_a_typed_error() {
+        let (url, worker) = serve_once("200 OK", "", "not-json");
+
+        let error = client(Duration::from_secs(1))
+            .post_json(&url, &[], &json!({"input": "hello"}))
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProviderErrorKind::InvalidResponse);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_is_returned_without_following_it() {
+        let (url, worker) = serve_once("302 Found", "Location: http://127.0.0.1:9/\r\n", "");
+
+        let error = client(Duration::from_secs(1))
+            .post_json(&url, &[], &json!({"input": "hello"}))
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProviderErrorKind::HttpStatus);
+        assert_eq!(error.status, Some(302));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_response_has_a_typed_error() {
+        let body = "x".repeat(MAX_RESPONSE_BYTES + 1);
+        let (url, worker) = serve_once("200 OK", "", &body);
+
+        let error = client(Duration::from_secs(1))
+            .post_json(&url, &[], &json!({"input": "hello"}))
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProviderErrorKind::ResponseTooLarge);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_response_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            thread::sleep(Duration::from_millis(200));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+
+        let error = client(Duration::from_millis(50))
+            .post_json(&format!("http://{address}/"), &[], &Value::Null)
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProviderErrorKind::Transport);
+        worker.join().unwrap();
+    }
+}

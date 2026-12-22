@@ -1,0 +1,43 @@
+# 的卢 (dilu)
+
+> 的卢马跃檀溪——坐骑驮人过河，harness 驮着模型干活。
+
+**模型中立、安全优先、配置驱动**的开源 AI coding agent harness，核心用 Rust，发布形态是「一个原生可执行文件」的终端工具。
+
+**状态**：立项完成，M0（可用核心）未开始。立项与调研文档见 [docs/](docs/)。
+
+## 三立场
+
+1. **模型中立**：不绑任何模型厂商。Anthropic / OpenAI / Gemini / 本地模型四类协议直连，自带密钥，你的模型随便换，harness 不换。
+2. **安全优先**：系统级沙箱（三平台）、分级审批、决策审计、密钥路径隔离，从第一天是一等公民。安全模型诚实明写，不藏着掖着。
+3. **配置驱动**：提示词、工具定义、审批策略、技能全部是数据文件，改动即时生效、可审计、可回滚。
+
+## 路线
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | 可用核心：四协议直连、五件套工具、树形会话、基础压缩、TUI | 未开始 |
+| M1 | 行业底线配置 12 条补齐（MCP、技能标准、子代理、hooks 等） | 未开始 |
+| M2 | 三支柱立住：沙箱三平台、出口代理、哈希信任、审计流 | 未开始 |
+| M3 | 生态与放大（服务器化、界面插件、记忆系统）——按用户增长启动 | 未开始 |
+
+阶段判据与排序详见 [docs/ROADMAP.md](docs/ROADMAP.md)（只设闸门不设日期）。
+
+## 治理
+
+| 文档 | 内容 |
+|---|---|
+| [CONSTITUTION.md](CONSTITUTION.md) | 宪法：不可协商红线（三立场、安全、数据、诚实、工程纪律） |
+| [docs/NORTH-STAR.md](docs/NORTH-STAR.md) | 北极星：定位、验收判尺、明确不做 |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | 路线图：里程碑闸门、非目标、风险 |
+| [docs/adr/README.md](docs/adr/README.md) | ADR 索引：已拍板决策与翻转条件 |
+| [GATES.md](GATES.md) | 门禁总表：命令、负向验收、阈值台账 |
+| [AGENTS.md](AGENTS.md) | AI/协作者工作契约 |
+| [openspec/AGENTS.md](openspec/AGENTS.md) | 规格驱动流程（spec-driven） |
+| [.github/SECURITY.md](.github/SECURITY.md) | 安全漏洞报告与安全模型披露 |
+
+## 许可与贡献
+
+- 许可：[Apache-2.0](LICENSE)。
+- 当前阶段（M0–M1）只收 issue，暂不接受代码贡献；开放贡献前会先公布 CLA（ADR-0002）。
+- 安全漏洞：见 [.github/SECURITY.md](.github/SECURITY.md)，不要开公开 issue。

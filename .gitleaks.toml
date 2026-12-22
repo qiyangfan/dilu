@@ -1,0 +1,10 @@
+# gitleaks 配置——pre-commit 与 CI（security.yml 全历史扫描）共用同源。
+[extend]
+useDefault = true
+
+# 本地构建产物里的测试夹具二进制会误中私钥规则（如 pem_rfc7468 的 rmeta），
+# 与 .gitignore 的 /target/ 同源排除。
+[allowlist]
+paths = [
+  '''(^|/)target/''',
+]

@@ -1,0 +1,18 @@
+[package]
+name = "dilu"
+version = "0.0.0"
+description = "的卢：模型中立、安全优先、配置驱动的 AI coding agent harness"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crossterm.workspace = true
+dilu-core.workspace = true
+dilu-providers.workspace = true
+dilu-session.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true

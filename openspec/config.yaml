@@ -1,0 +1,47 @@
+schema: spec-driven
+
+context: |
+  的卢（dilu）——模型中立、安全优先、配置驱动的开源 AI coding agent harness。
+  核心 Rust（workspace，发布单二进制）；个人项目起步但有产品雄心，不按玩具标准跑。
+  状态：立项完成，M0 未开始；crate 划分（core/session/auth/providers/mcp/server/
+  tui/cli/prompts）待 M0 启动 ADR 定稿。
+  三立场（CONSTITUTION.md 为准，偏离须 ADR）：
+  - 模型中立：四协议直连（Anthropic / OpenAI Chat / OpenAI Responses / Gemini）+ 本地模型，
+    能力对等是验收项（ADR-0004）
+  - 安全优先：OS 沙箱 / 出口代理 / 密钥隔离 / 审计从第一天是一等公民（ADR-0005）
+  - 配置驱动：提示词/工具/审批策略/技能是数据文件，改动即时生效，可打印最终合成树
+  关键红线（全文见 CONSTITUTION.md）：
+  - 会话原始记录永不删（append-only）；旧格式永远能读；对外接口带版本化迁移链
+  - 密钥永不托管；KEY/SECRET/TOKEN 环境变量默认不透传；权限状态单一事实源
+  - 自主任务带预算熔断；子代理委托深度封顶、权限只减不增
+  - 门禁即法律：make check 全绿 = 完成的唯一标准
+  文档/注释/提交信息一律中文；日志与 CLI 用户可见文本英文。
+  立项依据：docs/立项报告-agent-harness.md 与三份技术附录；决策记录：docs/adr/。
+
+rules:
+  proposal:
+    - 每份提案必须包含"不做清单"（Non-goals）
+    - 提案须引用受影响的 ADR 编号
+    - 禁止顺手扩大范围：一个 change 一个车道
+    - 新能力提案必须声明其扩展缝：native 插件契约或数据文件配置面（ADR-0016）
+  tasks:
+    - 任务粒度控制在两小时以内
+    - 安全边界/权限判定/协议适配/会话存储与迁移/压缩任务必须测试先行：
+      先写失败测试再实现（宪法 Article 9）
+    - 涉及自主行为的任务必须包含预算熔断与审计事件的验收项
+  specs:
+    - Requirement 用 SHALL/SHOULD；Scenario 用 GIVEN/WHEN/THEN
+    - spec 只写行为，不绑定实现（不出现框架名/库名）；实现选择属于 ADR
+    - 涉及会话格式与对外接口的 Requirement 必须声明版本化迁移语义
+    - 涉及权限/安全边界的 Requirement 必须同时给放行与拒绝两个 Scenario
+      （安全规则两面用例，liannu 纪律）
+
+operations:
+  apply:
+    guidance:
+      - 完成后必须验证：make check 全绿
+      - 行为变化附手工冒烟记录；安全相关改动附负向用例（红过一次）证据
+  archive:
+    guidance:
+      - 归档前核对 spec deltas 已 sync 进 specs/，涉及 ADR 须已更新
+      - 排序勾稽回写 docs/ROADMAP.md（siku 纪律：归档后勾稽）
