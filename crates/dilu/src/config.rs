@@ -459,22 +459,15 @@ pub struct McpConnectFailure {
 }
 
 fn approved_shell_environment(variables: &HashMap<String, String>) -> Vec<(OsString, OsString)> {
-    const ALLOWED: &[&str] = &[
-        "PATH",
-        "HOME",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "LANG",
-        "LC_ALL",
-        "SYSTEMROOT",
-    ];
-
-    variables
-        .iter()
-        .filter(|(name, _)| ALLOWED.contains(&name.to_ascii_uppercase().as_str()))
-        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-        .collect()
+    // 白名单单源在 dilu-core（SHELL_ENV_ALLOWLIST），bash 与 hooks 同单（secret-path-hygiene）。
+    dilu_core::hooks::shell_environment_from(
+        variables
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone())),
+    )
+    .into_iter()
+    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+    .collect()
 }
 
 fn non_empty<'a>(variables: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {

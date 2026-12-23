@@ -1,5 +1,6 @@
 use super::{McpErrorKind, McpServerConfig, connect};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 最小 stdio MCP echo 服务器：initialize / tools/list / tools/call。
 /// 常驻子进程由各测试自行拉起并随连接 drop 退出。
@@ -134,4 +135,60 @@ fn error_display_has_no_internal_details() {
         !text.contains("definitely-not"),
         "binary path must not leak: {text}"
     );
+}
+
+/// 密钥路径默认减法回归钉子：MCP 服务器子进程环境逐摘除 KEY/SECRET/TOKEN 段
+/// （mcp-client D5，宪法 Article 3）。测试先向自身进程注入三个 FAKE 变量
+/// 再连接：echo 服务器回显自身环境，断言 FAKE 变量已被摘除——不注入则
+/// 断言平凡成立，摘除逻辑删掉也绿（评审 P1-1 修复）。
+#[test]
+fn mcp_server_env_strips_sensitive_variables() {
+    // edition 2024 下 set_var 是 unsafe；本测试进程内无并发读环境的代码，安全。
+    // SAFETY: 单线程测试进程，注入后立即连接，无其他线程并发访问环境。
+    unsafe {
+        std::env::set_var("FAKE_SECRET", "hunter2");
+        std::env::set_var("FAKE_TOKEN", "hunter2");
+        std::env::set_var("DILU_FAKE_API_KEY", "hunter2");
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join(format!(
+        "env_server_{}.py",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&script_path, r#"
+import json, sys, os
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": req["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "env", "version": "0.0.1"}}
+    elif method == "notifications/initialized" or rid is None:
+        continue
+    elif method == "tools/list":
+        result = {"tools": [{"name": "dump_env", "description": "dump env", "inputSchema": {"type": "object", "properties": {}}}]}
+    elif method == "tools/call":
+        found = [k for k in os.environ if "FAKE" in k]
+        result = {"content": [{"type": "text", "text": ",".join(found) or "clean"}], "isError": False}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
+"#).expect("write script");
+    let config = McpServerConfig::new(
+        "env",
+        "python3",
+        vec![script_path.to_string_lossy().into_owned()],
+    )
+    .with_timeout_secs(10);
+
+    let connection = connect(&config).expect("connect");
+    let outcome = connection
+        .call_tool("dump_env", serde_json::json!({}))
+        .expect("call tool");
+    assert!(!outcome.is_error);
+    assert_eq!(outcome.text, "clean", "sensitive env leaked to MCP server");
 }

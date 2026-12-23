@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::ToolDefinition;
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
+use crate::tools::file::is_credential_like_path;
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 pub struct SearchFilesTool;
@@ -106,6 +107,10 @@ fn search_file(
     query: &str,
     matches: &mut Vec<Value>,
 ) -> Result<(), ToolError> {
+    // 密钥路径默认减法：凭据形态文件既不读也不报（宪法 Article 3）。
+    if is_credential_like_path(relative_path) {
+        return Ok(());
+    }
     let mut file = directory
         .open(name)
         .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
@@ -253,6 +258,29 @@ mod tests {
             result,
             Err(error) if error.kind == ToolErrorKind::InvalidInput
         ));
+        Ok(())
+    }
+
+    /// 密钥路径默认减法：搜索遍历跳过凭据形态文件——既不读也不出现在结果，
+    /// 普通文件照常命中（secret-path-hygiene，宪法 Article 3）。
+    #[test]
+    fn search_skips_credential_files() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join(".env"), "API_KEY = needle-secret")?;
+        std::fs::write(workspace_path.join("server.pem"), "needle-in-pem")?;
+        std::fs::write(workspace_path.join("id_rsa"), "needle-in-key")?;
+        std::fs::write(workspace_path.join("notes.md"), "needle here")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
+
+        let text = result.to_string();
+        assert!(text.contains("notes.md"), "ordinary match missing: {text}");
+        assert!(
+            !text.contains(".env") && !text.contains("server.pem") && !text.contains("id_rsa"),
+            "credential files must not appear: {text}"
+        );
         Ok(())
     }
 }

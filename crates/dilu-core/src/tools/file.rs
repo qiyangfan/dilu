@@ -49,6 +49,9 @@ impl Tool for ReadFileTool {
         let action = ToolAction::ReadFile { path: path.clone() };
 
         context.run_authorized(&action, || {
+            if is_credential_like_path(&path) {
+                context.emit_credential_denial(&action);
+            }
             let content = read_file(context.workspace(), &path)?;
             Ok(json!({
                 "content": content,
@@ -171,6 +174,9 @@ impl Tool for EditFileTool {
         let action = ToolAction::EditFile { path: path.clone() };
 
         context.run_authorized(&action, || {
+            if is_credential_like_path(&path) {
+                context.emit_credential_denial(&action);
+            }
             let content = read_file(context.workspace(), &path)?;
             let updated = replace_line(&content, line, expected_hash, replacement)?;
             context.validate_syntax(&path, &updated)?;
@@ -186,6 +192,57 @@ fn input_path(input: &Value) -> Result<PathBuf, ToolError> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))
+}
+
+/// 凭据形态文件名单（secret-path-hygiene，宪法 Article 3：默认减法只增不减）。
+/// 纯路径形态判定，不触文件系统、不做内容嗅探——读了就已泄露，宁可错拦。
+/// 大小写不敏感（macOS/Windows 文件系统不区分大小写）。
+pub(crate) fn is_credential_like_path(path: &Path) -> bool {
+    let components: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| c.as_os_str())
+        .collect();
+    let Some(name) = components.last() else {
+        return false;
+    };
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    let is_credential_name = lower == ".env"
+        || lower == ".netrc"
+        || lower == "id_rsa"
+        || lower == "id_ed25519"
+        || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || (lower == "credentials"
+            && components.len() >= 2
+            && components[components.len() - 2]
+                .to_str()
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(".aws")));
+    if is_credential_name {
+        return true;
+    }
+    // 逐段扫描：凭据形态文件藏在子目录里（如 config/.env）同样拦。
+    components
+        .iter()
+        .filter_map(|component| component.to_str())
+        .any(|component| {
+            let component = component.to_ascii_lowercase();
+            component == ".env"
+                || component == ".netrc"
+                || component == "id_rsa"
+                || component == "id_ed25519"
+                || component.starts_with(".env.")
+                || component.starts_with("id_rsa.")
+                || component.starts_with("id_ed25519.")
+                || component.ends_with(".pem")
+                || component.ends_with(".key")
+        })
 }
 
 /// 保留目录：`.dilu/memory` 只能经记忆三工具读写（行数守护 / .bak / 白名单），
@@ -209,6 +266,14 @@ fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
 }
 
 fn read_file(workspace: &Dir, path: &Path) -> Result<String, ToolError> {
+    if is_credential_like_path(path) {
+        return Err(
+            ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                "credential-like file is not readable: {}",
+                path.display()
+            )),
+        );
+    }
     let mut file = workspace
         .open(path)
         .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
@@ -689,6 +754,38 @@ mod tests {
         )?;
 
         assert_eq!(result, json!({"bytes_written": 26}));
+        Ok(())
+    }
+
+    /// 密钥路径默认拒读：.env 读请求类型化拒绝，文件字节不进对话
+    /// （secret-path-hygiene，宪法 Article 3）。
+    #[test]
+    fn read_file_rejects_env_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join(".env"), "API_KEY=super-secret")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        let result = ReadFileTool.execute(&json!({"path": ".env"}), &context);
+        assert!(
+            matches!(
+                result,
+                Err(ref error) if error.kind == ToolErrorKind::InvalidInput
+            ),
+            "credential file must be rejected: {result:?}"
+        );
+        // 子目录同名同样拦（config/.env）。
+        std::fs::create_dir(workspace_path.join("config"))?;
+        std::fs::write(workspace_path.join("config").join(".env"), "API_KEY=x")?;
+        let nested = ReadFileTool.execute(&json!({"path": "config/.env"}), &context);
+        assert!(matches!(nested, Err(error) if error.kind == ToolErrorKind::InvalidInput));
+        // 普通文件不受名单误伤。
+        std::fs::write(workspace_path.join("keymap.rs"), "fn main() {}")?;
+        let ordinary = ReadFileTool.execute(&json!({"path": "keymap.rs"}), &context);
+        assert!(
+            ordinary.is_ok(),
+            "ordinary file must stay readable: {ordinary:?}"
+        );
         Ok(())
     }
 }

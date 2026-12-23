@@ -423,6 +423,22 @@ impl<'a> ToolContext<'a> {
             "application_tier",
         ));
     }
+
+    /// 凭据拒读的审计补记（secret-path-hygiene）：拦截发生在授权之后的
+    /// operation 内，授权层已记 allowed，此处以 source=credential_policy
+    /// 补一条 denied，审计叙事才与实际结果一致（宪法 Article 8）。
+    pub fn emit_credential_denial(&self, action: &ToolAction) {
+        let Some(bus) = self.event_bus.as_ref() else {
+            return;
+        };
+        let (action_name, target_digest) = audit_action_fields(action);
+        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+            action_name,
+            target_digest,
+            "denied",
+            "credential_policy",
+        ));
+    }
 }
 
 pub trait Tool: NativePlugin + Send + Sync {
@@ -689,6 +705,59 @@ mod tests {
             )]
         );
         std::fs::remove_dir_all(&ws3).ok();
+    }
+
+    /// 凭据拒读补记 denied（secret-path-hygiene）：授权层记 allowed 后，
+    /// 凭据拦截以 source=credential_policy 补一条 denied，审计叙事与
+    /// 实际结果一致（proposal 验收口径：审计流可见 denied 决策）。
+    #[test]
+    fn credential_denial_emits_denied_decision_with_policy_source() {
+        use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+
+        struct DecisionCapture(std::sync::Arc<Mutex<Vec<(String, String, String)>>>);
+        impl EventSubscriber for DecisionCapture {
+            fn on_event(&self, event: &LifecycleEvent) {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).push((
+                    event.kind.as_str().to_owned(),
+                    event.decision.unwrap_or("").to_owned(),
+                    event.decision_source.unwrap_or("").to_owned(),
+                ));
+            }
+        }
+
+        static NEXT_WS4: AtomicU64 = AtomicU64::new(0);
+        let ws = std::env::temp_dir().join(format!(
+            "dilu-cred-audit-test-{}-{}",
+            std::process::id(),
+            NEXT_WS4.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&ws).unwrap();
+
+        let mut bus = EventBus::new();
+        let decisions = std::sync::Arc::new(Mutex::new(Vec::new()));
+        bus.subscribe(Box::new(DecisionCapture(decisions.clone())));
+
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
+        let context = ToolContext::build(ws.clone(), &authorizer)
+            .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
+            .finish()
+            .unwrap();
+
+        let action = ToolAction::ReadFile {
+            path: ".env".into(),
+        };
+        context.emit_credential_denial(&action);
+
+        let rows = decisions.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            rows,
+            vec![(
+                "authorization_decision".to_owned(),
+                "denied".to_owned(),
+                "credential_policy".to_owned()
+            )]
+        );
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     /// 无总线（默认构造）时发射点零行为：授权照常工作、无 panic。

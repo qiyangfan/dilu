@@ -23,6 +23,37 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// deny 退出码（Claude Code hooks 协议口径：2 = 拦截）。
 pub const HOOK_DENY_EXIT_CODE: i32 = 2;
 
+/// hook / shell 子进程环境白名单（密钥路径默认减法，宪法 Article 3）。
+/// 单源：dilu config.rs 引用本单构建 bash 环境；hook 子进程 env_clear 后仅注入本单。
+pub const SHELL_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+];
+
+/// 从给定环境变量集合中挑出白名单内的键值对（大小写不敏感）。
+pub fn shell_environment_from(
+    variables: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    variables
+        .filter(|(name, _)| {
+            SHELL_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(name))
+        })
+        .collect()
+}
+
+/// 从当前进程环境取白名单键值对（hook 子进程用）。
+fn shell_environment() -> Vec<(String, String)> {
+    shell_environment_from(std::env::vars())
+}
+
 /// 单条 hook 配置。`command` 是 argv 数组，直接 exec，不走 shell 拼接
 /// （CVE-2026-25725 教训：字符串命令是注入面）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +286,10 @@ fn run_hook_process(command: &[String], payload: &Value) -> HookOutcome {
     };
     let mut child = match Command::new(program)
         .args(args)
+        // 密钥路径默认减法（宪法 Article 3）：hook 子进程环境 env_clear +
+        // 白名单注入，不透传 KEY/SECRET/TOKEN；hook 输入走 stdin payload。
+        .env_clear()
+        .envs(shell_environment())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -689,6 +724,37 @@ mod tests {
         let payload = json!({"event": "session_start"});
         let outcome = run_hook_process(&["/usr/bin/true".to_owned()], &payload);
         assert_eq!(outcome, HookOutcome::Allowed);
+        Ok(())
+    }
+
+    /// 密钥路径默认减法：hook 子进程环境 env_clear + 白名单——即便调用方环境
+    /// 带密钥形变量也不可见，白名单 PATH 可用（secret-path-hygiene，宪法 Article 3）。
+    /// 注：测试断言「无 DILU_FAKE_API_KEY」在变量根本未设时同样成立，为让
+    /// 红阶段真正红，本测试需以 `DILU_FAKE_API_KEY=x cargo test` 运行一次；
+    /// CI 常规跑下仍验证 PATH 存活与 env_clear 不因变量缺失退化。
+    #[cfg(unix)]
+    #[test]
+    fn hook_process_strips_sensitive_env() -> std::io::Result<()> {
+        let root = TempWorkspace::new()?;
+        let sink = root.path().join("env.txt");
+        let script = root.path().join("dump.sh");
+        let sink_display = sink.display().to_string();
+        std::fs::write(&script, format!("#!/bin/sh\nenv > \"{sink_display}\"\n"))?;
+        make_executable(&script);
+
+        let event = LifecycleEvent::pre_tool_use("bash", None);
+        let outcome = run_hook_process(&[script.to_string_lossy().into_owned()], &event.to_json());
+        assert_eq!(outcome, HookOutcome::Allowed);
+
+        let dumped = std::fs::read_to_string(&sink)?;
+        assert!(
+            !dumped.contains("DILU_FAKE_API_KEY"),
+            "sensitive env leaked to hook: {dumped}"
+        );
+        assert!(
+            dumped.contains("PATH="),
+            "allowlisted PATH must survive: {dumped}"
+        );
         Ok(())
     }
 }
