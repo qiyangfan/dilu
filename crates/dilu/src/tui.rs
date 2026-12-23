@@ -63,6 +63,11 @@ pub trait ConversationBackend: Send + 'static {
         None
     }
 
+    /// 审批问答桥（approval-engine）：启动时探测一次；None = 后端不开审批门。
+    fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {
+        None
+    }
+
     /// btw 旁路提问（btw-side-channel）：独立上下文一问一答；默认不支持。
     fn ask_btw(&mut self, _question: String) -> Result<String, String> {
         Err("btw is not supported by this backend.".to_string())
@@ -123,17 +128,21 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let initial_interrupt = backend.interrupt_handle();
     let session_actions = backend.supports_session_actions();
     let injection_queue = backend.pending_injections();
+    // 审批问答桥（approval-engine）：启动时探测一次；Some = 门开着，UI 要接循环。
+    let approval_channel = backend.approval_channel();
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
     let mut app = AppState {
         interrupt_handle: initial_interrupt,
         session_actions: session_actions.then_some(SessionActions),
         injection_queue,
+        pending_approval: None,
         ..AppState::default()
     };
 
     loop {
         terminal.draw(|frame| render(frame, &app))?;
         drain_backend_results(&mut app, &result_receiver, &command_sender);
+        drain_approval_requests(&mut app, approval_channel.as_ref());
         if app.should_quit {
             break;
         }
@@ -141,7 +150,20 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            handle_key(&mut app, key, &command_sender);
+            // 审批键位（approval-engine 3.3）：y / n / Esc 即刻回发结局；
+            // worker 在 prompt() 里阻塞等答案，UI 不卡。待审批时先于
+            // handle_key 消费，避免 y/n 被当普通输入压进输入框（双消费）。
+            if let Some(channel) = approval_channel.as_ref()
+                && app.pending_approval.is_some()
+                && matches!(
+                    key.code,
+                    KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Esc
+                )
+            {
+                handle_approval_key(&mut app, key, channel);
+            } else {
+                handle_key(&mut app, key, &command_sender);
+            }
         }
     }
 
@@ -610,6 +632,8 @@ struct AppState {
     session_actions: Option<SessionActions>,
     /// 运行中注入队列句柄（None = 后端不支持，busy 提交走回合后投递）。
     injection_queue: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
+    /// 待审批文案（approval-engine）：Some 时 y/n/Esc 即答；轮询自审批通道。
+    pending_approval: Option<String>,
 }
 
 impl Default for AppState {
@@ -626,7 +650,64 @@ impl Default for AppState {
             status: "Ready.".to_string(),
             session_actions: None,
             injection_queue: None,
+            pending_approval: None,
         }
+    }
+}
+
+/// 非阻塞拉取审批请求（approval-engine）：文案上屏并置待答态。
+fn drain_approval_requests(app: &mut AppState, channel: Option<&crate::runtime::ApprovalChannel>) {
+    let Some(channel) = channel else {
+        return;
+    };
+    while app.pending_approval.is_none()
+        && let Some(text) = channel.try_recv_request()
+    {
+        app.pending_approval = Some(text);
+        app.messages.push(UiMessage {
+            role: MessageRole::System,
+            content: "Approval needed: approve? [y]es / [n]o".to_string(),
+        });
+        app.status = "Approval needed (y/n).".to_string();
+    }
+}
+
+/// 审批键位（approval-engine 3.3）：有请求在等时 y/n/Esc 即答；无请求不拦键。
+fn handle_approval_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    channel: &crate::runtime::ApprovalChannel,
+) {
+    if app.pending_approval.is_none() {
+        return;
+    }
+    let outcome = match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            Some(dilu_core::approval::PromptOutcome::Approved)
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            Some(dilu_core::approval::PromptOutcome::Declined)
+        }
+        _ => None,
+    };
+    if let Some(outcome) = outcome {
+        let approved = matches!(outcome, dilu_core::approval::PromptOutcome::Approved);
+        channel.reply(outcome);
+        if let Some(text) = app.pending_approval.take() {
+            app.messages.push(UiMessage {
+                role: MessageRole::System,
+                content: format!(
+                    "Approval {} : {}",
+                    if approved { "granted" } else { "denied" },
+                    text
+                ),
+            });
+        }
+        app.status = if app.busy {
+            "Working...".to_string()
+        } else {
+            "Ready.".to_string()
+        };
     }
 }
 

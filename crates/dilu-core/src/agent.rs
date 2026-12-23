@@ -137,6 +137,13 @@ pub struct AgentLoop<'a> {
     pending_injections: Option<Arc<Mutex<std::collections::VecDeque<String>>>>,
     /// Provider 可见工具面（code-mode 渐进披露；默认全量）。
     visible_tools: VisibleTools,
+    /// 审批拦截器（approval-engine）：Some 时执行类动作经其收紧；None = 缝关闭。
+    approval_interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
+    /// Ask 升级的用户询问网关；None = Ask 直接拒绝（fail closed）。
+    approval_gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
+    /// 共享授权缓存代（approval-cache 场景 3）：plugin_manager 停用/启用插件时
+    /// 调 invalidate_all，让已批准动作立即重新询问；None = 缓存不接进程内失效。
+    approval_cache: Option<Arc<crate::approval::ApprovalCacheState>>,
 }
 
 impl<'a> AgentLoop<'a> {
@@ -169,7 +176,39 @@ impl<'a> AgentLoop<'a> {
             event_bus: Arc::new(crate::events::EventBus::new()),
             pending_injections: None,
             visible_tools: VisibleTools::All,
+            approval_interceptor: None,
+            approval_gateway: None,
+            approval_cache: None,
         }
+    }
+
+    /// 审批拦截器与询问网关（approval-engine）：None = 缝关闭（off 模式）。
+    pub fn with_approval_opt(
+        mut self,
+        interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
+        gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
+    ) -> Self {
+        self.approval_interceptor = interceptor;
+        self.approval_gateway = gateway;
+        self
+    }
+
+    /// 接共享授权缓存代：plugin_manager 停用插件时据此失效进程内批准。
+    pub fn with_approval_cache(mut self, cache: Arc<crate::approval::ApprovalCacheState>) -> Self {
+        self.approval_cache = Some(cache);
+        self
+    }
+
+    /// 插件管理缝的拒绝审计补记（与 tools.rs 同口径）：source=approval_interceptor；
+    /// ManagePlugins 无目标路径，target_digest = None。
+    fn emit_approval_denial(&self, action_name: &'static str) {
+        self.event_bus
+            .emit(&crate::events::LifecycleEvent::authorization_decision(
+                action_name,
+                None,
+                "denied",
+                "approval_interceptor",
+            ));
     }
 
     /// 挂运行中注入队列（时机插入；None = 不支持，行为与无句柄一致）。
@@ -709,6 +748,9 @@ impl<'a> AgentLoop<'a> {
         // 审计事件缝（audit-event-stream）：agent 持有的总线同步传给工具上下文，
         // 决策事件在 run_authorized / read_authorized 内发射。
         let builder = builder.with_event_bus_opt(Some(self.event_bus.clone()));
+        let builder = builder
+            .with_approval_opt(self.approval_interceptor)
+            .with_approval_gateway_opt(self.approval_gateway);
         let context = match builder.finish() {
             Ok(context) => context,
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
@@ -736,6 +778,40 @@ impl<'a> AgentLoop<'a> {
             {
                 return Err("denied".to_owned());
             }
+            // 审批拦截缝（approval-engine delta SHALL）：档位放行的执行类动作
+            // 仍须过拦截器；Deny/Ask无网关（headless）一律拒绝（fail closed）。
+            // 批准不入缓存（动作面自身就是缓存控制面），不调 note_approval。
+            // 拒绝路径与 tools.rs 同口径补记审计（source=approval_interceptor），
+            // 保证同一拦截语义两缝账面一致。
+            if let Some(interceptor) = self.approval_interceptor {
+                match interceptor.decide(&ToolAction::ManagePlugins, self.authorizer.tier()) {
+                    crate::approval::ApprovalDecision::Allow => {}
+                    crate::approval::ApprovalDecision::Deny(reason) => {
+                        self.emit_approval_denial("manage_plugins");
+                        return Err(format!("approval denied: {reason}"));
+                    }
+                    crate::approval::ApprovalDecision::Ask(_) => {
+                        if let Some(gateway) = self.approval_gateway {
+                            let mut request =
+                                crate::approval::prompt_request(&ToolAction::ManagePlugins);
+                            request.rationale = None;
+                            let approved = matches!(
+                                gateway.prompt(request),
+                                crate::approval::PromptOutcome::Approved
+                            );
+                            if !approved {
+                                self.emit_approval_denial("manage_plugins");
+                                return Err("approval prompt declined or timed out".to_owned());
+                            }
+                        } else {
+                            self.emit_approval_denial("manage_plugins");
+                            return Err(
+                                "approval required but no prompt gateway available".to_owned()
+                            );
+                        }
+                    }
+                }
+            }
             match action {
                 "list" => serde_json::to_value(self.registry.list_plugins())
                     .map_err(|error| error.to_string()),
@@ -747,6 +823,11 @@ impl<'a> AgentLoop<'a> {
                     self.registry
                         .set_enabled(id, action == "enable")
                         .map_err(|error| error.to_string())?;
+                    // 授权缓存随遮蔽集变更失效（ADR-0016 决策 7；approval-cache
+                    // 场景 3）：启停任一方向都清空进程内批准，动作重新询问。
+                    if let Some(cache) = self.approval_cache.as_ref() {
+                        cache.invalidate_all();
+                    }
                     Ok(json!({"id": id, "enabled": action == "enable"}))
                 }
                 other => Err(format!(
@@ -2623,6 +2704,121 @@ mod tests {
         assert!(tool_message.content.contains("denied"));
         // 只读档下停用请求不生效：工具面不变。
         assert!(registry.tool("probe_tool").is_some());
+        Ok(())
+    }
+
+    /// P1-2 返工端到端：拦截器 Ask + 无网关时 plugin_manager 停用必须被拒
+    /// （拦截缝覆盖虚拟工具），禁用不得生效；换批准网关后同一请求放行。
+    /// 同时验证拒绝路径发审计事件（source=approval_interceptor，与 tools.rs 同口径）。
+    #[test]
+    fn plugin_manager_disable_requires_interceptor_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, PromptRequest,
+        };
+        use crate::tools::PermissionTier as CoreTier;
+
+        struct AskOnce;
+        impl ApprovalInterceptor for AskOnce {
+            fn decide(&self, _: &ToolAction, _: CoreTier) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+        struct ApproveGate(bool);
+        impl ApprovalGateway for ApproveGate {
+            fn prompt(&self, _: PromptRequest) -> PromptOutcome {
+                if self.0 {
+                    PromptOutcome::Approved
+                } else {
+                    PromptOutcome::Declined
+                }
+            }
+        }
+
+        let run = |gateway: Option<&dyn ApprovalGateway>,
+                   bus: Option<Arc<crate::events::EventBus>>|
+         -> bool {
+            let workspace = TempWorkspace::new().expect("workspace");
+            let responses = vec![
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![plugin_manager_call("call-1", "disable", "probe_tool")],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ];
+            let provider = MockProvider {
+                responses: Mutex::new(responses.into()),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            };
+            let mut registry = PluginRegistry::default();
+            registry.register(provider).expect("registry ok");
+            registry
+                .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+                .expect("registry ok");
+            let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+            let interceptor = AskOnce;
+            let builder = AgentLoop::new(
+                "provider.test",
+                "test-model",
+                &registry,
+                &workspace.0,
+                &authorizer,
+            )
+            .with_approval_opt(Some(&interceptor), gateway)
+            .with_event_bus(match bus {
+                Some(bus) => bus,
+                None => std::sync::Arc::new(crate::events::EventBus::new()),
+            });
+            let mut journal = MemoryJournal::default();
+            builder
+                .respond("manage plugins".to_owned(), &mut journal)
+                .expect("respond ok");
+            registry.tool("probe_tool").is_none()
+        };
+
+        // 无网关（headless）→ fail closed 拒绝，插件保持启用。
+        assert!(!run(None, None), "headless ask must not disable plugin");
+        // 拒绝网关 → 同样不生效（审计断言在下方捕获块内跑同场景）。
+        let declined = ApproveGate(false);
+        assert!(
+            !run(Some(&declined), None),
+            "declined prompt must not disable plugin"
+        );
+        // 拒绝路径审计（两缝同口径）：拒绝场景经带捕获总线的 run 验证
+        // source=approval_interceptor 的 denied 事件真实发出。
+        {
+            use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+            struct DenialCapture(Arc<Mutex<Vec<(String, String)>>>);
+            impl EventSubscriber for DenialCapture {
+                fn on_event(&self, event: &LifecycleEvent) {
+                    self.0.lock().expect("capture lock").push((
+                        event.decision.unwrap_or_default().to_owned(),
+                        event.decision_source.unwrap_or_default().to_owned(),
+                    ));
+                }
+            }
+            let rows = Arc::new(Mutex::new(Vec::new()));
+            let mut bus = EventBus::new();
+            bus.subscribe(Box::new(DenialCapture(rows.clone())));
+            let declined = ApproveGate(false);
+            assert!(!run(Some(&declined), Some(Arc::new(bus))));
+            let rows = rows.lock().expect("rows lock").clone();
+            assert!(
+                rows.contains(&("denied".to_owned(), "approval_interceptor".to_owned())),
+                "plugin seam denial must be audited, got {rows:?}"
+            );
+        }
+        // 批准网关 → 停用生效。
+        let approved = ApproveGate(true);
+        assert!(
+            run(Some(&approved), None),
+            "approved prompt must disable plugin"
+        );
         Ok(())
     }
 }

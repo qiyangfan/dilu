@@ -13,6 +13,9 @@ use cap_std::fs::Dir;
 use serde_json::Value;
 
 use crate::ToolDefinition;
+use crate::approval::{
+    ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, prompt_request,
+};
 use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
 
@@ -181,6 +184,11 @@ pub struct ToolContext<'a> {
     delegation_notes: std::sync::Mutex<Vec<String>>,
     /// 审计决策事件发射源（None = 静默，测试构造不受影响）。
     event_bus: Option<Arc<crate::events::EventBus>>,
+    /// 审批拦截器缝（approval-engine）：None = 缝关闭，档位放行即执行。
+    /// 拦截器只能收紧：被档位拒绝的动作不会到达这里。
+    approval: Option<&'a dyn ApprovalInterceptor>,
+    /// Ask 升级的用户询问网关；None 时 Ask 直接拒绝（fail closed，headless 语义）。
+    approval_gateway: Option<&'a dyn ApprovalGateway>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -201,6 +209,8 @@ impl<'a> ToolContext<'a> {
             sandbox: None,
             delegation_depth: 0,
             event_bus: None,
+            approval: None,
+            approval_gateway: None,
         }
     }
 
@@ -221,6 +231,8 @@ impl<'a> ToolContext<'a> {
             syntax_validator: None,
             symbol_enhancer: None,
             sandbox: None,
+            approval: None,
+            approval_gateway: None,
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -246,6 +258,8 @@ impl<'a> ToolContext<'a> {
             syntax_validator: None,
             symbol_enhancer: None,
             sandbox: None,
+            approval: None,
+            approval_gateway: None,
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -271,6 +285,8 @@ impl<'a> ToolContext<'a> {
             syntax_validator: None,
             symbol_enhancer: None,
             sandbox: None,
+            approval: None,
+            approval_gateway: None,
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -296,6 +312,8 @@ impl<'a> ToolContext<'a> {
             syntax_validator: Some(syntax_validator),
             symbol_enhancer: None,
             sandbox: None,
+            approval: None,
+            approval_gateway: None,
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -378,11 +396,20 @@ pub struct ToolContextBuilder<'a> {
     delegation_depth: usize,
     /// 事件总线引用（audit-event-stream）：None = 不发射决策事件（测试构造）。
     event_bus: Option<Arc<crate::events::EventBus>>,
+    /// 审批缝（approval-engine）：None = 关闭。
+    approval: Option<&'a dyn ApprovalInterceptor>,
+    approval_gateway: Option<&'a dyn ApprovalGateway>,
 }
 
 impl<'a> ToolContext<'a> {
     pub fn workspace(&self) -> &Dir {
         &self.workspace
+    }
+
+    /// 审计事件总线注入（测试直构造路径）：不调 = 不发射。
+    pub fn with_event_bus_opt(mut self, bus: Option<Arc<crate::events::EventBus>>) -> Self {
+        self.event_bus = bus;
+        self
     }
 
     pub fn workspace_path(&self) -> &Path {
@@ -395,13 +422,106 @@ impl<'a> ToolContext<'a> {
         operation: impl FnOnce() -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
         self.emit_decision(action);
+        authorize(self.authorizer, action)?;
+        self.enforce_approval(action)?;
         with_authorization(self.authorizer, action, operation)
     }
 
     /// 只读授权：状态查询类动作走这里。
     pub fn read_authorized(&self, action: &ToolAction) -> Result<(), ToolError> {
         self.emit_decision(action);
-        authorize(self.authorizer, action)
+        authorize(self.authorizer, action)?;
+        self.enforce_approval(action)
+    }
+
+    /// 接入审批拦截器（approval-engine，只收紧）：不调 = 缝关闭。
+    pub fn with_approval(mut self, interceptor: &'a dyn ApprovalInterceptor) -> Self {
+        self.approval = Some(interceptor);
+        self
+    }
+
+    /// 接入 Ask 升级的用户询问网关；不调时 Ask 直接拒绝（fail closed）。
+    pub fn with_gateway(mut self, gateway: &'a dyn ApprovalGateway) -> Self {
+        self.approval_gateway = Some(gateway);
+        self
+    }
+
+    /// 审批拦截点（approval-engine design D2）：档位判定之后、工具执行之前。
+    /// Deny 带理由进错误 detail；Ask 无网关 / 拒绝 / 超时一律拒绝（fail closed）。
+    fn enforce_approval(&self, action: &ToolAction) -> Result<(), ToolError> {
+        let Some(interceptor) = self.approval else {
+            return Ok(());
+        };
+        match interceptor.decide(action, self.authorizer.tier()) {
+            ApprovalDecision::Allow => Ok(()),
+            ApprovalDecision::Deny(reason) => {
+                // 审批面补记（宪法 Article 8）：档位事件已记 allowed，此处以
+                // source=approval_interceptor 补一条 denied，账面与结果一致。
+                self.emit_approval_denial(action, "approval_interceptor");
+                Err(ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(reason))
+            }
+            ApprovalDecision::Ask(rationale) => match self.approval_gateway {
+                Some(gateway) => {
+                    let mut request = prompt_request(action);
+                    request.rationale = rationale;
+                    let outcome = gateway.prompt(request);
+                    let decision = matches!(outcome, PromptOutcome::Approved);
+                    self.emit_prompt_decision(action, decision);
+                    match outcome {
+                        PromptOutcome::Approved => {
+                            if let Some(interceptor) = self.approval {
+                                interceptor.note_approval(action, self.authorizer.tier());
+                            }
+                            Ok(())
+                        }
+                        PromptOutcome::Declined | PromptOutcome::TimedOut => {
+                            Err(ToolError::new(ToolErrorKind::AuthorizationDenied)
+                                .with_message("approval prompt declined or timed out".to_owned()))
+                        }
+                    }
+                }
+                None => {
+                    // Ask 无网关（headless）：fail closed 拒绝并补记 denied。
+                    self.emit_approval_denial(action, "approval_interceptor");
+                    Err(
+                        ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(
+                            "approval required but no prompt gateway available".to_owned(),
+                        ),
+                    )
+                }
+            },
+        }
+    }
+
+    /// 审批面拒绝的审计补记：档位层已记 allowed，拦截器 deny / 无网关时
+    /// 以 source=approval_interceptor 补一条 denied（tasks 4.1 三来源之一
+    /// 由 user_prompt/ai_review 文案承担；这里保证「拦截」有账可查）。
+    fn emit_approval_denial(&self, action: &ToolAction, source: &'static str) {
+        let Some(bus) = self.event_bus.as_ref() else {
+            return;
+        };
+        let (action_name, target_digest) = audit_action_fields(action);
+        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+            action_name,
+            target_digest,
+            "denied",
+            source,
+        ));
+    }
+
+    /// 询问结局的审计补记（audit-event-stream）：source=user_prompt，
+    /// 与档位判定（application_tier）区分来源；无总线静默。
+    fn emit_prompt_decision(&self, action: &ToolAction, allowed: bool) {
+        let Some(bus) = self.event_bus.as_ref() else {
+            return;
+        };
+        let (action_name, target_digest) = audit_action_fields(action);
+        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+            action_name,
+            target_digest,
+            if allowed { "allowed" } else { "denied" },
+            "user_prompt",
+        ));
     }
 
     /// 审计决策事件（audit-event-stream）：记决策而非调用——只落动作类型 +
@@ -569,6 +689,18 @@ impl<'a> ToolContextBuilder<'a> {
         self
     }
 
+    /// 审批拦截器注入（approval-engine）：不调 = 缝关闭。
+    pub fn with_approval_opt(mut self, interceptor: Option<&'a dyn ApprovalInterceptor>) -> Self {
+        self.approval = interceptor;
+        self
+    }
+
+    /// Ask 升级网关注入（approval-engine）：不调 = Ask 直接拒绝。
+    pub fn with_approval_gateway_opt(mut self, gateway: Option<&'a dyn ApprovalGateway>) -> Self {
+        self.approval_gateway = gateway;
+        self
+    }
+
     pub fn finish(self) -> Result<ToolContext<'a>, ToolError> {
         let workspace_path = (self.workspace_path)();
         let workspace_path = std::fs::canonicalize(&workspace_path)
@@ -586,6 +718,8 @@ impl<'a> ToolContextBuilder<'a> {
             sandbox: self.sandbox,
             delegation_depth: self.delegation_depth,
             event_bus: self.event_bus,
+            approval: self.approval,
+            approval_gateway: self.approval_gateway,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }

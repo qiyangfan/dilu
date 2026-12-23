@@ -5,6 +5,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dilu_core::approval::{
+    AiReviewer, AlwaysAskInterceptor, ApprovalInterceptor, CachingInterceptor, ReviewTransport,
+    ReviewingInterceptor,
+};
 use dilu_core::memory::{MemoryIndexTool, MemoryReadTool, MemoryWriteTool};
 use dilu_core::plugins::{PluginRegistry, PluginRegistryError};
 use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
@@ -25,6 +29,9 @@ use serde::Deserialize;
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-chat";
 
+/// 审批询问超时缺省（design D2）：120 秒。
+const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+
 #[derive(Debug)]
 pub enum ConfigError {
     UnknownProvider,
@@ -34,6 +41,8 @@ pub enum ConfigError {
     InvalidPermissionTier,
     InvalidContextTokenLimit,
     InvalidMcpServers,
+    InvalidApprovalMode,
+    InvalidApprovalTimeout,
 }
 
 impl fmt::Display for ConfigError {
@@ -58,6 +67,11 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidMcpServers => formatter
                 .write_str("DILU_MCP_SERVERS must be a JSON array of {name, command, args?}"),
+            Self::InvalidApprovalMode => {
+                formatter.write_str("DILU_APPROVAL_MODE must be off, ai_review, or always_ask")
+            }
+            Self::InvalidApprovalTimeout => formatter
+                .write_str("DILU_APPROVAL_TIMEOUT_SECS must be a positive integer up to 3600"),
         }
     }
 }
@@ -68,6 +82,9 @@ impl Error for ConfigError {}
 pub enum RegistryBuildError {
     Provider(ProviderError),
     Registry(PluginRegistryError),
+    /// ai_review 模式下裁判 provider 不可用（缺凭据/未注册）；
+    /// 不阻断会话启动，调用方降级为不拦截并提示。
+    ApprovalReviewerUnavailable(String),
 }
 
 impl fmt::Display for RegistryBuildError {
@@ -75,6 +92,9 @@ impl fmt::Display for RegistryBuildError {
         match self {
             Self::Provider(error) => write!(formatter, "provider setup failed: {error}"),
             Self::Registry(error) => write!(formatter, "plugin registration failed: {error}"),
+            Self::ApprovalReviewerUnavailable(message) => {
+                write!(formatter, "approval ai reviewer unavailable: {message}")
+            }
         }
     }
 }
@@ -84,6 +104,7 @@ impl Error for RegistryBuildError {
         match self {
             Self::Provider(error) => Some(error),
             Self::Registry(error) => Some(error),
+            Self::ApprovalReviewerUnavailable(_) => None,
         }
     }
 }
@@ -116,6 +137,19 @@ pub struct RuntimeConfig {
     gemini_search_api_key: Option<String>,
     shell_environment: Vec<(OsString, OsString)>,
     mcp_servers: Vec<McpServerConfig>,
+    approval_mode: ApprovalMode,
+    approval_timeout_secs: u64,
+    review_provider: Option<ProviderId>,
+    review_model: Option<String>,
+}
+
+/// 审批模式（approval-engine design D4）：off = 现状（不拦截），
+/// ai_review = 裁判建议 + 询问，always_ask = 每个执行类新动作都询问。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApprovalMode {
+    Off,
+    AiReview,
+    AlwaysAsk,
 }
 
 impl RuntimeConfig {
@@ -208,6 +242,36 @@ impl RuntimeConfig {
             Some(raw) if !raw.trim().is_empty() => parse_mcp_servers(raw)?,
             _ => Vec::new(),
         };
+        // 审批模式（approval-engine）：默认 off = 不拦截，行为与历史版本一致。
+        let approval_mode = match non_empty(variables, "DILU_APPROVAL_MODE") {
+            None | Some("off") => ApprovalMode::Off,
+            Some("ai_review") => ApprovalMode::AiReview,
+            Some("always_ask") => ApprovalMode::AlwaysAsk,
+            Some(_) => return Err(ConfigError::InvalidApprovalMode),
+        };
+        // 询问超时：默认 120 秒，上限 3600（design D2）。
+        let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                Ok(secs) if (1..=3600).contains(&secs) => secs,
+                _ => return Err(ConfigError::InvalidApprovalTimeout),
+            },
+            _ => APPROVAL_DEFAULT_TIMEOUT_SECS,
+        };
+        // 裁判模型缝（design D4）：缺省跟随主 provider/model；
+        // 未配的 provider 名报错（fail closed，防静默回落主 provider）。
+        let review_provider = match non_empty(variables, "DILU_REVIEW_PROVIDER") {
+            None => None,
+            Some(name) => Some(match name {
+                "anthropic" => ProviderId::Anthropic,
+                "openai-chat" => ProviderId::OpenAiChat,
+                "openai-responses" => ProviderId::OpenAiResponses,
+                "gemini" => ProviderId::Gemini,
+                "openai-compatible" => ProviderId::OpenAiCompatible,
+                "deepseek" => ProviderId::DeepSeek,
+                _ => return Err(ConfigError::UnknownProvider),
+            }),
+        };
+        let review_model = non_empty(variables, "DILU_REVIEW_MODEL").map(str::to_owned);
         let gemini_search_api_key = if provider_id == ProviderId::Gemini {
             None
         } else {
@@ -229,6 +293,10 @@ impl RuntimeConfig {
             gemini_search_api_key,
             shell_environment,
             mcp_servers,
+            approval_mode,
+            approval_timeout_secs,
+            review_provider,
+            review_model,
         })
     }
 
@@ -237,14 +305,7 @@ impl RuntimeConfig {
     }
 
     pub fn provider_plugin_id(&self) -> &'static str {
-        match self.provider_id {
-            ProviderId::Anthropic => "provider.anthropic",
-            ProviderId::OpenAiChat => "provider.openai_chat",
-            ProviderId::OpenAiResponses => "provider.openai_responses",
-            ProviderId::Gemini => "provider.gemini",
-            ProviderId::OpenAiCompatible => "provider.openai_compatible",
-            ProviderId::DeepSeek => "provider.deepseek",
-        }
+        provider_plugin_id(self.provider_id)
     }
 
     pub fn model(&self) -> &str {
@@ -292,7 +353,16 @@ impl RuntimeConfig {
     }
 
     pub fn build_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
-        let provider: Arc<dyn Provider> = match self.provider_id {
+        self.build_provider_for(self.provider_id)
+    }
+
+    /// 按 provider 构建实例（主对话与裁判共用；review provider 复用同名
+    /// 环境变量凭据——与主 provider 同源，design D4）。
+    fn build_provider_for(
+        &self,
+        provider_id: ProviderId,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
+        let provider: Arc<dyn Provider> = match provider_id {
             ProviderId::Anthropic => {
                 Arc::new(AnthropicProvider::new(required_key(self.api_key())?)?)
             }
@@ -408,6 +478,98 @@ impl RuntimeConfig {
         ApplicationAuthorizer::new(self.permission_tier)
     }
 
+    pub fn approval_mode(&self) -> ApprovalMode {
+        self.approval_mode
+    }
+
+    pub fn approval_timeout_secs(&self) -> u64 {
+        self.approval_timeout_secs
+    }
+
+    pub fn review_provider(&self) -> Option<ProviderId> {
+        self.review_provider
+    }
+
+    pub fn review_model(&self) -> Option<&str> {
+        self.review_model.as_deref()
+    }
+
+    /// 组装审批拦截器（approval-engine 3.3）：按模式返回 None（off）或
+    /// 缓存前置的对应拦截器。裁判 provider 不可用（缺凭据）时降级为
+    /// always_ask（design D4：审批是降噪器，缺裁判不阻断会话、更不
+    /// 允许审批面消失；降级语义即 always_ask 并由调用方告警）。
+    pub fn build_approval_interceptor(
+        &self,
+        workspace: &Path,
+        event_bus: Option<Arc<dilu_core::events::EventBus>>,
+        shared_cache: Option<&Arc<dilu_core::approval::ApprovalCacheState>>,
+    ) -> Result<Option<Box<dyn ApprovalInterceptor>>, RegistryBuildError> {
+        let inner: Box<dyn ApprovalInterceptor> = match self.approval_mode {
+            ApprovalMode::Off => return Ok(None),
+            ApprovalMode::AlwaysAsk => Box::new(AlwaysAskInterceptor),
+            ApprovalMode::AiReview => {
+                let provider_id = self.review_provider.unwrap_or(self.provider_id);
+                // 裁判 provider 独立构建（design D4）：不走注册表查引（Box 泛指无法
+                // Arc 化）；构建失败（缺凭据等）= 降级 always_ask，不 fail-open。
+                let model = self
+                    .review_model
+                    .clone()
+                    .unwrap_or_else(|| self.model.clone());
+                match self.build_provider_for(provider_id) {
+                    Ok(provider) => Box::new(ReviewingInterceptor::new(Box::new(AiReviewer::new(
+                        ProviderReviewTransport { provider, model },
+                    )))),
+                    Err(error) => {
+                        return self.build_fallback_ask(workspace, event_bus, shared_cache, format!(
+                            "review provider {} unavailable ({error}); falling back to always_ask",
+                            provider_plugin_id(provider_id)
+                        ));
+                    }
+                }
+            }
+        };
+        let mut caching = match shared_cache {
+            // 共享缓存代：宿主持同一 Arc，plugin_manager 启停即失效（场景 3）。
+            Some(cache) => CachingInterceptor::with_shared_cache(
+                workspace.to_path_buf(),
+                inner,
+                Arc::clone(cache),
+            ),
+            None => CachingInterceptor::new(workspace.to_path_buf(), inner),
+        };
+        if let Some(bus) = event_bus {
+            caching = caching.with_event_bus(bus);
+        }
+        Ok(Some(Box::new(caching)))
+    }
+
+    /// 裁判不可用时的降级组装（design D4）：always_ask 语义 + 缓存/审计
+    /// 面保持一致；告警文本在本函数内 eprintln 直接输出，返回 Ok(拦截器)。
+    /// 不走 Err 返回值：错误通道只留给调用方的意外失败分支。
+    fn build_fallback_ask(
+        &self,
+        workspace: &Path,
+        event_bus: Option<Arc<dilu_core::events::EventBus>>,
+        shared_cache: Option<&Arc<dilu_core::approval::ApprovalCacheState>>,
+        warning: String,
+    ) -> Result<Option<Box<dyn ApprovalInterceptor>>, RegistryBuildError> {
+        // 与主路径同一缓存/审计包装；告警文本由调用方打印（保持单一出口）。
+        let inner: Box<dyn ApprovalInterceptor> = Box::new(AlwaysAskInterceptor);
+        let mut caching = match shared_cache {
+            Some(cache) => CachingInterceptor::with_shared_cache(
+                workspace.to_path_buf(),
+                inner,
+                Arc::clone(cache),
+            ),
+            None => CachingInterceptor::new(workspace.to_path_buf(), inner),
+        };
+        if let Some(bus) = event_bus {
+            caching = caching.with_event_bus(bus);
+        }
+        eprintln!("warning: {warning}");
+        Ok(Some(Box::new(caching)))
+    }
+
     fn gemini_search_api_key(&self) -> Option<&str> {
         if self.provider_id == ProviderId::Gemini {
             self.api_key.as_deref()
@@ -418,6 +580,47 @@ impl RuntimeConfig {
 
     fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
+    }
+}
+
+/// ProviderId 的插件注册名（provider_plugin_id 的动态版）。
+fn provider_plugin_id(provider_id: ProviderId) -> &'static str {
+    match provider_id {
+        ProviderId::Anthropic => "provider.anthropic",
+        ProviderId::OpenAiChat => "provider.openai_chat",
+        ProviderId::OpenAiResponses => "provider.openai_responses",
+        ProviderId::Gemini => "provider.gemini",
+        ProviderId::OpenAiCompatible => "provider.openai_compatible",
+        ProviderId::DeepSeek => "provider.deepseek",
+    }
+}
+
+/// 裁判传输：把 Provider::complete 适配成 ReviewTransport。
+/// 只发一条 user 消息（裁判 prompt 已最小化：动作类型 + 目标摘要）；
+/// 零工具，取回文本。
+struct ProviderReviewTransport {
+    provider: Arc<dyn Provider>,
+    model: String,
+}
+
+impl ReviewTransport for ProviderReviewTransport {
+    fn review_completion(&self, prompt: &str) -> Result<String, String> {
+        let response = self
+            .provider
+            .complete(&dilu_core::ModelRequest {
+                model: self.model.clone(),
+                messages: vec![dilu_core::Message {
+                    role: dilu_core::Role::User,
+                    content: prompt.to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                }],
+                tools: Vec::new(),
+                max_output_tokens: None,
+                temperature: None,
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(response.text)
     }
 }
 
@@ -963,6 +1166,135 @@ for line in sys.stdin:
         assert!(registry.tool("code_mode").is_none(), "code_mode absent");
         // off 后其余工具面不受影响。
         assert!(registry.tool("read_file").is_some());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approval_config_tests {
+    use super::*;
+
+    fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| (String::from(*k), String::from(*v)))
+            .collect()
+    }
+
+    #[test]
+    fn approval_defaults_off_with_default_timeout() -> Result<(), Box<dyn std::error::Error>> {
+        let config = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "k")]))?;
+        assert_eq!(config.approval_mode(), ApprovalMode::Off);
+        assert_eq!(
+            config.approval_timeout_secs(),
+            super::APPROVAL_DEFAULT_TIMEOUT_SECS
+        );
+        assert_eq!(config.review_provider(), None);
+        assert_eq!(config.review_model(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_all_approval_modes() -> Result<(), Box<dyn std::error::Error>> {
+        for (raw, expected) in [
+            ("off", ApprovalMode::Off),
+            ("ai_review", ApprovalMode::AiReview),
+            ("always_ask", ApprovalMode::AlwaysAsk),
+        ] {
+            let config = RuntimeConfig::from_env_map(&env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("DILU_APPROVAL_MODE", raw),
+            ]))?;
+            assert_eq!(config.approval_mode(), expected, "mode {raw}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_approval_mode() {
+        let result = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_APPROVAL_MODE", "yolo"),
+        ]));
+        assert!(matches!(result, Err(ConfigError::InvalidApprovalMode)));
+    }
+
+    #[test]
+    fn timeout_bounds_enforced() -> Result<(), Box<dyn std::error::Error>> {
+        let ok = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_APPROVAL_TIMEOUT_SECS", "30"),
+        ]))?;
+        assert_eq!(ok.approval_timeout_secs(), 30);
+
+        // 空白视同未设、走默认值（与其他 DILU_ 环境变量同语义），非数、越界才报错。
+        for bad in ["0", "3601", "abc"] {
+            let result = RuntimeConfig::from_env_map(&env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("DILU_APPROVAL_TIMEOUT_SECS", bad),
+            ]));
+            assert!(
+                matches!(result, Err(ConfigError::InvalidApprovalTimeout)),
+                "value {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn review_provider_accepts_known_and_rejects_unknown() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_REVIEW_PROVIDER", "anthropic"),
+            ("DILU_REVIEW_MODEL", "claude-haiku"),
+        ]))?;
+        assert_eq!(config.review_provider(), Some(ProviderId::Anthropic));
+        assert_eq!(config.review_model(), Some("claude-haiku"));
+
+        let bad = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_REVIEW_PROVIDER", "nope"),
+        ]));
+        assert!(matches!(bad, Err(ConfigError::UnknownProvider)));
+        Ok(())
+    }
+
+    /// P1-1 返工（design D4）：ai_review 模式下裁判 provider 构建失败
+    /// （缺凭据）必须降级 always_ask，不得让审批面整体消失（fail-open）。
+    #[test]
+    fn ai_review_missing_review_provider_credentials_falls_back_to_always_ask()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("dilu-p11-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        // 主 provider（gemini）有主 key，但裁判指向 anthropic 且无 anthropic
+        // key → build_provider_for 失败 → 回落 always_ask。
+        let config = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_APPROVAL_MODE", "ai_review"),
+            ("DILU_REVIEW_PROVIDER", "anthropic"),
+        ]))?;
+        let Some(interceptor) = config.build_approval_interceptor(&dir, None, None)? else {
+            panic!("fallback interceptor must be built");
+        };
+        // 降级语义即 always_ask：执行类动作必须被升级（无网关即拒绝，
+        // 拒绝本身证明「审批面仍在」，而非静默放行）。
+        let authorizer = dilu_core::tools::ApplicationAuthorizer::new(
+            dilu_core::tools::PermissionTier::CommandExecution,
+        );
+        let context = dilu_core::tools::ToolContext::new(&dir, &authorizer)?;
+        let action = dilu_core::tools::ToolAction::RunCommand {
+            command: "cargo test".to_owned(),
+            workspace: dir.clone(),
+        };
+        let result = context
+            .with_approval(interceptor.as_ref())
+            .read_authorized(&action);
+        assert!(
+            result.is_err(),
+            "always_ask fallback must still gate execution actions"
+        );
+        std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
 }

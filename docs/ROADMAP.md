@@ -142,9 +142,11 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
       （2026-12-23 audit-event-stream change 归档 2026-12-23-audit-event-stream；
       导出通道值域锁死 none，无外发路径）
 - [x] 密钥路径默认减法：环境变量减法 + 凭据文件默认拒读（2026-12-23-secret-path-hygiene；凭据名单拒读 + hooks 环境白名单单源 + MCP/bash 减法回归钉）
-- [ ] 三级审批 + 授权缓存；配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）；
-      AI 代审；裁判模型；回收站删除
-      （批量调用沙箱已由 M1 承接，ADR-0015）
+- [x] 三级审批 + 授权缓存；AI 代审；裁判模型（2026-12-24-approval-engine 归档：
+      DILU_APPROVAL_MODE off/ai_review/always_ask 默认 off；fail closed；
+      审计来源 approval_cache/user_prompt/approval_interceptor；TUI y/n/Esc 问答；
+      独立评审两处 P1 返工后复审 PASS；specs/approval-cache +5）
+- [ ] 配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）；回收站删除
 - [ ] 会话回溯之文件成对回滚：git 锚点优先，非 git 目录用增量快照 / 回收站兜底，
       回滚走确认（与回收站同批建设；ADR-0017）
 - [ ] 「默认不可读全盘」读权限差异化（单列工期，不并入沙箱任务点）

@@ -146,6 +146,12 @@ pub struct RuntimeBackend {
     interrupt_flag: Mutex<Option<dilu_core::agent::InterruptFlag>>,
     /// 运行中注入队列：TUI busy 提交既入 UI 队列也入这里（prompt-injection-points）。
     pending_injections: Arc<Mutex<std::collections::VecDeque<String>>>,
+    /// 审批门（approval-engine）：Some 时执行类动作经拦截器收紧，Ask 经网关问 UI；
+    /// None = off 模式，行为与旧版完全一致。
+    approval: Option<Arc<ApprovalGate>>,
+    /// 共享授权缓存代（approval-cache 场景 3）：透传给 AgentLoop，
+    /// plugin_manager 启停插件时 invalidate_all 即时失效进程内批准。
+    approval_cache: Option<Arc<dilu_core::approval::ApprovalCacheState>>,
 }
 
 impl RuntimeBackend {
@@ -350,6 +356,40 @@ impl RuntimeBackend {
             })
             .transpose()?
             .flatten();
+        // 审批门（approval-engine 3.3）：off = None（零行为变化）；组装失败
+        // （裁判 provider 缺凭据）= 不阻断会话，降级为无审批并告警（design D4）。
+        // 缓存拦截器的审计事件走这条专用总线：审计订阅者同时挂上，
+        // 否则 approval_cache 来源的决策事件无人接收（宪法 Article 8 留痕要求）。
+        let bus_for_approval = {
+            let mut bus = dilu_core::events::EventBus::new();
+            if let Some(audit) = audit.as_ref() {
+                bus.subscribe(Box::new(Arc::clone(audit)));
+            }
+            Arc::new(bus)
+        };
+        // 共享授权缓存代（approval-cache 场景 3）：宿主持一份 Arc，
+        // plugin_manager 停用/启用插件时 invalidate_all 即时失效进程内批准。
+        let approval_cache = Arc::new(dilu_core::approval::ApprovalCacheState::load(&workspace));
+        let approval = config
+            .build_approval_interceptor(
+                &workspace,
+                Some(Arc::clone(&bus_for_approval)),
+                Some(&approval_cache),
+            )
+            .map(|interceptor| {
+                interceptor
+                    .map(|inner| Arc::new(ApprovalGate::new(inner, config.approval_timeout_secs())))
+            });
+        let approval = match approval {
+            Ok(approval) => approval,
+            // 组装失败（非降级路径的意外错误）：fail closed 不可达时只能
+            // 不组装并显式告警，不得静默；正常缺凭据路径已在 config 内
+            // 降级 always_ask，不走这里。
+            Err(error) => {
+                eprintln!("warning: {error}; continuing without approvals");
+                None
+            }
+        };
         Ok(Self {
             registry,
             authorizer,
@@ -380,12 +420,128 @@ impl RuntimeBackend {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval,
+            approval_cache: Some(approval_cache),
         })
     }
 
     /// 运行中注入句柄（TUI busy 提交时同步 push；prompt-injection-points 3.1）。
     pub fn pending_injections(&self) -> Arc<Mutex<std::collections::VecDeque<String>>> {
         self.pending_injections.clone()
+    }
+
+    /// 审批问答桥句柄（approval-engine 3.3）：run_tui 启动时取一次（拿走请求端）；
+    /// None = off 模式，UI 不需接审批循环。
+    pub fn approval_channel(self: &Arc<Self>) -> Option<ApprovalChannel> {
+        self.approval
+            .as_ref()
+            .map(|gate| Arc::clone(gate).channel())
+    }
+}
+
+/// 审批门（宿主侧组装）：拦截器透传 + 问答网关桥到 UI 线程。
+/// 网关 prompt 阻塞 worker 线程（respond 所在线程），不卡 UI；
+/// 超时/通道断开视同拒绝（fail closed，design D2）。
+pub struct ApprovalGate {
+    interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
+    request_tx: std::sync::mpsc::Sender<String>,
+    request_rx: Mutex<std::sync::mpsc::Receiver<String>>,
+    reply_tx: std::sync::mpsc::Sender<dilu_core::approval::PromptOutcome>,
+    reply_rx: Mutex<std::sync::mpsc::Receiver<dilu_core::approval::PromptOutcome>>,
+    timeout: std::time::Duration,
+}
+
+impl ApprovalGate {
+    fn new(
+        interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
+        timeout_secs: u64,
+    ) -> Self {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        Self {
+            interceptor,
+            request_tx,
+            request_rx: Mutex::new(request_rx),
+            reply_tx,
+            reply_rx: Mutex::new(reply_rx),
+            timeout: std::time::Duration::from_secs(timeout_secs),
+        }
+    }
+
+    /// UI 侧接线：拿走请求接收端与结局发送端（ApprovalGate 保留反向两端）。
+    /// mpsc Receiver 不可克隆，接管用 swap：锁内换出，审批只服务一次会话线程。
+    fn channel(self: Arc<Self>) -> ApprovalChannel {
+        let mut request_rx = self
+            .request_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let request_rx = std::mem::replace(&mut *request_rx, std::sync::mpsc::channel().1);
+        ApprovalChannel {
+            request_rx,
+            reply_tx: self.reply_tx.clone(),
+        }
+    }
+}
+
+impl dilu_core::approval::ApprovalInterceptor for ApprovalGate {
+    fn decide(
+        &self,
+        action: &dilu_core::tools::ToolAction,
+        tier: dilu_core::tools::PermissionTier,
+    ) -> dilu_core::approval::ApprovalDecision {
+        self.interceptor.decide(action, tier)
+    }
+
+    /// 缓存记账透传：批准后宿主网关回调，交给内层拦截器落盘。
+    fn note_approval(
+        &self,
+        action: &dilu_core::tools::ToolAction,
+        tier: dilu_core::tools::PermissionTier,
+    ) {
+        self.interceptor.note_approval(action, tier);
+    }
+}
+
+impl dilu_core::approval::ApprovalGateway for ApprovalGate {
+    fn prompt(
+        &self,
+        request: dilu_core::approval::PromptRequest,
+    ) -> dilu_core::approval::PromptOutcome {
+        // 只发展示文案（摘要 + 裁判理由），原文与凭据本就不在请求里。
+        let mut text = request.summary.clone();
+        if let Some(rationale) = &request.rationale {
+            text.push_str("\nai reviewer: ");
+            text.push_str(rationale);
+        }
+        if self.request_tx.send(text).is_err() {
+            return dilu_core::approval::PromptOutcome::Declined;
+        }
+        let receiver = self
+            .reply_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match receiver.recv_timeout(self.timeout) {
+            Ok(outcome) => outcome,
+            Err(_) => dilu_core::approval::PromptOutcome::TimedOut,
+        }
+    }
+}
+
+/// UI 侧审批句柄：run_tui 取一次，循环内 try_recv 文案、回发结局。
+pub struct ApprovalChannel {
+    request_rx: std::sync::mpsc::Receiver<String>,
+    reply_tx: std::sync::mpsc::Sender<dilu_core::approval::PromptOutcome>,
+}
+
+impl ApprovalChannel {
+    /// 非阻塞取一条待审批文案；None = 当前无审批。
+    pub fn try_recv_request(&self) -> Option<String> {
+        self.request_rx.try_recv().ok()
+    }
+
+    /// 回发用户结局（y/n）；UI 关闭导致发送失败时 worker 侧按超时拒。
+    pub fn reply(&self, outcome: dilu_core::approval::PromptOutcome) {
+        let _ = self.reply_tx.send(outcome);
     }
 }
 
@@ -470,6 +626,12 @@ impl dilu_core::tools::SandboxSpawn for SandboxSpawnAdapter {
 }
 
 impl ConversationBackend for RuntimeBackend {
+    fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {
+        self.approval
+            .as_ref()
+            .map(|gate| Arc::clone(gate).channel())
+    }
+
     fn respond(&mut self, prompt: String) -> Result<String, BackendError> {
         // 每回合新标志：上一回合的触发不得泄漏到下一回合（用户主权按回合计）。
         let interrupt = InterruptFlag::new();
@@ -515,6 +677,16 @@ impl ConversationBackend for RuntimeBackend {
             agent.with_visible_tools(dilu_core::agent::VisibleTools::CatalogWithSearch)
         } else {
             agent
+        };
+        // 审批门透传（approval-engine）：拦截器收紧 + 网关问答；off 模式两者皆 None。
+        let agent = match self.approval.as_ref() {
+            Some(gate) => agent.with_approval_opt(Some(gate), Some(gate)),
+            None => agent,
+        };
+        // 共享缓存代透传（approval-cache 场景 3）：plugin_manager 启停时失效。
+        let agent = match self.approval_cache.as_ref() {
+            Some(cache) => agent.with_approval_cache(Arc::clone(cache)),
+            None => agent,
         };
         // 审计永远随总线挂载（audit-event-stream：不受 hooks/trace 开关影响）。
         // 无 hooks 且无 trace 时总线也照建：审计是安全口径，不能因零订阅被裁掉。
@@ -2011,6 +2183,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2061,6 +2235,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: Some(Arc::new(subscriber)),
             audit: None,
@@ -2136,6 +2312,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: Some(Arc::new(subscriber)),
@@ -2258,6 +2436,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2387,6 +2567,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2516,6 +2698,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2570,6 +2754,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2627,6 +2813,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2680,6 +2868,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2731,6 +2921,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2834,6 +3026,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2912,6 +3106,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3136,6 +3332,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3467,6 +3665,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3708,6 +3908,8 @@ mod tests {
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
