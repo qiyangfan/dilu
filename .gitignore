@@ -16,3 +16,4 @@
 # 家族纪律：交接文档含本地语境，开源仓不入库（仅本地维护）
 HANDOFF.md
 docs/HANDOFF.md
+.dilu/trace-*.jsonl

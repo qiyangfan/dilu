@@ -12,7 +12,7 @@ use crate::compression::{
 };
 use crate::plugins::PluginRegistry;
 use crate::tools::{
-    BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAuthorizer, ToolContext,
+    BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAction, ToolAuthorizer, ToolContext,
 };
 use crate::{Message, ModelRequest, ProviderError, Role};
 
@@ -97,6 +97,19 @@ pub trait AgentJournal {
     }
 }
 
+/// 工具目录阈值：注册工具达到该数即收窄 provider 可见面（code-mode D5）。
+pub const TOOL_CATALOG_THRESHOLD: usize = 12;
+
+/// Provider 可见工具面（code-mode design D5）：遮蔽而非删，注册表与授权不变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibleTools {
+    /// 全量直出：所有注册工具完整定义。
+    All,
+    /// 目录模式：tool_catalog + tool_search + code_mode 三个完整定义；
+    /// 注册工具数低于 `TOOL_CATALOG_THRESHOLD` 时行为与 All 相同。
+    CatalogWithSearch,
+}
+
 pub struct AgentLoop<'a> {
     provider_id: String,
     model: String,
@@ -109,6 +122,20 @@ pub struct AgentLoop<'a> {
     interrupt_flag: Option<InterruptFlag>,
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<crate::syntax::SyntaxValidator>>,
+    symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    project_instructions: Option<String>,
+    skill_index: Option<String>,
+    memory_index: Option<String>,
+    /// 工具次数上限（主会话 16；子代理 8）。None 用默认。
+    tool_call_limit: Option<usize>,
+    /// 委托深度：本会话作为潜在父会话的深度（父 0 → 子代理会话 1）。
+    delegation_depth: usize,
+    /// 生命周期事件总线（hooks 等订阅者挂在上面；空总线发射成本趋零）。
+    event_bus: Arc<crate::events::EventBus>,
+    /// 运行中注入队列：TUI/后端 push，respond 在工具边界 drain（ADR-0017 时机插入）。
+    pending_injections: Option<Arc<Mutex<std::collections::VecDeque<String>>>>,
+    /// Provider 可见工具面（code-mode 渐进披露；默认全量）。
+    visible_tools: VisibleTools,
 }
 
 impl<'a> AgentLoop<'a> {
@@ -131,7 +158,130 @@ impl<'a> AgentLoop<'a> {
             interrupt_flag: None,
             context_control: None,
             syntax_validator: None,
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            tool_call_limit: None,
+            delegation_depth: 0,
+            event_bus: Arc::new(crate::events::EventBus::new()),
+            pending_injections: None,
+            visible_tools: VisibleTools::All,
         }
+    }
+
+    /// 挂运行中注入队列（时机插入；None = 不支持，行为与无句柄一致）。
+    pub fn with_pending_injection(
+        mut self,
+        queue: Arc<Mutex<std::collections::VecDeque<String>>>,
+    ) -> Self {
+        self.pending_injections = Some(queue);
+        self
+    }
+
+    /// 设定 provider 可见工具面（code-mode D6：code mode on 时目录模式）。
+    pub fn with_visible_tools(mut self, mode: VisibleTools) -> Self {
+        self.visible_tools = mode;
+        self
+    }
+
+    /// 按可见面组装发给 provider 的工具定义；目录模式且达阈值时收窄为
+    /// tool_catalog / tool_search / code_mode / plugin_manager 四个完整定义（遮蔽而非删）。
+    fn visible_tool_definitions(&self) -> Vec<crate::ToolDefinition> {
+        let mut all = self.registry.tool_definitions();
+        // plugin_manager 与 tool_catalog/tool_search 同型：AgentLoop 层虚拟工具，
+        // 不进注册表，但定义必须进 provider 工具面（ADR-0016 决策 3）。
+        all.push(crate::ToolDefinition {
+            name: "plugin_manager".to_owned(),
+            description: "Manage locally registered plugins: list (kind and enabled state), enable or disable one by id. Disabling shadows a plugin's tools from the model-visible tool set without deleting its registration.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "enable", "disable"]},
+                    "plugin": {"type": "string", "description": "Plugin id; required for enable and disable."}
+                }
+            }),
+        });
+        let catalog_mode = self.visible_tools == VisibleTools::CatalogWithSearch
+            && all.len() >= TOOL_CATALOG_THRESHOLD;
+        if !catalog_mode {
+            return all;
+        }
+        let catalog_text = tool_catalog_text(&all);
+        // plugin_manager 是管理面工具，目录收窄时必须保留（否则模型失去启停插件的入口）。
+        let plugin_manager_definition = all
+            .iter()
+            .find(|definition| definition.name == "plugin_manager")
+            .cloned();
+        let code_mode_definition = self
+            .registry
+            .tool("code_mode")
+            .map(|tool| tool.definition());
+        let mut visible = Vec::with_capacity(4);
+        visible.push(crate::ToolDefinition {
+            name: "tool_catalog".to_owned(),
+            description: catalog_text,
+            input_schema: json!({"type": "object", "properties": {}}),
+        });
+        visible.push(crate::ToolDefinition {
+            name: "tool_search".to_owned(),
+            description: "Search the full tool catalog by substring; returns complete definitions (name, description, input_schema) of matching tools. Use before calling any tool that is not in the catalog text.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "description": "Substring to match against tool names and descriptions."}
+                }
+            }),
+        });
+        if let Some(definition) = plugin_manager_definition {
+            visible.push(definition);
+        }
+        if let Some(definition) = code_mode_definition {
+            visible.push(definition);
+        }
+        visible
+    }
+
+    /// 挂生命周期事件总线（hooks 装配入口；默认空总线）。
+    pub fn with_event_bus(mut self, bus: Arc<crate::events::EventBus>) -> Self {
+        self.event_bus = bus;
+        self
+    }
+
+    /// 显式注入项目指令文本（仓库逐目录 AGENTS.md 等，见 instructions 模块）。
+    /// 传 `None`（默认）保持纯内置提示；文本随首个 system 消息永久入库。
+    pub fn with_project_instructions(mut self, instructions: String) -> Self {
+        self.project_instructions = Some(instructions);
+        self
+    }
+
+    /// 显式注入技能索引文本（`.agents/skills` 扫描结果，见 skills 模块）。
+    /// 传 `None`（默认）不产生技能段；文本随首个 system 消息永久入库。
+    pub fn with_skill_index(mut self, index: String) -> Self {
+        self.skill_index = Some(index);
+        self
+    }
+
+    /// 显式注入记忆索引文本（`.dilu/memory/MEMORY.md`，见 memory 模块）。
+    /// 传 `None`（默认）不产生记忆段；文本随首个 system 消息永久入库，
+    /// 会话中写记忆不回灌（memory-files D3）。
+    pub fn with_memory_index(mut self, index: String) -> Self {
+        self.memory_index = Some(index);
+        self
+    }
+
+    /// 子代理专用：收紧本回合工具次数上限（默认 `MAX_TOOL_CALLS_PER_TURN`）。
+    pub fn with_tool_call_limit(mut self, limit: usize) -> Self {
+        self.tool_call_limit = Some(limit);
+        self
+    }
+
+    /// 子代理会话的委托深度（比父会话深一层）；影响其后续委托判定。
+    pub fn with_delegation_depth(mut self, depth: usize) -> Self {
+        self.delegation_depth = depth;
+        self
     }
 
     /// 显式设定上下文 token 上限；超过即触发回退摘要（None 表示不启用）。
@@ -168,6 +318,24 @@ impl<'a> AgentLoop<'a> {
         self
     }
 
+    /// LSP 前置缝注入（opt-in）：不调即纯 AST（spec lsp-bridge 默认关）。
+    pub fn with_symbol_enhancer(
+        mut self,
+        enhancer: Arc<dyn crate::symbol::SymbolNavigationEnhancer>,
+    ) -> Self {
+        self.symbol_enhancer = Some(enhancer);
+        self
+    }
+
+    /// Option 版本：None = 保持关（调用方按配置决定）。
+    pub fn with_symbol_enhancer_opt(
+        mut self,
+        enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    ) -> Self {
+        self.symbol_enhancer = enhancer;
+        self
+    }
+
     pub fn respond(
         &self,
         prompt: String,
@@ -176,10 +344,29 @@ impl<'a> AgentLoop<'a> {
         if let Ok(mut response) = self.unpersisted_response.lock() {
             *response = None;
         }
+        let mut session_started = false;
         if journal.load_messages()?.is_empty() {
+            session_started = true;
+            let mut content = String::from(SYSTEM_PROMPT);
+            if let Some(instructions) = self
+                .project_instructions
+                .as_ref()
+                .filter(|text| !text.is_empty())
+            {
+                content.push_str("\n\n");
+                content.push_str(instructions);
+            }
+            if let Some(index) = self.skill_index.as_ref().filter(|text| !text.is_empty()) {
+                content.push_str("\n\n");
+                content.push_str(index);
+            }
+            if let Some(index) = self.memory_index.as_ref().filter(|text| !text.is_empty()) {
+                content.push_str("\n\n");
+                content.push_str(index);
+            }
             let system = Message {
                 role: Role::System,
-                content: SYSTEM_PROMPT.to_owned(),
+                content,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             };
@@ -194,6 +381,13 @@ impl<'a> AgentLoop<'a> {
         };
         journal.append_message(&user)?;
 
+        // SessionStart 生命周期点：会话首回合（journal 此前为空）开始时发射一次。
+        // 发射在 system/user 已入库之后，hook 失败不阻断会话（deny 语义只在 PreToolUse）。
+        if session_started {
+            self.event_bus
+                .emit(&crate::events::LifecycleEvent::session_start());
+        }
+
         // 回合开始前已触发打断：直接收尾，不发起模型请求。
         if self.interrupted() {
             return self.finish_interrupted(Vec::new(), journal);
@@ -204,6 +398,30 @@ impl<'a> AgentLoop<'a> {
             // 模型请求前的自然边界：打断即收尾，不再发请求。
             if self.interrupted() {
                 return self.finish_interrupted(Vec::new(), journal);
+            }
+            // 自然边界注入（ADR-0017）：上一轮工具消息已落盘、下一轮请求未发起。
+            // 打断优先于注入：打断触发已在循环顶收尾，到不了这里；首轮请求前
+            // 不注入（那时注入与普通投递无异，属 TUI 排队面职责）。drain-all
+            // 合并为一条 user 记录（缓存作废面最小）。
+            if let Some(queue) = self.pending_injections.as_ref()
+                && journal
+                    .load_messages()?
+                    .last()
+                    .is_some_and(|message| message.role == Role::Tool)
+                && let Ok(mut pending) = queue.lock()
+                && !pending.is_empty()
+            {
+                let joined = pending
+                    .drain(..)
+                    .map(|prompt| format!("[queued] {prompt}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                journal.append_message(&Message {
+                    role: Role::User,
+                    content: joined,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                })?;
             }
             // 每轮把 journal 最新快照灌回控制句柄，工具看到的消息 ID 才与真实记录对齐。
             if let Some(control) = self.context_control.as_ref() {
@@ -227,7 +445,7 @@ impl<'a> AgentLoop<'a> {
                 .complete(&ModelRequest {
                     model: self.model.clone(),
                     messages: view,
-                    tools: self.registry.tool_definitions(),
+                    tools: self.visible_tool_definitions(),
                     max_output_tokens: None,
                     temperature: None,
                 })
@@ -261,7 +479,8 @@ impl<'a> AgentLoop<'a> {
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id),
                     }
-                } else if tool_calls_used >= MAX_TOOL_CALLS_PER_TURN {
+                } else if tool_calls_used >= self.tool_call_limit.unwrap_or(MAX_TOOL_CALLS_PER_TURN)
+                {
                     budget_exhausted = true;
                     Message {
                         role: Role::Tool,
@@ -273,7 +492,34 @@ impl<'a> AgentLoop<'a> {
                     }
                 } else {
                     tool_calls_used += 1;
+                    // PreToolUse 生命周期点：hook deny 即拦截（扩展只收紧的唯一通道）。
+                    let pre_event = crate::events::LifecycleEvent::pre_tool_use(
+                        &call.name,
+                        Some(crate::events::digest_prefix(&call.arguments.to_string())),
+                    );
+                    // 先发射再判定：被 deny 的调用也留 pre span（无 post 行即可诊断）；
+                    // HookSubscriber 观测通道对 PreToolUse 早返回，不会重复执行 hook。
+                    self.event_bus.emit(&pre_event);
+                    if let Some(reason) = self.event_bus.pre_tool_use_veto(&pre_event) {
+                        let message = Message {
+                            role: Role::Tool,
+                            content: json!({
+                                "error": format!("Blocked by pre_tool_use hook: {reason}")
+                            })
+                            .to_string(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(call.id),
+                        };
+                        journal.append_message(&message)?;
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
                     let message = self.execute_tool(&call.id, &call.name, &call.arguments);
+                    self.event_bus
+                        .emit(&crate::events::LifecycleEvent::post_tool_use(
+                            &call.name,
+                            started.elapsed().as_millis() as u64,
+                        ));
                     // overlay 差量即时对账：工具返回后就写回 journal，崩溃最多丢本轮增量。
                     if let Some(control) = self.context_control.as_ref() {
                         self.reconcile_overlays(control, journal)?;
@@ -397,10 +643,22 @@ impl<'a> AgentLoop<'a> {
     }
 
     fn execute_tool(&self, call_id: &str, name: &str, arguments: &Value) -> Message {
+        // 虚拟工具特判（code-mode D5）：不进注册表，只读定义查询通道。
+        if matches!(name, "tool_catalog" | "tool_search") {
+            return self.execute_virtual_tool(call_id, name, arguments);
+        }
+        // plugin_manager 特判（ADR-0016 决策 3）：热启停是注册表操作，非注册表实体工具；
+        // 走 ToolAction::ManagePlugins 执行类审批。
+        if name == "plugin_manager" {
+            return self.execute_plugin_manager_tool(call_id, arguments);
+        }
         let Some(tool) = self.registry.tool(name) else {
             return tool_error_message(call_id, "Tool is not registered.");
         };
-        let builder = ToolContext::build(&self.workspace, self.authorizer);
+        let builder = ToolContext::build(&self.workspace, self.authorizer)
+            // 红线：委托深度必须随 ToolContext 传入，否则子代理内恒视为第 0 层，
+            // 封顶判定被构造性绕过（评审 P1）。
+            .with_delegation_depth(self.delegation_depth);
         let builder = match self.background_tasks.clone() {
             Some(tasks) => builder.with_background_tasks(tasks),
             None => builder,
@@ -413,6 +671,10 @@ impl<'a> AgentLoop<'a> {
             Some(validator) => builder.with_syntax_validator(validator),
             None => builder,
         };
+        let builder = match self.symbol_enhancer.clone() {
+            Some(enhancer) => builder.with_symbol_enhancer(enhancer),
+            None => builder,
+        };
         let context = match builder.finish() {
             Ok(context) => context,
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
@@ -423,6 +685,80 @@ impl<'a> AgentLoop<'a> {
                 Err(error) => tool_error_message(call_id, &error.to_string()),
             },
             Err(error) => tool_error_message(call_id, &error.to_string()),
+        }
+    }
+
+    /// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
+    /// list 虽只读，但同一动作面统一审批，避免策略双轨（plugin-manager D0）。
+    fn execute_plugin_manager_tool(&self, call_id: &str, arguments: &Value) -> Message {
+        let payload = (|| -> Result<Value, String> {
+            let action = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string field 'action'".to_owned())?;
+            // 授权在解析出动作后一次判定：整个 plugin_manager 动作面按执行类审批。
+            if self.authorizer.authorize(&ToolAction::ManagePlugins)
+                != crate::tools::AuthorizationDecision::Allowed
+            {
+                return Err("denied".to_owned());
+            }
+            match action {
+                "list" => serde_json::to_value(self.registry.list_plugins())
+                    .map_err(|error| error.to_string()),
+                "enable" | "disable" => {
+                    let id = arguments
+                        .get("plugin")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "missing required string field 'plugin'".to_owned())?;
+                    self.registry
+                        .set_enabled(id, action == "enable")
+                        .map_err(|error| error.to_string())?;
+                    Ok(json!({"id": id, "enabled": action == "enable"}))
+                }
+                other => Err(format!(
+                    "unknown action '{other}'; expected list, enable or disable"
+                )),
+            }
+        })();
+        let content = match payload {
+            Ok(value) => value.to_string(),
+            // 错误文案含模型可控的插件 ID，必须经 json! 转义，不能手拼 JSON 字符串。
+            Err(error) => json!({"error": error}).to_string(),
+        };
+        Message {
+            role: Role::Tool,
+            content,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.to_owned()),
+        }
+    }
+
+    /// 虚拟工具执行：tool_catalog 返回目录 JSON；tool_search 子串匹配
+    /// 名称与描述，命中返回完整定义数组。纯只读查询，不走授权动作。
+    fn execute_virtual_tool(&self, call_id: &str, name: &str, arguments: &Value) -> Message {
+        let definitions = self.registry.tool_definitions();
+        let payload = if name == "tool_catalog" {
+            serde_json::to_value(&definitions).unwrap_or_else(|_| Value::Array(vec![]))
+        } else {
+            let query = arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let hits: Vec<crate::ToolDefinition> = definitions
+                .into_iter()
+                .filter(|definition| {
+                    definition.name.to_lowercase().contains(&query)
+                        || definition.description.to_lowercase().contains(&query)
+                })
+                .collect();
+            serde_json::to_value(&hits).unwrap_or_else(|_| Value::Array(vec![]))
+        };
+        Message {
+            role: Role::Tool,
+            content: payload.to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.to_owned()),
         }
     }
 
@@ -460,6 +796,20 @@ fn tool_error_message(call_id: &str, error: &str) -> Message {
     }
 }
 
+/// 目录文本：逐行列出工具名与一句话描述，作为 tool_catalog 的 description。
+fn tool_catalog_text(definitions: &[crate::ToolDefinition]) -> String {
+    let mut text =
+        String::from("Registered tools (call tool_search to get full definitions before use):\n");
+    for definition in definitions {
+        text.push_str("- ");
+        text.push_str(&definition.name);
+        text.push_str(": ");
+        text.push_str(definition.description.lines().next().unwrap_or(""));
+        text.push('\n');
+    }
+    text
+}
+
 /// 用 UTF-8 字节上界估算视图 token，不依赖厂商 tokenizer。
 fn estimate_view_tokens(view: &[Message]) -> u32 {
     let counter = Utf8ByteTokenUpperBound;
@@ -470,6 +820,8 @@ fn estimate_view_tokens(view: &[Message]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -484,6 +836,7 @@ mod tests {
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
     };
+    use crate::tools::{ApplicationAuthorizer, PermissionTier};
     use crate::tools::{
         AuthorizationDecision, ReadFileTool, Tool, ToolAction, ToolAuthorizer, ToolContext,
         ToolError,
@@ -709,6 +1062,276 @@ mod tests {
                 overlays: vec![self.overlay.clone()],
             })
         }
+    }
+
+    fn injection_agent_fixture(
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+    ) -> (PluginRegistry, AllowAll) {
+        let provider = MockProvider {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "probe_tool".to_owned(),
+                        arguments: json!({"value": "seen"}),
+                        provider_metadata: None,
+                    }],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ])),
+            requests,
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        registry
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+            .expect("registry ok");
+        (registry, AllowAll)
+    }
+
+    #[test]
+    fn queued_prompt_is_injected_at_tool_boundary() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            "focus on file A".to_owned(),
+        ])));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_pending_injection(queue);
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("inspect the workspace".to_owned(), &mut journal)?;
+
+        assert_eq!(answer, "done");
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert_eq!(captured.len(), 2);
+        // 注入只出现在第二轮请求（工具边界之后），首轮请求没有。
+        assert!(
+            !captured[0]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[queued] "))
+        );
+        let injected = captured[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .expect("injected user message present");
+        assert_eq!(injected, "[queued] focus on file A");
+        // journal 里注入是一条普通 user 记录，位于 tool 记录之后。
+        let journal_user_tail = journal
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            journal_user_tail,
+            vec!["inspect the workspace", "[queued] focus on file A"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_queued_prompts_inject_fifo_in_one_record() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            "second thought A".to_owned(),
+            "second thought B".to_owned(),
+        ])));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_pending_injection(queue);
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("start".to_owned(), &mut journal)?;
+        assert_eq!(answer, "done");
+
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        let injected = captured[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .expect("injected user message present");
+        // FIFO 合并成一条记录（一个边界一条 user 记录，缓存作废面最小）。
+        assert_eq!(
+            injected,
+            "[queued] second thought A\n[queued] second thought B"
+        );
+        let user_records = journal
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .count();
+        assert_eq!(user_records, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_turn_leaves_queued_prompts_queued() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            "too late".to_owned()
+        ])));
+        let flag = crate::agent::InterruptFlag::new();
+        flag.trigger();
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_pending_injection(queue.clone())
+        .with_interrupt_flag(flag);
+        let mut journal = MemoryJournal::default();
+
+        // 回合开始前已打断：直接收尾，注入不被消费。
+        let answer = agent.respond("go".to_owned(), &mut journal)?;
+        assert!(answer.contains("interrupted"));
+        let still_queued = queue
+            .lock()
+            .map_err(|_| std::io::Error::other("queue lock poisoned"))?;
+        assert_eq!(still_queued.len(), 1);
+        assert_eq!(still_queued[0], "too late");
+        drop(still_queued);
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert!(captured.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_during_tool_round_leaves_queued_prompts_queued()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let interrupting_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let interrupt = InterruptFlag::new();
+        let provider = MockProvider {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![tool_call("call-1", "interrupting_tool")],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ])),
+            requests: requests.clone(),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider)?;
+        registry.register(InterruptingTool(
+            interrupting_calls.clone(),
+            interrupt.clone(),
+        ))?;
+        let authorizer = AllowAll;
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            "mid-turn nudge".to_owned(),
+        ])));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_pending_injection(queue.clone())
+        .with_interrupt_flag(interrupt.clone());
+        let mut journal = MemoryJournal::default();
+
+        // 工具轮进行中打断：工具错误消息落盘后直接收尾，
+        // 下一轮注入检查不可达，注入不被消费。
+        let answer = agent.respond("go".to_owned(), &mut journal)?;
+        assert!(answer.contains("interrupted"));
+        assert_eq!(interrupting_calls.load(Ordering::SeqCst), 1);
+        let still_queued = queue
+            .lock()
+            .map_err(|_| std::io::Error::other("queue lock poisoned"))?;
+        assert_eq!(still_queued.len(), 1);
+        assert_eq!(still_queued[0], "mid-turn nudge");
+        drop(still_queued);
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        // 只有一次模型请求（首轮），工具轮打断后没有第二轮。
+        assert_eq!(captured.len(), 1);
+        assert!(
+            !journal
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[queued] "))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turns_without_injections_keep_requests_unchanged() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        // 不挂注入句柄（None 短路）。
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        );
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("inspect the workspace".to_owned(), &mut journal)?;
+        assert_eq!(answer, "done");
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert_eq!(captured.len(), 2);
+        for request in captured.iter() {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .all(|message| !message.content.contains("[queued] "))
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1461,6 +2084,445 @@ mod tests {
             journal.messages.last().map(|message| message.role.clone()),
             Some(Role::Assistant)
         );
+        Ok(())
+    }
+
+    // ===== 渐进披露（code-mode D5）=====
+
+    fn catalog_tool_call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: json!({"query": "probe"}),
+            provider_metadata: None,
+        }
+    }
+
+    /// 目录视图 agent：固定两条模型回合（先调 name 指定的工具，再收尾）。
+    fn catalog_agent_fixture(
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        tool_name: &'static str,
+        extra_tools: usize,
+    ) -> (PluginRegistry, AllowAll) {
+        let responses = vec![
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![catalog_tool_call("call-1", tool_name)],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ];
+        let provider = MockProvider {
+            responses: Mutex::new(responses.into()),
+            requests,
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        registry
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+            .expect("registry ok");
+        for index in 0..extra_tools {
+            registry
+                .register(ProbeToolNamed {
+                    name: Box::leak(format!("filler_{index}").into_boxed_str()),
+                })
+                .expect("registry ok");
+        }
+        (registry, AllowAll)
+    }
+
+    /// 与 ProbeTool 同款但可自定义名称的填充工具（凑目录阈值用）。
+    struct ProbeToolNamed {
+        name: &'static str,
+    }
+
+    impl NativePlugin for ProbeToolNamed {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: self.name,
+                permissions: &[PluginPermission::ReadWorkspace],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Tool(self)
+        }
+    }
+
+    impl Tool for ProbeToolNamed {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name.to_owned(),
+                description: format!("Filler tool {} for catalog threshold.", self.name),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+
+        fn execute(&self, _: &Value, _: &ToolContext<'_>) -> Result<Value, ToolError> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[test]
+    fn below_threshold_sends_full_definitions() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 3);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch);
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("go".to_owned(), &mut journal)?;
+
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        // 低于阈值：全部工具完整定义直出（含 plugin_manager 定义，无目录虚拟工具）。
+        let tools = &captured[0].tools;
+        assert_eq!(tools.len(), 5);
+        assert!(!tools.iter().any(|def| def.name == "tool_catalog"));
+        assert!(!tools.iter().any(|def| def.name == "tool_search"));
+        assert!(tools.iter().any(|def| def.name == "plugin_manager"));
+        Ok(())
+    }
+
+    #[test]
+    fn at_threshold_narrows_to_catalog_with_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (mut registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
+        registry.register(crate::tools::codemode::CodeModeTool::new(
+            crate::tools::codemode::CodeModeLimits::default(),
+        ))?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch);
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("go".to_owned(), &mut journal)?;
+
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        // 达到阈值：只发 tool_catalog + tool_search + plugin_manager + code_mode。
+        let tools = &captured[0].tools;
+        let names: Vec<&str> = tools.iter().map(|def| def.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["tool_catalog", "tool_search", "plugin_manager", "code_mode"]
+        );
+        let catalog = tools
+            .iter()
+            .find(|def| def.name == "tool_catalog")
+            .expect("catalog definition present");
+        // 目录文本列出全部注册工具名。
+        assert!(catalog.description.contains("probe_tool"));
+        assert!(catalog.description.contains("filler_0"));
+        Ok(())
+    }
+
+    #[test]
+    fn all_mode_always_sends_full_definitions() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        );
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("go".to_owned(), &mut journal)?;
+
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        // All 模式（默认 / code mode off）：工具多也全量直出（含 plugin_manager 定义）。
+        assert_eq!(captured[0].tools.len(), 13);
+        assert!(
+            !captured[0]
+                .tools
+                .iter()
+                .any(|def| def.name == "tool_catalog")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_search_returns_matching_definition() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "tool_search", 11);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch);
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("find write tool".to_owned(), &mut journal)?;
+
+        // tool_search 调用返回命中工具的完整定义 JSON（含 input_schema）。
+        let tool_message = journal
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool message present");
+        let payload: Value = serde_json::from_str(&tool_message.content)?;
+        let results = payload
+            .as_array()
+            .expect("search returns array")
+            .iter()
+            .find(|item| item["name"] == "probe_tool")
+            .expect("probe_tool matched by name substring");
+        assert!(results["input_schema"].is_object());
+        Ok(())
+    }
+
+    #[test]
+    fn tool_catalog_call_returns_catalog_json() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "tool_catalog", 11);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch);
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("list tools".to_owned(), &mut journal)?;
+
+        let tool_message = journal
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool message present");
+        let payload: Value = serde_json::from_str(&tool_message.content)?;
+        let names = payload
+            .as_array()
+            .expect("catalog returns array")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"probe_tool"));
+        assert!(!names.contains(&"tool_catalog"));
+        Ok(())
+    }
+
+    /// plugin_manager 虚拟工具调用参数。
+    fn plugin_manager_call(id: &str, action: &str, target: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: "plugin_manager".to_owned(),
+            arguments: json!({"action": action, "plugin": target}),
+            provider_metadata: None,
+        }
+    }
+
+    #[test]
+    fn plugin_manager_lists_disables_and_restores_tools() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responses = vec![
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-1", "list", "")],
+                usage: None,
+            },
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-2", "disable", "probe_tool")],
+                usage: None,
+            },
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-3", "list", "")],
+                usage: None,
+            },
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-4", "enable", "probe_tool")],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ];
+        let provider = MockProvider {
+            responses: Mutex::new(responses.into()),
+            requests: requests.clone(),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        registry
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+            .expect("registry ok");
+        let authorizer = AllowAll;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        );
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("manage plugins".to_owned(), &mut journal)?;
+
+        let tool_messages = journal
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect::<Vec<_>>();
+        assert_eq!(tool_messages.len(), 4);
+        // list 1：probe_tool 在列且启用。
+        let listed: Value = serde_json::from_str(&tool_messages[0].content)?;
+        let entry = listed
+            .as_array()
+            .expect("list returns array")
+            .iter()
+            .find(|item| item["id"] == "probe_tool")
+            .expect("probe_tool listed");
+        assert_eq!(entry["enabled"], json!(true));
+        assert_eq!(entry["kind"], json!("tool"));
+        // list 2（disable 后）：probe_tool 仍在列但已停用（遮蔽而非删，ADR-0016 决策 7）。
+        let listed_after: Value = serde_json::from_str(&tool_messages[2].content)?;
+        let entry_after = listed_after
+            .as_array()
+            .expect("list returns array")
+            .iter()
+            .find(|item| item["id"] == "probe_tool")
+            .expect("disabled plugin stays listed");
+        assert_eq!(entry_after["enabled"], json!(false));
+        // enable 返回单对象确认；恢复态由注册表直接验证（respond 已结束，工具面已还原）。
+        let enable_result: Value = serde_json::from_str(&tool_messages[3].content)?;
+        assert_eq!(enable_result, json!({"id": "probe_tool", "enabled": true}));
+        assert!(registry.tool("probe_tool").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_manager_disable_unknown_plugin_reports_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responses = vec![
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-1", "disable", "ghost")],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ];
+        let provider = MockProvider {
+            responses: Mutex::new(responses.into()),
+            requests: requests.clone(),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        let authorizer = AllowAll;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        );
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("manage plugins".to_owned(), &mut journal)?;
+
+        let tool_message = journal
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool message present");
+        assert!(tool_message.content.contains("not registered"));
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_manager_is_denied_below_command_execution_tier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responses = vec![
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![plugin_manager_call("call-1", "disable", "probe_tool")],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ];
+        let provider = MockProvider {
+            responses: Mutex::new(responses.into()),
+            requests: requests.clone(),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        registry
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+            .expect("registry ok");
+        let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        );
+        let mut journal = MemoryJournal::default();
+
+        agent.respond("manage plugins".to_owned(), &mut journal)?;
+
+        let tool_message = journal
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool message present");
+        assert!(tool_message.content.contains("denied"));
+        // 只读档下停用请求不生效：工具面不变。
+        assert!(registry.tool("probe_tool").is_some());
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -48,6 +48,9 @@ impl<T: NativePlugin + ?Sized> NativePlugin for Arc<T> {
 pub enum PluginRegistryError {
     EmptyId,
     DuplicateId(String),
+    UnknownPlugin(String),
+    /// 内部停用集合锁中毒：fail closed，当作注册表不可变故障上报。
+    StatePoisoned,
     ToolDefinitionIdMismatch {
         plugin_id: String,
         tool_name: String,
@@ -61,6 +64,10 @@ impl fmt::Display for PluginRegistryError {
             Self::DuplicateId(id) => {
                 write!(formatter, "plugin identifier is already registered: {id}")
             }
+            Self::UnknownPlugin(id) => {
+                write!(formatter, "plugin is not registered: {id}")
+            }
+            Self::StatePoisoned => formatter.write_str("plugin registry state is unavailable"),
             Self::ToolDefinitionIdMismatch {
                 plugin_id,
                 tool_name,
@@ -77,6 +84,28 @@ impl Error for PluginRegistryError {}
 #[derive(Default)]
 pub struct PluginRegistry {
     plugins: BTreeMap<String, Box<dyn NativePlugin>>,
+    /// 停用集合（热启停，ADR-0016 决策 7）：停用 = 遮蔽而非删，注册表保留定义。
+    /// Arc 内部可变：AgentLoop 只持 &registry，热启停必须在共享引用上生效；
+    /// Mutex 而非 RwLock 因查找路径短，争用风险低。
+    disabled: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
+}
+
+/// 插件能力类别（plugin_manager 列表面向模型/用户的分类）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    Tool,
+    Provider,
+    WebSearch,
+    SummaryExecutor,
+}
+
+/// 单个插件的运行时状态（list_plugins 条目）。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct PluginStatus {
+    pub id: String,
+    pub kind: PluginKind,
+    pub enabled: bool,
 }
 
 impl PluginRegistry {
@@ -110,7 +139,55 @@ impl PluginRegistry {
         self.plugins.get(id).map(|plugin| plugin.descriptor())
     }
 
+    /// 热启停（ADR-0016 决策 7）：false = 遮蔽（定义不可见、能力不可取），
+    /// true = 恢复；注册表条目永不删除，授权缓存失效由调用方（宿主）负责。
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), PluginRegistryError> {
+        if !self.plugins.contains_key(id) {
+            return Err(PluginRegistryError::UnknownPlugin(id.to_owned()));
+        }
+        let mut disabled = self
+            .disabled
+            .lock()
+            .map_err(|_| PluginRegistryError::StatePoisoned)?;
+        if enabled {
+            disabled.remove(id);
+        } else {
+            disabled.insert(id.to_owned());
+        }
+        Ok(())
+    }
+
+    fn is_enabled(&self, id: &str) -> bool {
+        self.disabled
+            .lock()
+            .map(|disabled| !disabled.contains(id))
+            .unwrap_or(false)
+    }
+
+    /// 全部插件运行时状态（含停用项），按 ID 字典序。
+    pub fn list_plugins(&self) -> Vec<PluginStatus> {
+        self.plugins
+            .iter()
+            .map(|(id, plugin)| {
+                let kind = match plugin.capability() {
+                    PluginCapability::Tool(_) => PluginKind::Tool,
+                    PluginCapability::Provider(_) => PluginKind::Provider,
+                    PluginCapability::WebSearch(_) => PluginKind::WebSearch,
+                    PluginCapability::SummaryExecutor(_) => PluginKind::SummaryExecutor,
+                };
+                PluginStatus {
+                    id: id.clone(),
+                    kind,
+                    enabled: self.is_enabled(id),
+                }
+            })
+            .collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<PluginCapability<'_>> {
+        if !self.is_enabled(id) {
+            return None;
+        }
         self.plugins.get(id).map(|plugin| plugin.capability())
     }
 
@@ -147,8 +224,9 @@ impl PluginRegistry {
     /// `shared_handle` 提供（trait 要求项，可经 vtable 调用）。
     pub fn first_summary_executor(&self) -> Option<Arc<dyn SummaryExecutor>> {
         self.plugins
-            .values()
-            .find_map(|plugin| match plugin.capability() {
+            .iter()
+            .filter(|(id, _)| self.is_enabled(id))
+            .find_map(|(_, plugin)| match plugin.capability() {
                 PluginCapability::SummaryExecutor(executor) => Some(executor.shared_handle()),
                 _ => None,
             })
@@ -156,8 +234,9 @@ impl PluginRegistry {
 
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
         self.plugins
-            .values()
-            .filter_map(|plugin| match plugin.capability() {
+            .iter()
+            .filter(|(id, _)| self.is_enabled(id))
+            .filter_map(|(_, plugin)| match plugin.capability() {
                 PluginCapability::Tool(tool) => Some(tool.definition()),
                 PluginCapability::Provider(_)
                 | PluginCapability::WebSearch(_)
@@ -177,8 +256,8 @@ mod tests {
 
     use crate::ToolDefinition;
     use crate::plugins::{
-        NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
-        PluginRegistryError,
+        NativePlugin, PluginCapability, PluginDescriptor, PluginKind, PluginPermission,
+        PluginRegistry, PluginRegistryError,
     };
     use crate::tools::{
         BashTool, EditFileTool, ReadFileTool, SearchFilesTool, Tool, ToolContext, ToolError,
@@ -326,5 +405,40 @@ mod tests {
             .ok_or(PluginRegistryError::EmptyId)?;
         assert_eq!(descriptor.permissions, [PluginPermission::ReadWorkspace]);
         Ok(())
+    }
+
+    #[test]
+    fn disable_shadows_tool_without_deleting_registration() -> Result<(), PluginRegistryError> {
+        let mut registry = PluginRegistry::default();
+        registry.register(tool("probe_tool", "shadow me"))?;
+
+        registry.set_enabled("probe_tool", false)?;
+
+        // 遮蔽而非删（ADR-0016 决策 7）：定义不可见、不可执行，但注册表保留。
+        assert!(registry.tool("probe_tool").is_none());
+        assert!(registry.tool_definitions().is_empty());
+        assert!(registry.descriptor("probe_tool").is_some());
+        let status = registry
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == "probe_tool")
+            .ok_or(PluginRegistryError::EmptyId)?;
+        assert!(!status.enabled);
+        assert_eq!(status.kind, PluginKind::Tool);
+
+        // 重新启用即恢复：热启停不重建注册表。
+        registry.set_enabled("probe_tool", true)?;
+        assert!(registry.tool("probe_tool").is_some());
+        assert_eq!(registry.tool_definitions().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn disable_unknown_plugin_is_an_error() {
+        let registry = PluginRegistry::default();
+        assert_eq!(
+            registry.set_enabled("ghost", false),
+            Err(PluginRegistryError::UnknownPlugin("ghost".to_owned()))
+        );
     }
 }

@@ -1,0 +1,62 @@
+# 的卢发行构建——v* tag 触发，三平台原生 runner 出单二进制产物。
+# 口径（release-selfupdate change / ADR-0001）：产物名 dilu-<版本>-<三元组>，
+# SHA-256 校验和随产物一并上传 GitHub Release。真实发布（签名/公证）属 owner
+# 逐次授权的待确认项，本 workflow 只做产物构建与上传。
+# actions 全部 SHA 钉版（与 ci.yml 同纪律）。
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            binary: dilu
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            binary: dilu
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            binary: dilu.exe
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: 构建 release 二进制（锁定依赖）
+        run: cargo build --release --locked --target ${{ matrix.target }} -p dilu
+      - name: 组装产物与校验和
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="dilu-${version}-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${name}"
+          if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
+            name="${name}.exe"
+          fi
+          sha256sum "${name}" > "${name}.sha256"
+          echo "artifact=${name}" >> "$GITHUB_OUTPUT"
+        id: artifact
+      - name: 上传到 GitHub Release
+        uses: softprops/action-gh-release@da05d552573ad5aba03b2b22ce61d4f2c4dcddff # v2
+        with:
+          files: |
+            ${{ steps.artifact.outputs.artifact }}
+            ${{ steps.artifact.outputs.artifact }}.sha256

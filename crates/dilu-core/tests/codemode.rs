@@ -1,0 +1,312 @@
+//! code mode 沙箱测试（ADR-0015；openspec change `code-mode`）。
+//!
+//! 覆盖 spec 四条硬要求：沙箱隔离（逃逸负向）、门面同一审批引擎、
+//! 资源熔断四限、默认开启显式关闭。渐进披露的视图逻辑在 agent.rs 侧测试。
+
+#![allow(clippy::unwrap_used, clippy::expect_used)] // 集成测试豁免（GATES 测试口径）
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+
+use dilu_core::ToolDefinition;
+use dilu_core::plugins::{
+    NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
+};
+use dilu_core::tools::{
+    ApplicationAuthorizer, CodeModeLimits, CodeModeTool, PermissionTier, Tool, ToolContext,
+    ToolError,
+};
+
+static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+
+/// 独立临时工作区（唯一名，避免并行测试互踩）。
+struct TempWorkspace(PathBuf);
+
+impl TempWorkspace {
+    fn new() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "dilu-codemode-test-{}-{}",
+            std::process::id(),
+            NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn workspace_path(ws: &TempWorkspace) -> &'static Path {
+    Box::leak(ws.0.clone().into_boxed_path())
+}
+
+fn context_with(tier: PermissionTier, ws: &TempWorkspace) -> ToolContext<'static> {
+    let authorizer: &'static ApplicationAuthorizer =
+        Box::leak(Box::new(ApplicationAuthorizer::new(tier)));
+    let path = workspace_path(ws);
+    // temp_dir 下打开失败属环境性故障。
+    match ToolContext::build(path, authorizer).finish() {
+        Ok(context) => context,
+        Err(_) => unreachable!(),
+    }
+}
+
+/// 把注册表 attach 进 CodeModeTool（生产路径同款：构建后 attach）。
+fn attached_tool(registry: &PluginRegistry) -> Result<CodeModeTool, ToolError> {
+    let tool = CodeModeTool::new(CodeModeLimits::default());
+    tool.attach(registry);
+    Ok(tool)
+}
+
+fn tool_result(value: Result<Value, ToolError>) -> Value {
+    match value {
+        Ok(value) => {
+            // 外层 {"result": ...} 包装，内层是 JSON.stringify 的字符串；循环解包：
+            // stringify 的产物仍是字符串时再解一层，直到拿到纯 JSON 值。
+            let mut current = value;
+            loop {
+                let next = current
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .or_else(|| {
+                        if let Value::String(text) = &current {
+                            serde_json::from_str::<Value>(text).ok()
+                        } else {
+                            None
+                        }
+                    });
+                match next {
+                    Some(parsed) => current = parsed,
+                    None => break,
+                }
+            }
+            current
+        }
+        Err(error) => json!({"error": error.to_string()}),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 1：沙箱隔离（逃逸负向）
+// ---------------------------------------------------------------------------
+
+/// JS 侧拿不到 require / import / process 等宿主标识符；能用的只有内建与门面。
+#[test]
+fn sandbox_denies_host_direct_access() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let result = tool_result(tool.execute(&json!({"code": "typeof require"}), &context));
+    assert_eq!(result, json!("undefined"));
+
+    let result = tool_result(tool.execute(&json!({"code": "typeof process"}), &context));
+    assert_eq!(result, json!("undefined"));
+
+    let result = tool_result(tool.execute(&json!({"code": "typeof Deno"}), &context));
+    assert_eq!(result, json!("undefined"));
+    Ok(())
+}
+
+/// 输出键为 result / error，脚本返回值经 JSON 序列化回传。
+#[test]
+fn script_return_value_round_trips() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    // 脚本 stringify 的对象字符串经外层 stringify 回传后仍能解析回对象。
+    let result =
+        tool_result(tool.execute(&json!({"code": "JSON.stringify({a: 1 + 2})"}), &context));
+    assert_eq!(result, json!({"a": 3}));
+
+    // 纯值返回：数字直接序列化。
+    let result = tool_result(tool.execute(&json!({"code": "1 + 1"}), &context));
+    assert_eq!(result, json!(2));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 2：门面同一审批引擎
+// ---------------------------------------------------------------------------
+
+/// 只读档位下 call_tool("write_file") 必须被拒且宿主文件不被修改；
+/// 拒绝以 JSON 回传沙箱（脚本可继续执行）。
+#[test]
+fn readonly_tier_rejects_write_via_facade() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(dilu_core::tools::WriteFileTool)
+        .expect("register write tool");
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let code = r#"
+        const outcome = call_tool("write_file", JSON.stringify({path: "evil.txt", content: "pwned"}));
+        JSON.stringify({blocked: outcome.indexOf("denied") !== -1, stillRunning: true});
+    "#;
+    let result = tool_result(tool.execute(&json!({"code": code}), &context));
+    assert_eq!(result["blocked"], json!(true));
+    assert_eq!(result["stillRunning"], json!(true));
+    assert!(!ws.0.join("evil.txt").exists(), "宿主文件不应被创建");
+    Ok(())
+}
+
+/// 命令档位下同一调用走授权引擎成功——证明门面真的执行了注册表工具。
+#[test]
+fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(dilu_core::tools::WriteFileTool)
+        .expect("register write tool");
+    registry
+        .register(dilu_core::tools::ReadFileTool)
+        .expect("register read tool");
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::WorkspaceWrite, &ws);
+
+    let code = r#"
+        const wrote = call_tool("write_file", JSON.stringify({path: "ok.txt", content: "hello"}));
+        const read = call_tool("read_file", JSON.stringify({path: "ok.txt"}));
+        JSON.stringify({wrote: wrote, content: JSON.parse(read).content});
+    "#;
+    let result = tool_result(tool.execute(&json!({"code": code}), &context));
+    assert_eq!(result["content"], json!("hello"));
+    assert_eq!(std::fs::read(ws.0.join("ok.txt"))?, b"hello");
+    Ok(())
+}
+
+/// 未知工具名返回错误 JSON，脚本不中断。
+#[test]
+fn unknown_tool_returns_error_json() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let code = r#"
+        const outcome = call_tool("no_such_tool", "{}");
+        outcome;
+    "#;
+    let result = tool_result(tool.execute(&json!({"code": code}), &context));
+    let error = result["error"].as_str().unwrap_or_default();
+    assert!(error.contains("not registered"), "实际输出：{result}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 3：资源熔断
+// ---------------------------------------------------------------------------
+
+/// 死循环被硬超时打断，返回可读错误，不悬挂不 panic。
+#[test]
+fn infinite_loop_hits_hard_timeout() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = CodeModeTool::new(CodeModeLimits {
+        timeout: std::time::Duration::from_millis(500),
+        ..CodeModeLimits::default()
+    });
+    tool.attach(&registry);
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let result = tool_result(tool.execute(&json!({"code": "while(true){}"}), &context));
+    let text = result["error"].as_str().unwrap_or_default().to_owned();
+    assert!(text.contains("timed out"), "实际输出：{text}");
+    Ok(())
+}
+
+/// call_tool 次数超限后门面拒绝后续调用。
+#[test]
+fn call_budget_exhausted() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(dilu_core::tools::ReadFileTool)
+        .expect("register read tool");
+    let tool = CodeModeTool::new(CodeModeLimits {
+        max_tool_calls: 3,
+        ..CodeModeLimits::default()
+    });
+    tool.attach(&registry);
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let code = r#"
+        let failures = 0;
+        for (let i = 0; i < 10; i++) {
+            const outcome = call_tool("read_file", JSON.stringify({path: "x.txt"}));
+            if (outcome.indexOf("call budget") !== -1) { failures++; }
+        }
+        JSON.stringify({failures: failures});
+    "#;
+    let result = tool_result(tool.execute(&json!({"code": code}), &context));
+    // 前三次 read_file 因文件不存在报 IO 错误，预算照计；第 4 次起预算拒绝。
+    assert_eq!(result["failures"], json!(7), "实际输出：{result}");
+    Ok(())
+}
+
+/// 内存超限返回可读错误（大字符串撑爆 memory limit）。
+#[test]
+fn memory_breach_returns_error() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = CodeModeTool::new(CodeModeLimits {
+        memory_limit_bytes: 1 << 20, // 1 MiB，快速触发
+        ..CodeModeLimits::default()
+    });
+    tool.attach(&registry);
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+
+    let code = r#"JSON.stringify({big: "x".repeat(8 * 1024 * 1024).length});"#;
+    let result = tool_result(tool.execute(&json!({"code": code}), &context));
+    let text = result["error"].as_str().unwrap_or_default().to_owned();
+    assert!(text.contains("memory"), "实际输出：{text}");
+    Ok(())
+}
+
+/// 缺 code 字段按 InvalidInput 拒。
+#[test]
+fn missing_code_rejected() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = PluginRegistry::default();
+    let tool = attached_tool(&registry).expect("tool");
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let outcome = tool.execute(&json!({}), &context);
+    assert!(outcome.is_err());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 4：CodeModeTool 自身契约
+// ---------------------------------------------------------------------------
+
+#[test]
+fn code_mode_tool_descriptor_and_definition() {
+    let tool = CodeModeTool::new(CodeModeLimits::default());
+    assert_eq!(tool.name(), "code_mode");
+    let PluginCapability::Tool(_) = tool.capability() else {
+        panic!("capability should be Tool");
+    };
+    let PluginDescriptor { id, permissions } = tool.descriptor();
+    assert_eq!(id, "code_mode");
+    assert!(permissions.contains(&PluginPermission::CommandExecution));
+    let ToolDefinition {
+        name,
+        description,
+        input_schema,
+    } = tool.definition();
+    assert_eq!(name, "code_mode");
+    assert!(description.contains("JavaScript"));
+    assert_eq!(input_schema["required"], json!(["code"]));
+}

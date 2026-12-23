@@ -653,7 +653,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(ToolError {
-                kind: ToolErrorKind::AuthorizationDenied
+                kind: ToolErrorKind::AuthorizationDenied,
+                detail: None,
             })
         ));
         assert_eq!(std::fs::read_dir(workspace.path())?.count(), 0);

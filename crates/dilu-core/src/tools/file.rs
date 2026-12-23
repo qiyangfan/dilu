@@ -95,6 +95,7 @@ impl Tool for WriteFileTool {
     }
     fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
         let path = input_path(input)?;
+        reject_reserved_memory_path(&path)?;
         let content = input
             .get("content")
             .and_then(Value::as_str)
@@ -149,6 +150,7 @@ impl Tool for EditFileTool {
     }
     fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
         let path = input_path(input)?;
+        reject_reserved_memory_path(&path)?;
         let line = input
             .get("line")
             .and_then(Value::as_u64)
@@ -184,6 +186,26 @@ fn input_path(input: &Value) -> Result<PathBuf, ToolError> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))
+}
+
+/// 保留目录：`.dilu/memory` 只能经记忆三工具读写（行数守护 / .bak / 白名单），
+/// 通用写与编辑在此拦截，否则守护可被 `write_file` 直写绕过（memory-files P1）。
+fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
+    let mut components = path.components();
+    let is_reserved = match (components.next(), components.next()) {
+        (Some(first), Some(second)) => {
+            first.as_os_str() == ".dilu" && second.as_os_str() == "memory"
+        }
+        _ => false,
+    };
+    if is_reserved {
+        return Err(
+            ToolError::new(ToolErrorKind::InvalidInput).with_message(String::from(
+                "paths under .dilu/memory are reserved for memory tools (memory_read/memory_write/memory_index)",
+            )),
+        );
+    }
+    Ok(())
 }
 
 fn read_file(workspace: &Dir, path: &Path) -> Result<String, ToolError> {
@@ -240,7 +262,7 @@ fn replace_line(
     Ok(lines.join("\n"))
 }
 
-fn atomic_write(workspace: &Dir, path: &Path, content: &[u8]) -> Result<(), ToolError> {
+pub(crate) fn atomic_write(workspace: &Dir, path: &Path, content: &[u8]) -> Result<(), ToolError> {
     let file_name = path
         .file_name()
         .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
@@ -360,6 +382,54 @@ mod tests {
         std::fs::create_dir(&workspace_path)?;
         std::fs::create_dir(&outside_path)?;
         Ok((temp, workspace_path, outside_path))
+    }
+
+    /// 保留目录拦截：通用写/编辑拒 `.dilu/memory/**`（memory-files P1 修复），
+    /// 记忆文件只能经 memory_read/memory_write/memory_index 读写。
+    #[test]
+    fn generic_write_and_edit_reject_reserved_memory_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        for path in [
+            ".dilu/memory/MEMORY.md",
+            ".dilu/memory/topics/a.md",
+            ".dilu/memory",
+        ] {
+            let write = WriteFileTool.execute(&json!({"path": path, "content": "x"}), &context);
+            let Err(error) = write else {
+                panic!("reserved path {path} must be rejected");
+            };
+            assert_eq!(error.kind, ToolErrorKind::InvalidInput, "path {path}");
+            assert!(
+                error.to_string().contains("reserved"),
+                "rejection message should name the reservation: {error}"
+            );
+            let edit = EditFileTool.execute(
+                &json!({"path": path, "line": 1, "sha256": "x", "replacement": "y"}),
+                &context,
+            );
+            assert!(
+                matches!(&edit, Err(error) if error.kind == ToolErrorKind::InvalidInput),
+                "edit on {path} must be rejected: {edit:?}"
+            );
+        }
+
+        // 非保留路径不受影响：.dilu 下非 memory 目录与形似路径都可写。
+        for path in [".dilu/notes.md", ".memory/a.md", "dilu-memory/a.md"] {
+            std::fs::create_dir_all(
+                workspace_path
+                    .join(path)
+                    .parent()
+                    .ok_or_else(|| io::Error::other("parent"))?,
+            )?;
+            WriteFileTool
+                .execute(&json!({"path": path, "content": "ok"}), &context)
+                .unwrap_or_else(|error| panic!("path {path} should be writable: {error}"));
+        }
+        Ok(())
     }
 
     #[test]

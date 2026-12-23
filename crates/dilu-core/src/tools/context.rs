@@ -435,6 +435,7 @@ mod tests {
     use crate::{Message, Role};
 
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::json;
 
@@ -450,12 +451,13 @@ mod tests {
 
     impl TempWorkspace {
         fn new() -> Result<Self, std::io::Error> {
+            // 纳秒时间戳在并行测试下可能撞名，叠加计数器保证唯一
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "dilu-context-test-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|since| since.as_nanos())
-                    .unwrap_or_default()
+                "dilu-context-test-{}-{}",
+                std::process::id(),
+                id,
             ));
             std::fs::create_dir_all(&path)?;
             Ok(Self(path))

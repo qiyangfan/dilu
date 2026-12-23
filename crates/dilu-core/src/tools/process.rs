@@ -135,7 +135,7 @@ impl Tool for BashTool {
     }
 }
 
-fn is_sensitive_environment_name(name: &OsStr) -> bool {
+pub fn is_sensitive_environment_name(name: &OsStr) -> bool {
     name.to_string_lossy()
         .to_ascii_uppercase()
         .split('_')

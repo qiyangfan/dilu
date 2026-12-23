@@ -1,5 +1,4 @@
 use super::{AuthorizationDecision, ToolAction, ToolAuthorizer};
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermissionTier {
     ReadOnly,
@@ -49,6 +48,10 @@ impl ToolAuthorizer for ApplicationAuthorizer {
             AuthorizationDecision::Denied
         }
     }
+
+    fn tier(&self) -> PermissionTier {
+        self.tier
+    }
 }
 
 fn access_class(action: &ToolAction) -> AccessClass {
@@ -58,6 +61,35 @@ fn access_class(action: &ToolAction) -> AccessClass {
         | ToolAction::ReadBackgroundTasks
         | ToolAction::ReadContextControl => AccessClass::Read,
         ToolAction::WriteFile { .. } | ToolAction::EditFile { .. } => AccessClass::Write,
-        ToolAction::RunCommand { .. } | ToolAction::WebSearch { .. } => AccessClass::Execute,
+        ToolAction::RunCommand { .. } | ToolAction::WebSearch { .. }
+        // MCP 服务器可执行任意操作，按执行类审批，不降级为只读（mcp-client D0）。
+        // 委托子代理同型：子代理可携带工具任意执行，按执行类审批（subagent D0）。
+        // 插件启停改变模型可见能力面，同按执行类审批（plugin-manager D0）。
+        | ToolAction::McpCall { .. }
+        | ToolAction::Delegate { .. }
+        | ToolAction::ManagePlugins => AccessClass::Execute,
+    }
+}
+
+impl PermissionTier {
+    /// 权限只减不增的单调序：宽档 ≥ 严档（subagent-delegate D1）。
+    pub fn rank(self) -> u8 {
+        match self {
+            PermissionTier::ReadOnly => 0,
+            PermissionTier::WorkspaceWrite => 1,
+            PermissionTier::CommandExecution => 2,
+        }
+    }
+
+    /// 子代理档位判定：请求档只能比继承档严；请求缺失或更宽时压回继承档。
+    /// 返回（生效档位，是否发生了压回）。
+    pub fn resolve_delegation_tier(
+        inherited: PermissionTier,
+        requested: Option<PermissionTier>,
+    ) -> (PermissionTier, bool) {
+        match requested {
+            Some(requested) if requested.rank() < inherited.rank() => (requested, false),
+            _ => (inherited, requested.is_some()),
+        }
     }
 }

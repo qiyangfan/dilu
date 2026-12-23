@@ -39,10 +39,76 @@ pub trait ConversationBackend: Send + 'static {
     fn interrupt_handle(&self) -> Option<InterruptFlag> {
         None
     }
+
+    /// 从最近一条用户消息分叉（session-fork-export）；None/Err 文本为用户可读提示。
+    fn fork_last_user_message(&mut self) -> Result<String, String> {
+        Err("Fork is not supported by this backend.".to_string())
+    }
+
+    /// 导出活跃分支到会话旁路文本；返回用户可读提示（含导出路径）。
+    fn export_transcript(&mut self) -> Result<String, String> {
+        Err("Export is not supported by this backend.".to_string())
+    }
+
+    /// 是否支持分叉 / 导出键位（决定 TUI 是否拦截 Ctrl+F / Ctrl+E）。
+    fn supports_session_actions(&self) -> bool {
+        false
+    }
+
+    /// 运行中注入队列句柄（prompt-injection-points）：Some 时 busy 提交同步入队，
+    /// 内核在工具边界注入；None 维持回合后投递。
+    fn pending_injections(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>> {
+        None
+    }
+
+    /// btw 旁路提问（btw-side-channel）：独立上下文一问一答；默认不支持。
+    fn ask_btw(&mut self, _question: String) -> Result<String, String> {
+        Err("btw is not supported by this backend.".to_string())
+    }
+
+    /// 把最近一条 btw 问答带回主对话（经注入通道）；默认不支持。
+    fn bring_back_btw(&mut self) -> Result<String, String> {
+        Err("btw is not supported by this backend.".to_string())
+    }
+
+    /// 对话级回溯（conversation-rewind）：回退最近一条 user 消息交换；默认不支持。
+    fn rewind_conversation(&mut self) -> Result<String, String> {
+        Err("Rewind is not supported by this backend.".to_string())
+    }
+
+    /// 撤回最近一条 user 消息，返回被撤文本（message-retract-edit）；默认不支持。
+    fn retract_last_message(&mut self) -> Result<String, String> {
+        Err("Retract is not supported by this backend.".to_string())
+    }
+
+    /// 编辑最近一条 user 消息（撤回 + 新分支新记录）；默认不支持。
+    fn edit_last_message(&mut self, _new_content: String) -> Result<String, String> {
+        Err("Edit is not supported by this backend.".to_string())
+    }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BackendCommand {
+    Prompt(String),
+    ForkLastUser,
+    ExportTranscript,
+    AskBtw(String),
+    BringBackBtw,
+    Rewind,
+    RetractLastUser,
+    EditLastUser(String),
+}
+
+#[derive(Clone)]
 struct BackendResponse {
     result: Result<String, BackendError>,
+    /// fork / export 动作的用户可读提示（成功与失败都给文本，System 行展示）。
+    notice: Option<String>,
+    /// true = 真实模型回合（走 finish 收尾）；false = 动作响应（只推 notice，
+    /// 不进 finish，防止空闲窗内吞掉已提交回合的回复）。
+    turn: bool,
     session_error: bool,
     unpersisted_response: Option<String>,
     interrupt_handle: Option<InterruptFlag>,
@@ -53,11 +119,15 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (command_sender, command_receiver) = mpsc::channel();
     let (result_sender, result_receiver) = mpsc::channel();
-    // 移动进 worker 前先取一次句柄；忙时初始无回合，句柄为 None 是正常的。
+    // 移动进 worker 前先取一次句柄与键位支持探测；忙时初始无回合，句柄为 None 是正常的。
     let initial_interrupt = backend.interrupt_handle();
+    let session_actions = backend.supports_session_actions();
+    let injection_queue = backend.pending_injections();
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
     let mut app = AppState {
         interrupt_handle: initial_interrupt,
+        session_actions: session_actions.then_some(SessionActions),
+        injection_queue,
         ..AppState::default()
     };
 
@@ -87,18 +157,125 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
 
 fn spawn_backend<B: ConversationBackend>(
     mut backend: B,
-    commands: Receiver<String>,
+    commands: Receiver<BackendCommand>,
     results: Sender<BackendResponse>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("dilu-tui-backend".to_string())
         .spawn(move || {
-            for prompt in commands {
-                let response = BackendResponse {
-                    result: backend.respond(prompt),
-                    session_error: backend.is_session_error(),
-                    unpersisted_response: backend.take_unpersisted_response(),
-                    interrupt_handle: backend.interrupt_handle(),
+            for command in commands {
+                let response = match command {
+                    BackendCommand::Prompt(prompt) => BackendResponse {
+                        result: backend.respond(prompt),
+                        notice: None,
+                        turn: true,
+                        session_error: backend.is_session_error(),
+                        unpersisted_response: backend.take_unpersisted_response(),
+                        interrupt_handle: backend.interrupt_handle(),
+                    },
+                    BackendCommand::ForkLastUser => {
+                        let (result, notice) = match backend.fork_last_user_message() {
+                            Ok(text) => (Ok(text.clone()), Some(text)),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::ExportTranscript => {
+                        let (result, notice) = match backend.export_transcript() {
+                            Ok(text) => (Ok(text.clone()), Some(text)),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::Rewind => {
+                        let (result, notice) = match backend.rewind_conversation() {
+                            Ok(text) => (Ok(text.clone()), Some(text)),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::RetractLastUser => {
+                        // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
+                        let (result, notice) = match backend.retract_last_message() {
+                            Ok(text) => (Ok(text.clone()), Some(format!("Retracted: {text}"))),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::EditLastUser(content) => {
+                        // 打断已在键位处即时触发（UI 线程）；这里只执行编辑。
+                        let (result, notice) = match backend.edit_last_message(content) {
+                            Ok(text) => (Ok(text.clone()), Some(text)),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::AskBtw(question) => {
+                        let (result, notice) = match backend.ask_btw(question) {
+                            // 答案文本直接上屏（notice 模式），result 只作成败信号。
+                            Ok(answer) => {
+                                (Ok(answer.clone()), Some(format!("[btw answer] {answer}")))
+                            }
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::BringBackBtw => {
+                        let (result, notice) = match backend.bring_back_btw() {
+                            Ok(text) => (Ok(text.clone()), Some(text)),
+                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
                 };
                 if results.send(response).is_err() {
                     break;
@@ -113,25 +290,58 @@ fn join_backend(worker: JoinHandle<()>) -> io::Result<()> {
         .map_err(|_| io::Error::other("The conversation backend stopped unexpectedly."))
 }
 
+/// 测试钩子：与 drain_backend_results 同一收尾逻辑，直接喂响应（btw notice 断言用）。
+#[cfg(test)]
+fn drain_backend_results_test_hook(app: &mut AppState, responses: &[BackendResponse]) {
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    for response in responses {
+        drain_one_response(app, response.clone(), &sender);
+    }
+}
+
+/// 单条响应收尾（drain_backend_results 与测试钩子共用）。
+fn drain_one_response(
+    app: &mut AppState,
+    response: BackendResponse,
+    commands: &Sender<BackendCommand>,
+) {
+    app.interrupt_handle = response.interrupt_handle;
+    if let Some(notice) = response.notice {
+        app.messages.push(UiMessage {
+            role: MessageRole::System,
+            content: notice,
+        });
+    }
+    // 动作响应（fork/export/btw）不是回合：不进 finish，避免空闲窗内把
+    // 已提交回合的回复吞掉（review P2-2）；毒化则立即禁用后端，
+    // 不等下一次注定失败的尝试（复评 notes）。
+    if !response.turn {
+        if response.session_error {
+            app.backend_available = false;
+            app.queued.clear();
+            app.status = "Session error; conversation may be incomplete.".to_string();
+        }
+        return;
+    }
+    if let Some(next) = app.finish(
+        response.result,
+        response.session_error,
+        response.unpersisted_response,
+    ) && commands.send(BackendCommand::Prompt(next)).is_err()
+    {
+        app.backend_available = false;
+        app.finish(Err(BackendError::Unavailable), false, None);
+    }
+}
+
 fn drain_backend_results(
     app: &mut AppState,
     results: &Receiver<BackendResponse>,
-    commands: &Sender<String>,
+    commands: &Sender<BackendCommand>,
 ) {
     loop {
         match results.try_recv() {
-            Ok(response) => {
-                app.interrupt_handle = response.interrupt_handle;
-                if let Some(next) = app.finish(
-                    response.result,
-                    response.session_error,
-                    response.unpersisted_response,
-                ) && commands.send(next).is_err()
-                {
-                    app.backend_available = false;
-                    app.finish(Err(BackendError::Unavailable), false, None);
-                }
-            }
+            Ok(response) => drain_one_response(app, response, commands),
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 app.backend_available = false;
@@ -146,7 +356,7 @@ fn drain_backend_results(
     }
 }
 
-fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<String>) {
+fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendCommand>) {
     if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
         app.exit_requested = true;
         app.should_quit = true;
@@ -162,6 +372,92 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<String>) {
         }
         return;
     }
+    // btw 旁路（btw-side-channel）：busy 也可用——插问不干扰主任务；
+    // 空输入不发（无问题可问）；命令在 worker 通道排队，主回合结束后处理。
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+        if !app.backend_available || app.exit_requested || app.input.trim().is_empty() {
+            return;
+        }
+        let question = std::mem::take(&mut app.input);
+        app.messages.push(UiMessage {
+            role: MessageRole::BtwQuestion,
+            content: question.clone(),
+        });
+        if commands.send(BackendCommand::AskBtw(question)).is_err() {
+            app.backend_available = false;
+            app.finish(Err(BackendError::Unavailable), false, None);
+        }
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
+        if !app.backend_available || app.exit_requested {
+            return;
+        }
+        if commands.send(BackendCommand::BringBackBtw).is_err() {
+            app.backend_available = false;
+            app.finish(Err(BackendError::Unavailable), false, None);
+        }
+        return;
+    }
+    // 撤回 / 编辑（message-retract-edit）：busy 也可用——活跃 turn 先打断：
+    // UI 线程即时 trigger（worker 串行处理命令，动作本身要等回合结束才执行，
+    // 只有这里能在回合进行中触到打断标志），再发动作命令排队。
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+        if !app.backend_available || app.exit_requested {
+            return;
+        }
+        if app.busy
+            && let Some(handle) = app.interrupt_handle.as_ref()
+        {
+            handle.trigger();
+            app.status = "Interrupting; retract queued...".to_string();
+        }
+        if commands.send(BackendCommand::RetractLastUser).is_err() {
+            app.backend_available = false;
+            app.finish(Err(BackendError::Unavailable), false, None);
+        }
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+        if !app.backend_available || app.exit_requested || app.input.trim().is_empty() {
+            return;
+        }
+        // 编辑 = 用输入框文本替换最近一条 user 消息（新分支新记录，原文永存）。
+        // 空输入不发（无可编辑文本）。
+        if app.busy
+            && let Some(handle) = app.interrupt_handle.as_ref()
+        {
+            handle.trigger();
+            app.status = "Interrupting; edit queued...".to_string();
+        }
+        let content = std::mem::take(&mut app.input);
+        if commands
+            .send(BackendCommand::EditLastUser(content))
+            .is_err()
+        {
+            app.backend_available = false;
+            app.finish(Err(BackendError::Unavailable), false, None);
+        }
+        return;
+    }
+    // 分叉 / 导出：忙时忽略（活跃 turn 不可改历史，ADR-0017 硬语义同口径）；
+    // 后端不支持时键位静默（测试 mock 后端走默认 Err 文本，提示不友好，故先探测）。
+    if key.modifiers.contains(KeyModifiers::CONTROL) && app.session_actions.is_some() {
+        let command = match key.code {
+            KeyCode::Char('f') if !app.busy => Some(BackendCommand::ForkLastUser),
+            KeyCode::Char('e') if !app.busy => Some(BackendCommand::ExportTranscript),
+            // 对话级回溯（conversation-rewind）：忙时忽略，与分叉/导出同闸。
+            KeyCode::Char('r') if !app.busy => Some(BackendCommand::Rewind),
+            _ => None,
+        };
+        if let Some(command) = command
+            && commands.send(command).is_err()
+        {
+            app.backend_available = false;
+            app.finish(Err(BackendError::Unavailable), false, None);
+        }
+        return;
+    }
     if app.exit_requested {
         return;
     }
@@ -169,7 +465,7 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<String>) {
     match key.code {
         KeyCode::Enter => {
             if let Some(prompt) = app.submit()
-                && commands.send(prompt).is_err()
+                && commands.send(BackendCommand::Prompt(prompt)).is_err()
             {
                 app.backend_available = false;
                 app.finish(Err(BackendError::Unavailable), false, None);
@@ -264,7 +560,9 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
 enum MessageRole {
     User,
     Queued,
+    BtwQuestion,
     Assistant,
+    System,
     Error,
 }
 
@@ -273,7 +571,9 @@ impl MessageRole {
         match self {
             Self::User => "You",
             Self::Queued => "Queued",
+            Self::BtwQuestion => "btw",
             Self::Assistant => "Agent",
+            Self::System => "Session",
             Self::Error => "Error",
         }
     }
@@ -282,7 +582,9 @@ impl MessageRole {
         match self {
             Self::User => Color::Green,
             Self::Queued => Color::Yellow,
+            Self::BtwQuestion => Color::Yellow,
             Self::Assistant => Color::Cyan,
+            Self::System => Color::DarkGray,
             Self::Error => Color::Red,
         }
     }
@@ -304,6 +606,10 @@ struct AppState {
     exit_requested: bool,
     should_quit: bool,
     status: String,
+    /// 后端是否支持分叉 / 导出（不支持时键位忽略，不刷错误）。
+    session_actions: Option<SessionActions>,
+    /// 运行中注入队列句柄（None = 后端不支持，busy 提交走回合后投递）。
+    injection_queue: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
 }
 
 impl Default for AppState {
@@ -318,9 +624,15 @@ impl Default for AppState {
             exit_requested: false,
             should_quit: false,
             status: "Ready.".to_string(),
+            session_actions: None,
+            injection_queue: None,
         }
     }
 }
+
+/// 分叉 / 导出的能力探测句柄（由 run_tui 启动时对后端探测一次）。
+#[derive(Clone, Copy)]
+struct SessionActions;
 
 impl AppState {
     /// 不忙时直接发出；忙时入队（转 Queued 显示），回合结束后按序投递。
@@ -331,6 +643,14 @@ impl AppState {
 
         let prompt = std::mem::take(&mut self.input);
         if self.busy {
+            // 运行中注入：同一条排队消息同步进内核队列，工具边界即注入
+            // （回合结束后 finish 照常 pop——若本轮未到边界，两边队列各有一份，
+            // finish 投递进 journal 前内核 drain 会先消费注入份，结果仍一条）。
+            if let Some(queue) = self.injection_queue.as_ref()
+                && let Ok(mut pending) = queue.lock()
+            {
+                pending.push_back(prompt.clone());
+            }
             self.queued.push_back(prompt.clone());
             self.messages.push(UiMessage {
                 role: MessageRole::Queued,
@@ -399,13 +719,49 @@ impl AppState {
             return None;
         }
 
-        // 排队消息接续投递：转正为 busy 并送后端。
+        // 排队消息接续投递 + 注入对账：busy 提交的镜像有两份（UI queued +
+        // 注入队列）。内核 drain-all：镜像不在注入队列 = 已被内核工具边界消费，
+        // 丢弃镜像、不作为新回合重发（规格硬语义）；镜像仍在注入队列 = 未消费，
+        // 转正为下一回合投递并从注入队列移除（防同回合内再次注入重复）。
+        // 后端不支持注入（句柄 None）时走既有接续投递。
+        if self.injection_queue.is_some() {
+            while let Some(front) = self.queued.front().cloned() {
+                if self.injection_queue_contains(&front) {
+                    self.queued.pop_front();
+                    self.remove_from_injection_queue(&front);
+                    self.busy = true;
+                    self.status = "Working...".to_string();
+                    return Some(front);
+                }
+                self.queued.pop_front();
+            }
+            return None;
+        }
         if let Some(next) = self.queued.pop_front() {
             self.busy = true;
             self.status = "Working...".to_string();
             return Some(next);
         }
         None
+    }
+
+    /// 消息是否仍在注入队列中等待内核消费。内容比对在无重复内容时精确；
+    /// 重复内容跨边界并存是已知边界情形（观察等价或少数一条），不做计数对账。
+    fn injection_queue_contains(&self, prompt: &str) -> bool {
+        self.injection_queue
+            .as_ref()
+            .and_then(|queue| queue.lock().ok())
+            .is_some_and(|pending| pending.iter().any(|queued| queued == prompt))
+    }
+
+    /// 从注入队列移除一条（转正投递时调用，防止该消息再被边界注入重复）。
+    fn remove_from_injection_queue(&self, prompt: &str) {
+        if let Some(queue) = self.injection_queue.as_ref()
+            && let Ok(mut pending) = queue.lock()
+            && let Some(position) = pending.iter().position(|queued| queued == prompt)
+        {
+            pending.remove(position);
+        }
     }
 }
 
@@ -571,6 +927,58 @@ mod tests {
     }
 
     #[test]
+    fn fork_and_export_keys_dispatch_only_when_idle_and_capable() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+
+        // 后端不支持动作：键位静默，不发命令。
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // 支持动作 + 空闲：Ctrl+F / Ctrl+E 分别发出分叉、导出命令。
+        app.session_actions = Some(super::SessionActions);
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::ForkLastUser)
+        ));
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::ExportTranscript)
+        ));
+
+        // 忙时忽略：不发命令（活跃 turn 不可改历史）。
+        app.busy = true;
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
     fn session_error_clears_queued_prompts() {
         let mut app = app_with_input("first");
         app.submit();
@@ -727,7 +1135,10 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &commands,
         );
-        assert_eq!(receiver.try_recv().ok().as_deref(), Some("hi"));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(super::BackendCommand::Prompt("hi".to_owned()))
+        );
 
         super::handle_key(
             &mut app,
@@ -758,7 +1169,9 @@ mod tests {
             .expect("start backend worker");
         let mut app = app_with_input("first");
         command_sender
-            .send(app.submit().expect("submit prompt"))
+            .send(super::BackendCommand::Prompt(
+                app.submit().expect("submit prompt"),
+            ))
             .expect("send prompt");
         app.input = "second".to_string();
         assert_eq!(app.submit(), None);
@@ -775,7 +1188,7 @@ mod tests {
         assert_eq!(app.messages[2].content, "response to first");
         assert_eq!(next.as_deref(), Some("second"));
         command_sender
-            .send(next.expect("queued prompt"))
+            .send(super::BackendCommand::Prompt(next.expect("queued prompt")))
             .expect("send queued");
         let response = result_receiver
             .recv_timeout(Duration::from_secs(2))
@@ -818,7 +1231,9 @@ mod tests {
             .expect("start backend worker");
         let mut app = app_with_input("first");
         command_sender
-            .send(app.submit().expect("submit prompt"))
+            .send(super::BackendCommand::Prompt(
+                app.submit().expect("submit prompt"),
+            ))
             .expect("send prompt");
         let response = result_receiver
             .recv_timeout(Duration::from_secs(2))
@@ -846,6 +1261,40 @@ mod tests {
     }
 
     #[test]
+    fn finish_skips_injected_mirror_and_keeps_queue_hint() {
+        // 有注入句柄的后端：busy 提交进 UI queued + 注入队列；finish 弹出镜像时
+        // 发现内核还没消费（仍在注入队列队首）→ 不重复投递，但保持排队提示。
+        let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let mut app = AppState {
+            backend_available: true,
+            busy: true,
+            injection_queue: Some(std::sync::Arc::clone(&queue)),
+            ..AppState::default()
+        };
+        app.input = "mid-turn nudge".to_string();
+        assert_eq!(app.submit(), None);
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(queue.lock().expect("queue").len(), 1);
+
+        // 内核未消费注入（镜像仍在注入队列）→ finish 转正投递并从注入队列移除
+        //（防同回合重复注入），busy 转正。
+        let next = app.finish(Ok("answer".to_string()), false, None);
+        assert_eq!(next.as_deref(), Some("mid-turn nudge"));
+        assert!(app.busy);
+        assert_eq!(queue.lock().expect("queue").len(), 0);
+        assert_eq!(app.queued.len(), 0);
+
+        // 内核已消费注入（镜像不在注入队列）→ 镜像丢弃，不作为新回合重发。
+        app.busy = true;
+        app.queued.push_back("already injected".to_owned());
+        let next = app.finish(Ok("answer 2".to_string()), false, None);
+        assert_eq!(next, None);
+        assert!(!app.busy);
+        assert_eq!(app.queued.len(), 0);
+    }
+
+    #[test]
     fn response_and_failure_restore_ready_state() {
         let mut app = app_with_input("first");
         app.submit();
@@ -860,5 +1309,242 @@ mod tests {
         assert!(!app.busy);
         assert_eq!(app.messages[3].role, MessageRole::Error);
         assert_eq!(app.messages[3].content, "Request failed.");
+    }
+
+    #[test]
+    fn ctrl_b_submits_btw_while_busy() {
+        use super::{BackendCommand, handle_key};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = app_with_input("what does this error mean?");
+        app.busy = true;
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        // busy 也可提交：命令发出、输入框清空、transcript 有 [btw] 问题行。
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(BackendCommand::AskBtw(
+                "what does this error mean?".to_owned()
+            ))
+        );
+        assert!(app.input.is_empty());
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.role == MessageRole::BtwQuestion
+                    && message.content == "what does this error mean?")
+        );
+
+        // 空输入被拒：无命令发出。
+        app.input = "   ".to_owned();
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(app.input, "   ");
+    }
+
+    #[test]
+    fn ctrl_u_and_ctrl_w_dispatch_retract_and_edit() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState {
+            input: "edited text".to_owned(),
+            ..AppState::default()
+        };
+
+        // Ctrl+U：发撤回命令（busy 也可用——先打断语义）。
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::RetractLastUser)
+        ));
+
+        // Ctrl+W：带输入框文本发编辑命令。
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::EditLastUser(content))
+                if content == "edited text"
+        ));
+        assert!(app.input.is_empty());
+
+        // 空输入 Ctrl+W：不发（无可编辑文本）。
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // busy 下 Ctrl+U 仍发命令（先打断，与 btw 同款 busy 可用）。
+        app.busy = true;
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::RetractLastUser)
+        ));
+    }
+
+    #[test]
+    fn retract_response_notice_carries_retracted_text() {
+        use std::sync::mpsc;
+
+        let (sender, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+
+        // turn:false 动作响应：notice 含被撤文本，不进 finish。
+        super::drain_one_response(
+            &mut app,
+            super::BackendResponse {
+                result: Ok("second question".to_owned()),
+                notice: Some("Retracted: second question".to_owned()),
+                turn: false,
+                session_error: false,
+                unpersisted_response: None,
+                interrupt_handle: None,
+            },
+            &sender,
+        );
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.role == MessageRole::System
+                    && message.content.contains("Retracted: second question"))
+        );
+        let _ = receiver.try_recv();
+    }
+
+    #[test]
+    fn ctrl_r_dispatches_rewind_only_when_idle_and_capable() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+
+        // 不支持会话动作：键位静默（无命令）。
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // 支持动作 + 空闲：发出回溯命令。
+        app.session_actions = Some(super::SessionActions);
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::Rewind)
+        ));
+
+        // 忙时忽略：不发命令（活跃 turn 不可改历史）。
+        app.busy = true;
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn rewind_response_is_notice_only_and_keeps_state() {
+        use std::sync::mpsc;
+
+        let (sender, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+
+        // turn:false 动作响应：成功只推 notice，不进 finish；busy 保持 false。
+        super::drain_one_response(
+            &mut app,
+            super::BackendResponse {
+                result: Ok("Rewound; the last exchange stays in the session file.".to_owned()),
+                notice: Some("Rewound; the last exchange stays in the session file.".to_owned()),
+                turn: false,
+                session_error: false,
+                unpersisted_response: None,
+                interrupt_handle: None,
+            },
+            &sender,
+        );
+        assert!(app.messages.iter().any(|message| {
+            message.role == MessageRole::System
+                && message
+                    .content
+                    .contains("Rewound; the last exchange stays in the session file.")
+        }));
+        let _ = receiver.try_recv();
+    }
+
+    #[test]
+    fn ctrl_g_brings_back_latest_btw_as_notice() {
+        use super::{BackendCommand, handle_key};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = app_with_input("");
+        app.busy = true;
+
+        handle_key(
+            &mut app,
+            crossterm::event::KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert_eq!(receiver.try_recv().ok(), Some(BackendCommand::BringBackBtw));
+
+        // 动作响应（turn=false）只推 notice 行，不进 finish、不动 busy。
+        let mut app2 = app_with_input("");
+        app2.busy = true;
+        super::drain_backend_results_test_hook(
+            &mut app2,
+            &[super::BackendResponse {
+                result: Ok("Brought the latest btw answer back; it will join the conversation at the next tool boundary.".to_owned()),
+                notice: Some("Brought the latest btw answer back; it will join the conversation at the next tool boundary.".to_owned()),
+                turn: false,
+                session_error: false,
+                unpersisted_response: None,
+                interrupt_handle: None,
+            }],
+        );
+        assert!(app2.busy);
+        assert!(app2.messages.iter().any(|message| {
+            message.role == MessageRole::System
+                && message
+                    .content
+                    .contains("Brought the latest btw answer back")
+        }));
+        assert!(
+            !app2
+                .messages
+                .iter()
+                .any(|message| message.role == MessageRole::Assistant)
+        );
     }
 }

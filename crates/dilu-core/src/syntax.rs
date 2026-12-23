@@ -71,7 +71,7 @@ pub enum SyntaxError {
     ParseUnavailable,
 }
 
-fn language_for(path: &Path) -> Option<tree_sitter::Language> {
+pub(crate) fn language_for(path: &Path) -> Option<tree_sitter::Language> {
     let extension = path.extension()?.to_str()?;
     let lowered = extension.to_ascii_lowercase();
     LANGUAGES

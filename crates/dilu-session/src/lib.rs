@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +90,7 @@ impl From<io::Error> for SessionError {
 
 pub struct SessionStore {
     file: File,
+    file_path: PathBuf,
     records: Vec<SessionRecord>,
     indices: HashMap<String, usize>,
     poisoned: bool,
@@ -97,23 +98,30 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
+        let file_path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .read(true)
-            .open(path)?;
+            .open(&file_path)?;
         let mut reader = file.try_clone()?;
         let mut contents = Vec::new();
         reader.read_to_end(&mut contents)?;
 
         let mut store = Self {
             file,
+            file_path,
             records: Vec::new(),
             indices: HashMap::new(),
             poisoned: false,
         };
         store.load(&contents)?;
         Ok(store)
+    }
+
+    /// 会话文件路径（派生文件如导出文本写在其旁；只读访问不触碰会话字节）。
+    pub fn path(&self) -> &Path {
+        &self.file_path
     }
 
     pub fn append(&mut self, record: SessionRecord) -> Result<(), SessionError> {

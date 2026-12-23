@@ -1,0 +1,226 @@
+//! 技能开放标准兼容（`.agents/skills/` + SKILL.md）。
+//!
+//! 只读发现面：扫描 workspace 单层技能目录，解析 frontmatter 的
+//! `name`/`description`，生成每技能一行的索引文本。索引常驻上下文，
+//! 正文由模型经既有只读工具按需获取（design D0）。非测试代码无写路径。
+
+use std::path::Path;
+
+/// 单个技能的索引条目。
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    /// SKILL.md 相对 workspace 的路径（索引里给模型用）。
+    pub path: String,
+}
+
+/// 索引行描述截断上限：索引是常驻上下文，超长描述只留头部。
+const DESCRIPTION_LIMIT: usize = 160;
+
+/// 扫描 `<workspace>/.agents/skills/*/SKILL.md` 生成索引文本。
+/// 返回空字符串表示无技能或全部无效；损坏条目跳过并尾注（design D3）。
+pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
+    let skills_dir = workspace.join(".agents").join("skills");
+    let entries = match std::fs::read_dir(&skills_dir) {
+        Ok(entries) => entries,
+        // 目录不存在：无技能面，不是错误。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+
+    let mut skill_entries = Vec::new();
+    let mut invalid_count = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let skill_md = entry.path().join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        match parse_frontmatter(&skill_md) {
+            Some((name, description)) => {
+                let path = skill_md
+                    .strip_prefix(workspace)
+                    .unwrap_or(&skill_md)
+                    .to_string_lossy()
+                    .into_owned();
+                skill_entries.push(SkillEntry {
+                    name,
+                    description,
+                    path,
+                });
+            }
+            None => invalid_count += 1,
+        }
+    }
+
+    if skill_entries.is_empty() && invalid_count == 0 {
+        return Ok(String::new());
+    }
+
+    let mut index = String::from("## 可用技能（.agents/skills）\n\n");
+    index.push_str("正文不在此处；需要时按路径用只读工具读取对应 SKILL.md。\n\n");
+    for entry in &skill_entries {
+        index.push_str(&format!(
+            "- {}: {}（路径：{}）\n",
+            entry.name,
+            truncate_description(&entry.description),
+            entry.path
+        ));
+    }
+    if invalid_count > 0 {
+        index.push_str(&format!("\n（跳过 {invalid_count} 个无效技能条目）\n"));
+    }
+    Ok(index)
+}
+
+/// 解析 SKILL.md frontmatter，返回 (name, description)。
+/// 无 `---` 围栏、缺 name、围栏内非 `key: value` 行的 name 键 → None。
+fn parse_frontmatter(path: &Path) -> Option<(String, String)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut lines = content.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut name = None;
+    let mut description = None;
+    let mut closed = false;
+    for line in lines {
+        let line = line.trim();
+        if line == "---" {
+            closed = true;
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim().trim_matches('"').trim_matches('\'');
+            match key.trim() {
+                "name" if !value.is_empty() => name = Some(value.to_owned()),
+                "description" => description = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    // 有开头围栏但无闭合：解析失败，不把正文当 frontmatter（评审 P2）。
+    if !closed {
+        return None;
+    }
+    Some((name?, description.unwrap_or_default()))
+}
+
+fn truncate_description(description: &str) -> &str {
+    match description.char_indices().nth(DESCRIPTION_LIMIT) {
+        Some((index, _)) if description.len() > index => &description[..index],
+        _ => description,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_SKILL_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_workspace() -> std::io::Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "dilu-skills-{}-{}",
+            std::process::id(),
+            NEXT_SKILL_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn write_skill(root: &Path, name: &str, frontmatter: &str, body: &str) -> std::io::Result<()> {
+        let dir = root.join(".agents").join("skills").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\n{frontmatter}---\n\n{body}"),
+        )
+    }
+
+    #[test]
+    fn two_valid_skills_produce_two_index_lines() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        write_skill(
+            &root,
+            "alpha",
+            "name: alpha\ndescription: \"First skill\"\n",
+            "# Alpha\nBody text.",
+        )?;
+        write_skill(
+            &root,
+            "beta",
+            "name: beta\ndescription: Second skill\n",
+            "# Beta",
+        )?;
+
+        let index = collect_skill_index(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert!(index.contains("- alpha: First skill（路径：.agents/skills/alpha/SKILL.md）"));
+        assert!(index.contains("- beta: Second skill（路径：.agents/skills/beta/SKILL.md）"));
+        assert!(!index.contains("跳过"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_skills_directory_yields_empty_index() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        let index = collect_skill_index(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(index, "");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_entries_are_skipped_with_a_note() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        // 缺 name。
+        write_skill(&root, "broken", "description: no name here\n", "body")?;
+        // 无 frontmatter。
+        let plain = root.join(".agents").join("skills").join("plain");
+        fs::create_dir_all(&plain)?;
+        fs::write(plain.join("SKILL.md"), "# no frontmatter")?;
+        // 合法的一个。
+        write_skill(&root, "good", "name: good\ndescription: works\n", "body")?;
+
+        let index = collect_skill_index(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert!(index.contains("- good: works"));
+        assert!(index.contains("跳过 2 个无效技能条目"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_skill_files_are_ignored() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        // 目录里没有 SKILL.md：不计数也不进索引。
+        let dir = root.join(".agents").join("skills").join("empty-dir");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("README.md"), "not a skill")?;
+
+        let index = collect_skill_index(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(index, "");
+        Ok(())
+    }
+
+    /// 有开头围栏无闭合：解析失败跳过，不把正文当 frontmatter（评审 P2）。
+    #[test]
+    fn unclosed_frontmatter_is_skipped() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        let dir = root.join(".agents").join("skills").join("open");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: open\n\n正文里有 name: 冒不出 frontmatter\n",
+        )?;
+
+        let index = collect_skill_index(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert!(index.contains("跳过 1 个无效技能条目"));
+        Ok(())
+    }
+}

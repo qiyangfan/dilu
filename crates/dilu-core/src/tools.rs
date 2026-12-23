@@ -1,5 +1,5 @@
 mod context;
-mod file;
+pub(crate) mod file;
 mod permissions;
 mod process;
 mod search;
@@ -15,29 +15,64 @@ use serde_json::Value;
 use crate::ToolDefinition;
 use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
+
+use crate::tools::delegate::DelegateTool;
 pub use background::{BackgroundStatusTool, BackgroundTaskTable};
+pub use codemode::{CodeModeLimits, CodeModeTool};
 pub use context::{
     ContextCompressTool, ContextControl, ContextDecompressTool, ContextSearchTool,
     ContextStatusTool, OverlayUpdate,
 };
 pub use file::{EditFileTool, ReadFileTool, WriteFileTool};
 pub mod background;
+pub mod codemode;
+pub mod delegate;
 pub use permissions::{ApplicationAuthorizer, PermissionTier};
-pub use process::BashTool;
+pub use process::{BashTool, is_sensitive_environment_name};
 pub use search::SearchFilesTool;
 pub use web::{WebSearchError, WebSearchProvider, WebSearchResult, WebSearchTool};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolAction {
-    ReadFile { path: PathBuf },
-    WriteFile { path: PathBuf },
-    EditFile { path: PathBuf },
-    RunCommand { command: String, workspace: PathBuf },
-    SearchFiles { query: String },
-    WebSearch { query: String },
+    ReadFile {
+        path: PathBuf,
+    },
+    WriteFile {
+        path: PathBuf,
+    },
+    EditFile {
+        path: PathBuf,
+    },
+    RunCommand {
+        command: String,
+        workspace: PathBuf,
+    },
+    SearchFiles {
+        query: String,
+    },
+    WebSearch {
+        query: String,
+    },
     ReadBackgroundTasks,
+    /// 委托子代理：prompt + 请求档位（只能比父会话严）+ 是否后台。
+    Delegate {
+        prompt: String,
+        tier: Option<PermissionTier>,
+        background: bool,
+    },
     ReadContextControl,
+    /// 插件热启停（plugin_manager，ADR-0016 决策 3/7）：改模型可见工具面，
+    /// 按执行类审批——只读/写档不得变更能力面（权限只减不增）。
+    ManagePlugins,
+    /// MCP 服务器工具调用（mcp.<server>.<tool>）；按执行类审批（mcp-client D0）。
+    McpCall {
+        server: String,
+        tool: String,
+    },
 }
+
+/// 委托深度封顶：父会话(0) → 子代理(1) → 孙代理(2) 后不得再委托。
+pub const MAX_DELEGATION_DEPTH: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthorizationDecision {
@@ -48,6 +83,11 @@ pub enum AuthorizationDecision {
 
 pub trait ToolAuthorizer: Send + Sync {
     fn authorize(&self, action: &ToolAction) -> AuthorizationDecision;
+
+    /// 本授权器绑定的档位（委托档位继承的基准；只读默认）。
+    fn tier(&self) -> PermissionTier {
+        PermissionTier::ReadOnly
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,21 +102,33 @@ pub enum ToolErrorKind {
     CommandTimeout,
     SearchUnavailable,
     SearchFailed,
+    /// MCP 服务器不可用（连接断开 / 握手失败 / 服务器报错）。
+    McpUnavailable,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolError {
     pub kind: ToolErrorKind,
+    /// 可选的补充说明；有值时优先于 kind 默认文本（如委托注记需随错误回传）。
+    pub detail: Option<String>,
 }
 
 impl ToolError {
     pub const fn new(kind: ToolErrorKind) -> Self {
-        Self { kind }
+        Self { kind, detail: None }
+    }
+
+    pub fn with_message(mut self, detail: String) -> Self {
+        self.detail = Some(detail);
+        self
     }
 }
 
 impl fmt::Display for ToolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(detail) = &self.detail {
+            return formatter.write_str(detail);
+        }
         let message = match self.kind {
             ToolErrorKind::AuthorizationDenied => "tool action was denied",
             ToolErrorKind::AuthorizationIndeterminate => "tool action could not be authorized",
@@ -88,6 +140,7 @@ impl fmt::Display for ToolError {
             ToolErrorKind::CommandTimeout => "command exceeded its timeout",
             ToolErrorKind::SearchUnavailable => "web search service is unavailable",
             ToolErrorKind::SearchFailed => "search request failed",
+            ToolErrorKind::McpUnavailable => "MCP server is unavailable",
         };
         formatter.write_str(message)
     }
@@ -102,6 +155,13 @@ pub struct ToolContext<'a> {
     background_tasks: Option<BackgroundTaskTable>,
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<SyntaxValidator>>,
+    /// LSP 前置缝（ADR-0014）：None = 未启用，纯 AST；Some = 先问语义层。
+    symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    /// 委托深度：父会话 0，子代理上下文 1；达 MAX_DELEGATION_DEPTH 即拒再委托。
+    delegation_depth: usize,
+    /// 委托档位降档注记（宽档请求被压回继承档时填充，随 tool 结果回传）。
+    /// Mutex 而非 RefCell：子代理线程要持有整个 ToolContext（Send+Sync 需要）。
+    delegation_notes: std::sync::Mutex<Vec<String>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -118,6 +178,8 @@ impl<'a> ToolContext<'a> {
             background_tasks: None,
             context_control: None,
             syntax_validator: None,
+            symbol_enhancer: None,
+            delegation_depth: 0,
         }
     }
 
@@ -136,6 +198,9 @@ impl<'a> ToolContext<'a> {
             background_tasks: None,
             context_control: None,
             syntax_validator: None,
+            symbol_enhancer: None,
+            delegation_depth: 0,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -156,6 +221,9 @@ impl<'a> ToolContext<'a> {
             background_tasks: Some(background_tasks),
             context_control: None,
             syntax_validator: None,
+            symbol_enhancer: None,
+            delegation_depth: 0,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -176,6 +244,9 @@ impl<'a> ToolContext<'a> {
             background_tasks: None,
             context_control: Some(context_control),
             syntax_validator: None,
+            symbol_enhancer: None,
+            delegation_depth: 0,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -196,6 +267,9 @@ impl<'a> ToolContext<'a> {
             background_tasks: None,
             context_control: None,
             syntax_validator: Some(syntax_validator),
+            symbol_enhancer: None,
+            delegation_depth: 0,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -209,6 +283,42 @@ impl<'a> ToolContext<'a> {
 
     pub fn syntax_validator(&self) -> Option<&SyntaxValidator> {
         self.syntax_validator.as_deref()
+    }
+
+    /// LSP 前置缝（只读访问）：工具缝据此先问语义层再降级 AST。
+    pub fn symbol_enhancer(&self) -> Option<&Arc<dyn crate::symbol::SymbolNavigationEnhancer>> {
+        self.symbol_enhancer.as_ref()
+    }
+
+    /// 当前授权档位（委托档位继承的基准）。
+    pub fn tier(&self) -> PermissionTier {
+        self.authorizer.tier()
+    }
+
+    /// 当前委托深度（父会话 0）。
+    pub fn delegation_depth(&self) -> usize {
+        self.delegation_depth
+    }
+
+    /// 委托深度封顶：达上限即拒再委托（宪法 Article 6，design D1）。
+    pub fn delegation_depth_exhausted(&self) -> bool {
+        self.delegation_depth >= MAX_DELEGATION_DEPTH
+    }
+
+    /// 记录委托侧注记（宽档压回继承档等），随 tool 结果回传父会话。
+    pub fn push_delegation_note(&self, note: String) {
+        if let Ok(mut notes) = self.delegation_notes.lock() {
+            notes.push(note);
+        }
+    }
+
+    /// 取走全部委托注记（取后清空）。
+    pub fn take_delegation_notes(&self) -> Vec<String> {
+        let mut notes = self
+            .delegation_notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *notes)
     }
 
     /// 写盘前语法校验：未接入校验器或语言无注册 grammar 时放行（ADR-0014 降级纪律）。
@@ -229,6 +339,8 @@ pub struct ToolContextBuilder<'a> {
     background_tasks: Option<BackgroundTaskTable>,
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<SyntaxValidator>>,
+    symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    delegation_depth: usize,
 }
 
 impl<'a> ToolContext<'a> {
@@ -259,6 +371,17 @@ pub trait Tool: NativePlugin + Send + Sync {
     fn definition(&self) -> ToolDefinition;
 
     fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError>;
+
+    /// 下转型钩子：宿主组装期需要取回工具内部句柄（如 delegate runner attach）。
+    /// 默认 None；需要下转型的工具自行返回 `Some(self)`。
+    fn as_delegate_tool(&self) -> Option<&DelegateTool> {
+        None
+    }
+
+    /// 下转型钩子：code mode 需组装期 attach 注册表（工具执行期查真名工具）。
+    fn as_code_mode_tool(&self) -> Option<&crate::tools::codemode::CodeModeTool> {
+        None
+    }
 }
 
 fn authorize(authorizer: &dyn ToolAuthorizer, action: &ToolAction) -> Result<(), ToolError> {
@@ -296,6 +419,30 @@ impl<'a> ToolContextBuilder<'a> {
         self
     }
 
+    /// LSP 前置缝注入（opt-in）：不调即纯 AST（spec lsp-bridge 默认关）。
+    pub fn with_symbol_enhancer(
+        mut self,
+        enhancer: Arc<dyn crate::symbol::SymbolNavigationEnhancer>,
+    ) -> Self {
+        self.symbol_enhancer = Some(enhancer);
+        self
+    }
+
+    /// Option 版本：None = 保持关（调用方按配置决定）。
+    pub fn with_symbol_enhancer_opt(
+        mut self,
+        enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    ) -> Self {
+        self.symbol_enhancer = enhancer;
+        self
+    }
+
+    /// 子代理上下文构造：委托深度比父上下文深一层。
+    pub fn with_delegation_depth(mut self, depth: usize) -> Self {
+        self.delegation_depth = depth;
+        self
+    }
+
     pub fn finish(self) -> Result<ToolContext<'a>, ToolError> {
         let workspace_path = (self.workspace_path)();
         let workspace_path = std::fs::canonicalize(&workspace_path)
@@ -309,6 +456,9 @@ impl<'a> ToolContextBuilder<'a> {
             background_tasks: self.background_tasks,
             context_control: self.context_control,
             syntax_validator: self.syntax_validator,
+            symbol_enhancer: self.symbol_enhancer,
+            delegation_depth: self.delegation_depth,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -346,7 +496,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(ToolError {
-                kind: ToolErrorKind::AuthorizationDenied
+                kind: ToolErrorKind::AuthorizationDenied,
+                detail: None,
             })
         ));
         assert!(!executed.get());
@@ -368,7 +519,8 @@ mod tests {
         assert!(matches!(
             result,
             Err(ToolError {
-                kind: ToolErrorKind::AuthorizationIndeterminate
+                kind: ToolErrorKind::AuthorizationIndeterminate,
+                detail: None,
             })
         ));
         assert!(!executed.get());

@@ -5,21 +5,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cap_std::fs::Dir;
+
 use dilu_core::agent::{AgentError, AgentJournal, InterruptFlag};
 use dilu_core::compression::{ContextSnapshot, SummaryOverlay, apply_summary_overlays};
 use dilu_core::plugins::PluginRegistry;
 use dilu_core::tools::{ApplicationAuthorizer, ContextControl};
-use dilu_core::{Message, Role, ToolCall};
+use dilu_core::{Message, ModelRequest, Role, ToolCall};
 use dilu_session::{SessionError, SessionRecord, SessionStore};
 use serde_json::{Value, json};
 
-use crate::config::{RegistryBuildError, RuntimeConfig};
+use crate::config::{McpConnectOutcome, RegistryBuildError, RuntimeConfig};
 use crate::tui::{BackendError, ConversationBackend};
+use dilu_core::instructions::collect_project_instructions;
+use dilu_core::memory;
+use dilu_core::skills::collect_skill_index;
 
 const SESSION_KIND: &str = "agent.session";
 const MESSAGE_KIND: &str = "agent.message";
+const BTW_KIND: &str = "agent.btw";
 const SUMMARY_OVERLAY_KIND: &str = "agent.summary_overlay";
 const SUMMARY_OVERLAY_REMOVE_KIND: &str = "agent.summary_overlay_remove";
+const BRANCH_KIND: &str = "agent.branch";
+const SESSION_ERROR_TEXT: &str = "Session error; conversation may be incomplete.";
 
 static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_SESSION_FILE: AtomicU64 = AtomicU64::new(0);
@@ -105,18 +113,34 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
 }
 
 pub struct RuntimeBackend {
-    registry: PluginRegistry,
+    registry: Arc<PluginRegistry>,
     authorizer: ApplicationAuthorizer,
     workspace: PathBuf,
     journal: SessionJournal,
     provider_id: String,
     model: String,
     context_token_limit: Option<u32>,
+    /// code mode 开关（config 决定注册与视图，runtime 只透传）。
+    code_mode_enabled: bool,
     background_tasks: dilu_core::tools::BackgroundTaskTable,
     syntax_validator: Arc<dilu_core::syntax::SyntaxValidator>,
+    /// LSP 语义缝（opt-in）：None = 未启用，纯 AST（lsp-bridge spec 默认关）。
+    symbol_enhancer: Option<Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer>>,
+    /// 会话首条 system 快照的项目指令（None = 发现失败或无内容）。
+    project_instructions: Option<String>,
+    /// 会话首条 system 快照的技能索引（None = 无技能或全部无效）。
+    skill_index: Option<String>,
+    /// 会话首条 system 快照的记忆索引（None = 无记忆目录或空白索引）。
+    memory_index: Option<String>,
+    /// hooks：配置 + 信任闸已在 build 时裁决，这里是加载结果。
+    hooks: dilu_core::hooks::HooksConfig,
+    /// trace：诊断订阅者（None = 未启用；启用时随总线挂载）。
+    trace: Option<std::sync::Arc<dilu_core::trace::TraceSubscriber>>,
     session_error: bool,
     unpersisted_response: Option<String>,
     interrupt_flag: Mutex<Option<dilu_core::agent::InterruptFlag>>,
+    /// 运行中注入队列：TUI busy 提交既入 UI 队列也入这里（prompt-injection-points）。
+    pending_injections: Arc<Mutex<std::collections::VecDeque<String>>>,
 }
 
 impl RuntimeBackend {
@@ -131,10 +155,90 @@ impl RuntimeBackend {
         )))
     }
 
+    /// 构造时顺带连接配置的 MCP 服务器；连接失败降级为警告返回值，不阻断启动。
+    /// 返回的警告文本只含服务器名与错误类别（不泄命令参数，mcp-client D3/D6）。
+    pub fn new_with_mcp(
+        config: &RuntimeConfig,
+        workspace: impl AsRef<Path>,
+        compat_env: Option<&str>,
+    ) -> Result<(Self, Vec<String>), RuntimeError> {
+        let mcp = config.connect_mcp_servers();
+        let warnings = mcp
+            .failures
+            .iter()
+            .map(|failure| {
+                format!(
+                    "MCP server '{}' unavailable: {}",
+                    failure.server, failure.message
+                )
+            })
+            .collect();
+        let backend = Self::build(config, workspace, mcp, compat_env)?;
+        Ok((backend, warnings))
+    }
+
     pub fn new(config: &RuntimeConfig, workspace: impl AsRef<Path>) -> Result<Self, RuntimeError> {
-        let registry = config.build_registry()?;
+        Self::build(config, workspace, config.connect_mcp_servers(), None)
+    }
+
+    fn build(
+        config: &RuntimeConfig,
+        workspace: impl AsRef<Path>,
+        mcp: McpConnectOutcome,
+        compat_env: Option<&str>,
+    ) -> Result<Self, RuntimeError> {
+        let registry = config.build_registry_with_mcp(&mcp, workspace.as_ref())?;
+        // 冻结前不可 attach；先 Arc 化再回填 delegate runner / code mode 注册表
+        // （design D5 循环解法；code mode 存裸指针，必须在 Arc 分配后取址防悬垂）。
+        let registry = Arc::new(registry);
+        if let Some(delegate) = registry
+            .tool("delegate")
+            .and_then(|tool| tool.as_delegate_tool())
+        {
+            delegate.runner().attach(Arc::clone(&registry));
+        }
+        if let Some(code_mode) = registry
+            .tool("code_mode")
+            .and_then(|tool| tool.as_code_mode_tool())
+        {
+            code_mode.attach(&registry);
+        }
         let authorizer = config.build_authorizer();
         let workspace = fs::canonicalize(workspace).map_err(RuntimeError::Workspace)?;
+        // hooks：加载 + 信任闸（fail closed：损坏/变更未确认 → 拒启；
+        // 无配置文件 → 空 hooks，零行为变化）。
+        let hooks = {
+            let dir = Dir::open_ambient_dir(&workspace, cap_std::ambient_authority())
+                .map_err(RuntimeError::Workspace)?;
+            match dilu_core::hooks::load_hooks_config(&dir, false) {
+                Ok(config) => config,
+                Err(error) => return Err(RuntimeError::Hooks(error.to_string())),
+            }
+        };
+        // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
+        let project_instructions = collect_project_instructions(&workspace, compat_env)
+            .ok()
+            .filter(|text| !text.is_empty());
+        let skill_index = collect_skill_index(&workspace)
+            .ok()
+            .filter(|text| !text.is_empty());
+        // 记忆索引会话首条 system 快照一次（memory-files D3）；读失败降级为无记忆。
+        let memory_index = memory::index_section(&workspace).ok().flatten();
+        // trace：默认关闭（无配置文件零行为）；损坏/越界配置只拒启用 trace 本身。
+        let trace = {
+            let dir = Dir::open_ambient_dir(&workspace, cap_std::ambient_authority())
+                .map_err(RuntimeError::Workspace)?;
+            match dilu_core::trace::load_trace_config(&dir) {
+                Ok(config) if config.enabled => {
+                    // 诊断口径：文件打开失败降级不启用（fail-open），不拒会话启动。
+                    let path = workspace.join(format!(".dilu/trace-{}.jsonl", std::process::id()));
+                    dilu_core::trace::TraceSubscriber::open(&path)
+                        .ok()
+                        .map(Arc::new)
+                }
+                Ok(_) | Err(_) => None,
+            }
+        };
         let session_path = resolve_session_file(config.session_file().map(Path::to_path_buf))
             .map_err(RuntimeError::SessionPath)?;
         let journal =
@@ -148,12 +252,32 @@ impl RuntimeBackend {
             provider_id: config.provider_plugin_id().to_owned(),
             model: config.model().to_owned(),
             context_token_limit: config.context_token_limit(),
+            code_mode_enabled: config.code_mode_enabled(),
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: config
+                .lsp_server_path()
+                .and_then(|server| dilu_lsp::LspSymbolBridge::connect(Path::new(server)))
+                .map(|bridge| {
+                    let enhancer: Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer> =
+                        Arc::new(bridge);
+                    enhancer
+                }),
+            project_instructions,
+            skill_index,
+            memory_index,
+            hooks,
+            trace,
             session_error: false,
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         })
+    }
+
+    /// 运行中注入句柄（TUI busy 提交时同步 push；prompt-injection-points 3.1）。
+    pub fn pending_injections(&self) -> Arc<Mutex<std::collections::VecDeque<String>>> {
+        self.pending_injections.clone()
     }
 }
 
@@ -177,10 +301,49 @@ impl ConversationBackend for RuntimeBackend {
         }
         .with_background_tasks(self.background_tasks.clone())
         .with_interrupt_flag(interrupt)
-        .with_syntax_validator(self.syntax_validator.clone());
+        .with_syntax_validator(self.syntax_validator.clone())
+        .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
+        .with_pending_injection(self.pending_injections.clone());
+        // 项目指令会话首条 system 快照一次（design D0）。
+        let agent = match self.project_instructions.as_ref() {
+            Some(text) if !text.is_empty() => agent.with_project_instructions(text.clone()),
+            _ => agent,
+        };
+        let agent = match self.skill_index.as_ref() {
+            Some(index) => agent.with_skill_index(index.clone()),
+            None => agent,
+        };
+        let agent = match self.memory_index.as_ref() {
+            Some(index) => agent.with_memory_index(index.clone()),
+            None => agent,
+        };
         let agent = match self.build_context_control() {
             Some(control) => agent.with_context_control(control),
             None => agent,
+        };
+        // code mode 渐进披露（D6）：开关在注册期已生效，视图按工具面自动决定。
+        let agent = if self.code_mode_enabled {
+            agent.with_visible_tools(dilu_core::agent::VisibleTools::CatalogWithSearch)
+        } else {
+            agent
+        };
+        // hooks 非空或 trace 启用才装配总线（两者皆无 → 无总线，零行为变化）。
+        let needs_bus = !self.hooks.is_empty() || self.trace.is_some();
+        let agent = if needs_bus {
+            let mut bus = dilu_core::events::EventBus::new();
+            if !self.hooks.is_empty() {
+                let subscriber = dilu_core::hooks::HookSubscriber::new(
+                    self.hooks.clone(),
+                    self.authorizer.tier(),
+                );
+                dilu_core::hooks::attach_hooks(&mut bus, subscriber);
+            }
+            if let Some(trace) = self.trace.as_ref() {
+                bus.subscribe(Box::new(Arc::clone(trace)));
+            }
+            agent.with_event_bus(Arc::new(bus))
+        } else {
+            agent
         };
         let result = agent.respond(prompt, &mut self.journal);
         if let Ok(mut slot) = self.interrupt_flag.lock() {
@@ -189,6 +352,10 @@ impl ConversationBackend for RuntimeBackend {
         self.session_error = matches!(&result, Err(AgentError::Session));
         self.unpersisted_response = agent.take_unpersisted_response();
         result.map_err(|_| BackendError::Failed)
+    }
+
+    fn pending_injections(&self) -> Option<Arc<Mutex<std::collections::VecDeque<String>>>> {
+        Some(RuntimeBackend::pending_injections(self))
     }
 
     fn is_session_error(&self) -> bool {
@@ -204,6 +371,201 @@ impl ConversationBackend for RuntimeBackend {
     fn interrupt_handle(&self) -> Option<InterruptFlag> {
         self.interrupt_flag.lock().ok()?.clone()
     }
+
+    /// 从最近一条用户消息分叉（session-fork-export design D5）。
+    /// busy 路径不会到这里（TUI 已拦）；分叉失败若毒化会话，走既有 session_error 面。
+    fn fork_last_user_message(&mut self) -> Result<String, String> {
+        let fork_point = self
+            .journal
+            .last_user_record_id()
+            .map(str::to_owned)
+            .ok_or_else(|| "No user message to fork from.".to_string())?;
+        match self.journal.fork_from(&fork_point).and_then(|()| {
+            // 活跃分支已变：落标记，重开才能落在新分支（spec「active branch changes」SHALL）。
+            self.journal.mark_branch()
+        }) {
+            Ok(()) => {
+                self.session_error = self.journal_poisoned();
+                if self.session_error {
+                    return Err("Session error; conversation may be incomplete.".to_string());
+                }
+                self.unpersisted_response = None;
+                Ok(format!(
+                    "Forked from message {fork_point}; earlier history kept in the session file."
+                ))
+            }
+            Err(SessionError::StorePoisoned) => {
+                self.session_error = true;
+                Err("Session error; conversation may be incomplete.".to_string())
+            }
+            Err(error) => Err(format!("Fork failed: {error}")),
+        }
+    }
+
+    /// 对话级回溯（conversation-rewind D4）：回退最近一条 user 消息交换，
+    /// busy 路径不会到这里（TUI 已拦）；毒化走既有 session_error 面。
+    /// 消息撤回（message-retract-edit D3/D4）：活跃回合先打断再撤回。
+    fn retract_last_message(&mut self) -> Result<String, String> {
+        if let Some(handle) = self.interrupt_handle() {
+            handle.trigger();
+        }
+        match self.journal.retract_last_user() {
+            Ok(text) => {
+                self.session_error = self.journal_poisoned();
+                if self.session_error {
+                    return Err("Session error; conversation may be incomplete.".to_string());
+                }
+                self.unpersisted_response = None;
+                Ok(text)
+            }
+            Err(SessionError::StorePoisoned) => {
+                self.session_error = true;
+                Err("Session error; conversation may be incomplete.".to_string())
+            }
+            Err(error) => Err(format!("Retract failed: {error}")),
+        }
+    }
+
+    /// 消息编辑（message-retract-edit D2/D4）：撤回 + 新 user 记录，先打断。
+    fn edit_last_message(&mut self, new_content: String) -> Result<String, String> {
+        if let Some(handle) = self.interrupt_handle() {
+            handle.trigger();
+        }
+        match self.journal.edit_last_user(new_content) {
+            Ok(()) => {
+                self.session_error = self.journal_poisoned();
+                if self.session_error {
+                    return Err("Session error; conversation may be incomplete.".to_string());
+                }
+                self.unpersisted_response = None;
+                Ok("Edited; a new message was appended on a new branch.".to_owned())
+            }
+            Err(SessionError::StorePoisoned) => {
+                self.session_error = true;
+                Err("Session error; conversation may be incomplete.".to_string())
+            }
+            Err(error) => Err(format!("Edit failed: {error}")),
+        }
+    }
+
+    fn rewind_conversation(&mut self) -> Result<String, String> {
+        let points = self.journal.user_branch_points();
+        if points.len() < 2 {
+            return Err("No earlier user message to rewind to.".to_string());
+        }
+        let latest = points[points.len() - 1].0.clone();
+        // rewind_to 内部已落 branch 标记（D3 步骤 3），无需重复。
+        match self.journal.rewind_to(&latest) {
+            Ok(()) => {
+                self.session_error = self.journal_poisoned();
+                if self.session_error {
+                    return Err("Session error; conversation may be incomplete.".to_string());
+                }
+                self.unpersisted_response = None;
+                Ok("Rewound; the last exchange stays in the session file.".to_owned())
+            }
+            Err(SessionError::StorePoisoned) => {
+                self.session_error = true;
+                Err("Session error; conversation may be incomplete.".to_string())
+            }
+            Err(error) => Err(format!("Rewind failed: {error}")),
+        }
+    }
+
+    /// 导出活跃分支到 <session>.export.txt（派生文件覆盖写；design D4/D5）。
+    fn export_transcript(&mut self) -> Result<String, String> {
+        let text = self
+            .journal
+            .export_text()
+            .map_err(|error| format!("Export failed: {error}"))?;
+        let export_path = self.journal.path().with_extension("export.txt");
+        let header_provider = self.provider_id.clone();
+        let header_model = self.model.clone();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        let body = format!(
+            "# dilu session export\n# provider: {header_provider}\n# model: {header_model}\n# exported_at_unix: {stamp}\n\n{text}\n"
+        );
+        std::fs::write(&export_path, body).map_err(|error| format!("Export failed: {error}"))?;
+        Ok(format!("Exported to {}", export_path.display()))
+    }
+
+    fn supports_session_actions(&self) -> bool {
+        true
+    }
+
+    fn ask_btw(&mut self, question: String) -> Result<String, String> {
+        // 背景上下文 = 主对话当前模型视图（overlay 应用后；design D1）。
+        // 快照/overlay 失败是 btw 自身失败（不动 session_error 面：后端仍可用）。
+        let snapshot = self
+            .journal
+            .load_context()
+            .map_err(|error| format!("btw failed: {error}"))?;
+        let mut view = apply_summary_overlays(
+            &snapshot.message_ids,
+            &snapshot.messages,
+            &snapshot.overlays,
+        )
+        .map_err(|_| "btw failed: session context is inconsistent.".to_owned())?;
+        view.push(Message {
+            role: Role::User,
+            content: question.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+        let provider = self
+            .registry
+            .provider(&self.provider_id)
+            .ok_or_else(|| format!("Provider {} is not available.", self.provider_id))?;
+        let response = provider
+            .complete(&ModelRequest {
+                model: self.model.clone(),
+                messages: view,
+                // 零工具：btw 是问答不是任务执行（design D1）。
+                tools: Vec::new(),
+                max_output_tokens: None,
+                temperature: None,
+            })
+            .map_err(|error| format!("btw failed: {error}"))?;
+        // 落盘为旁路记录（design D2）：问/答两条 agent.btw；毒化走 session_error 面。
+        if let Err(error) = self.journal.append_btw_exchange(&question, &response.text) {
+            self.session_error =
+                matches!(error, SessionError::StorePoisoned) || self.journal_poisoned();
+            if self.session_error {
+                return Err(SESSION_ERROR_TEXT.to_owned());
+            }
+            return Err(format!("btw failed: {error}"));
+        }
+        Ok(response.text)
+    }
+
+    fn bring_back_btw(&mut self) -> Result<String, String> {
+        let exchanges = self
+            .journal
+            .btw_exchanges()
+            .map_err(|error| format!("btw failed: {error}"))?;
+        let exchange = exchanges
+            .last()
+            .ok_or_else(|| "No btw exchange to bring back.".to_string())?;
+        let text = format!("[btw] {}\n[btw answer] {}", exchange.0, exchange.1);
+        let queue = RuntimeBackend::pending_injections(self);
+        queue
+            .lock()
+            .map_err(|_| "The injection queue is unavailable.".to_string())?
+            .push_back(text);
+        Ok(
+            "Brought the latest btw answer back; it will join the conversation at the next tool boundary."
+                .to_owned(),
+        )
+    }
+}
+
+impl RuntimeBackend {
+    /// journal 只暴露 Result 面，毒化以读探测（写失败后 load 即错）。
+    fn journal_poisoned(&self) -> bool {
+        self.journal.store_poisoned()
+    }
 }
 
 #[derive(Debug)]
@@ -212,6 +574,8 @@ pub enum RuntimeError {
     Workspace(io::Error),
     SessionPath(io::Error),
     Session(SessionError),
+    /// hooks 配置损坏或信任闸拒载（fail closed：带 hooks 配置就拒启）。
+    Hooks(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -223,6 +587,7 @@ impl std::fmt::Display for RuntimeError {
                 write!(formatter, "session path could not be prepared: {error}")
             }
             Self::Session(error) => write!(formatter, "session could not be opened: {error}"),
+            Self::Hooks(detail) => write!(formatter, "hooks config rejected: {detail}"),
         }
     }
 }
@@ -233,6 +598,7 @@ impl std::error::Error for RuntimeError {
             Self::Registry(error) => Some(error),
             Self::Workspace(error) | Self::SessionPath(error) => Some(error),
             Self::Session(error) => Some(error),
+            Self::Hooks(_) => None,
         }
     }
 }
@@ -249,6 +615,8 @@ pub struct SessionJournal {
     messages: Vec<Message>,
     message_record_ids: Vec<String>,
     overlays: Vec<SummaryOverlay>,
+    /// 活跃分支上最后一条 user 消息的记录 ID（分叉默认点；None = 尚无用户消息）。
+    last_user_record_id: Option<String>,
 }
 
 impl SessionJournal {
@@ -305,13 +673,282 @@ impl SessionJournal {
             }
         }
         let last_record_id = store.read_all()?.last().map(|record| record.id.clone());
-        Ok(Self {
+        let last_user_record_id = message_record_ids
+            .iter()
+            .zip(&messages)
+            .rev()
+            .find(|(_, message)| message.role == Role::User)
+            .map(|(id, _)| id.clone());
+        let mut journal = Self {
             store,
             last_record_id,
             messages,
             message_record_ids,
             overlays,
+            last_user_record_id,
+        };
+        // 活跃分支还原（design D2 修订）：一律按「末记录祖先链」重建——分叉后
+        // 续写记录接在分叉点（或 branch 标记）之下，末记录祖先链即活跃分支；
+        // 未分叉时该链 == 整文件线性重放，视图不变。branch 标记承担 spec
+        // 「活跃分支变化须留痕」的落盘义务，重开裁剪统一走末记录祖先链。
+        if let Some(tip) = journal
+            .store
+            .read_all()?
+            .last()
+            .map(|record| record.id.clone())
+        {
+            journal.activate_branch(&tip)?;
+        }
+        Ok(journal)
+    }
+
+    /// 把内存面切换到 tip 所在分支（read_path 祖先链重建消息与 overlay 视图）。
+    /// 存储不动，只裁剪内存视图；tip 不存在报错。
+    fn activate_branch(&mut self, tip: &str) -> Result<(), SessionError> {
+        let path = self.store.read_path(tip)?;
+        let mut messages = Vec::new();
+        let mut message_record_ids = Vec::new();
+        let mut overlays = Vec::new();
+        for (index, record) in path.iter().enumerate() {
+            if record.kind == MESSAGE_KIND {
+                messages.push(
+                    decode_message(&record.payload)
+                        .ok_or(SessionError::InvalidRecord { line: index + 1 })?,
+                );
+                message_record_ids.push(record.id.clone());
+            } else if record.kind == SUMMARY_OVERLAY_KIND {
+                let overlay = SummaryOverlay::from_payload(&record.payload)
+                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
+                let mut candidate = overlays.clone();
+                candidate.push(overlay.clone());
+                apply_summary_overlays(&message_record_ids, &messages, &candidate)
+                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
+                overlays.push(overlay);
+            } else if record.kind == SUMMARY_OVERLAY_REMOVE_KIND {
+                // 与 open 全量重放同逻辑：分支视图也消费 remove，否则已删 overlay 复活。
+                let remove_index = record
+                    .payload
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .filter(|index| *index < overlays.len())
+                    .ok_or(SessionError::InvalidRecord { line: index + 1 })?;
+                let mut candidate = overlays.clone();
+                candidate.remove(remove_index);
+                apply_summary_overlays(&message_record_ids, &messages, &candidate)
+                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
+                overlays.remove(remove_index);
+            }
+        }
+        self.last_record_id = Some(tip.to_owned());
+        self.messages = messages;
+        self.message_record_ids = message_record_ids;
+        self.overlays = overlays;
+        self.last_user_record_id = self
+            .message_record_ids
+            .iter()
+            .zip(&self.messages)
+            .rev()
+            .find(|(_, message)| message.role == Role::User)
+            .map(|(id, _)| id.clone());
+        Ok(())
+    }
+
+    /// 从既有记录分叉（design D1/D3）：存储只加记录不改历史；内存面切到
+    /// 分叉点所在分支，此后 append 逐条接在新分支上。
+    pub fn fork_from(&mut self, record_id: &str) -> Result<(), SessionError> {
+        // 校验分叉点存在且祖先链完整（不存在/环直接报错，不落盘）。
+        self.store.read_path(record_id)?;
+        self.activate_branch(record_id)
+    }
+
+    /// 显式标记活跃分支（append-only branch 记录；design D2）。
+    pub fn mark_branch(&mut self) -> Result<(), SessionError> {
+        let tip = self
+            .last_record_id
+            .clone()
+            .ok_or(SessionError::EmptyField("tip"))?;
+        let id = next_record_id();
+        let record = SessionRecord::new(
+            id.clone(),
+            self.last_record_id.clone(),
+            BRANCH_KIND.to_owned(),
+            json!({"tip": tip}),
+        );
+        self.store.append(record)?;
+        self.last_record_id = Some(id);
+        Ok(())
+    }
+
+    /// 分叉默认点：活跃分支最后一条 user 消息的记录 ID。
+    pub fn last_user_record_id(&self) -> Option<&str> {
+        self.last_user_record_id.as_deref()
+    }
+
+    /// btw 旁路问答落盘（btw-side-channel design D2）：问/答两条 agent.btw
+    /// 记录，parent 接当前活跃 tip；不产生 agent.message，消息面零变化。
+    pub fn append_btw_exchange(
+        &mut self,
+        question: &str,
+        answer: &str,
+    ) -> Result<(), SessionError> {
+        for (kind, text) in [("question", question), ("answer", answer)] {
+            let id = next_record_id();
+            let record = SessionRecord::new(
+                id.clone(),
+                self.last_record_id.clone(),
+                BTW_KIND.to_owned(),
+                json!({ kind: text }),
+            );
+            self.store.append(record)?;
+            self.last_record_id = Some(id);
+        }
+        Ok(())
+    }
+
+    /// 文件序（树先序即追加序）的全部 btw 问答对；重建 bring-back 面（D3）。
+    pub fn btw_exchanges(&self) -> Result<Vec<(String, String)>, SessionError> {
+        let mut exchanges = Vec::new();
+        let mut pending_question: Option<String> = None;
+        for record in self.store.read_all()? {
+            if record.kind != BTW_KIND {
+                continue;
+            }
+            if let Some(question) = record.payload.get("question").and_then(Value::as_str) {
+                pending_question = Some(question.to_owned());
+            } else if let Some(answer) = record.payload.get("answer").and_then(Value::as_str)
+                && let Some(question) = pending_question.take()
+            {
+                exchanges.push((question, answer.to_owned()));
+            }
+        }
+        Ok(exchanges)
+    }
+
+    /// 活跃分支全部 user 消息的 (记录 ID, 单行预览) 列表（conversation-rewind D2）：
+    /// 从内存面（activate_branch 已裁剪）过滤，预览截断 60 字符。
+    pub fn user_branch_points(&self) -> Vec<(String, String)> {
+        self.message_record_ids
+            .iter()
+            .zip(&self.messages)
+            .filter(|(_, message)| message.role == Role::User)
+            .map(|(id, message)| {
+                let preview = message.content.replace('\n', " ");
+                let mut cut = 60.min(preview.len());
+                while !preview.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let mut preview = preview[..cut].to_owned();
+                if cut < message.content.replace('\n', " ").len() {
+                    preview.push('…');
+                }
+                (id.clone(), preview)
+            })
+            .collect()
+    }
+
+    /// 撤回最近一条 user 消息（message-retract-edit D1）：回溯到它的前一条
+    /// user 处，返回被撤文本；原记录字节永存（Article 4）。
+    /// 至少要有一条更早的 user 可回溯（<2 点拒绝，与 rewind 口径一致）。
+    pub fn retract_last_user(&mut self) -> Result<String, SessionError> {
+        let points = self.user_branch_points();
+        if points.len() < 2 {
+            return Err(SessionError::RecordNotFound(String::from(
+                "no earlier user message",
+            )));
+        }
+        let (latest_id, _) = points[points.len() - 1].clone();
+        let latest_text = self
+            .messages
+            .iter()
+            .zip(&self.message_record_ids)
+            .rev()
+            .find(|(_, id)| **id == latest_id)
+            .map(|(message, _)| message.content.clone())
+            .ok_or(SessionError::RecordNotFound(latest_id.clone()))?;
+        self.rewind_to(&latest_id)?;
+        Ok(latest_text)
+    }
+
+    /// 编辑最近一条 user 消息（message-retract-edit D2）：撤回 + 新 user 记录
+    /// （原文永存于旧分支）；空白内容拒绝（不落盘）。
+    pub fn edit_last_user(&mut self, new_content: String) -> Result<(), SessionError> {
+        if new_content.trim().is_empty() {
+            return Err(SessionError::EmptyField("content"));
+        }
+        self.retract_last_user()?;
+        // append_message 面向 AgentLoop 返回 AgentError；此处统一映射回 SessionError。
+        self.append_message(&Message {
+            role: Role::User,
+            content: new_content,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         })
+        .map_err(|_| SessionError::StorePoisoned)?;
+        // 第二次标记与 rewind_to 内部标记重复；保留是为与 fork_from+mark_branch
+        // 的 uniform 风格一致（评审 Finding 4：冗余无害，重开语义已测）。
+        self.mark_branch()
+    }
+
+    /// 回溯掉指定 user 消息及其后的内容（conversation-rewind D3）：切换点 =
+    /// 它的前一条 user 消息；校验 user 记录 → 切分支视图 → 落 branch 标记。
+    /// 原分支记录字节原样保留。
+    pub fn rewind_to(&mut self, record_id: &str) -> Result<(), SessionError> {
+        // 目标必须存在且是 user 消息记录（非 user / 不存在都不落盘）。
+        let path = self.store.read_path(record_id)?;
+        let target = path
+            .last()
+            .ok_or(SessionError::RecordNotFound(record_id.to_owned()))?;
+        if target.kind != MESSAGE_KIND
+            || target.payload.get("role").and_then(Value::as_str) != Some("user")
+        {
+            return Err(SessionError::InvalidRecord { line: 0 });
+        }
+        // record_id 是「要回退掉的最近 user 消息」：切到它的前一条 user 消息处
+        // （单步回退，D1）——前一条不存在（< 2 个分支点）则无可回退。
+        let points = self.user_branch_points();
+        let position = points
+            .iter()
+            .position(|(id, _)| id == record_id)
+            .ok_or(SessionError::RecordNotFound(record_id.to_owned()))?;
+        if position == 0 {
+            return Err(SessionError::RecordNotFound(record_id.to_owned()));
+        }
+        let previous_user = points[position - 1].0.clone();
+        self.activate_branch(&previous_user)?;
+        self.mark_branch()
+    }
+
+    /// 存储毒化探测（写失败后所有读写都报 StorePoisoned）。
+    pub fn store_poisoned(&self) -> bool {
+        self.store.read_all().is_err()
+    }
+
+    /// 会话文件路径（导出派生文件写在其旁）。
+    pub fn path(&self) -> &std::path::Path {
+        self.store.path()
+    }
+
+    /// 活跃分支导出为可读文本（纯读派生物；design D4）。
+    /// 视图与 load_messages 一致（原始消息视图），行首带记录 ID 作引用锚。
+    pub fn export_text(&self) -> Result<String, SessionError> {
+        let mut lines = Vec::new();
+        for (index, message) in self.messages.iter().enumerate() {
+            let record_id = &self.message_record_ids[index];
+            let role = match message.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let suffix = message
+                .tool_call_id
+                .as_deref()
+                .map(|id| format!(" (tool_call_id: {id})"))
+                .unwrap_or_default();
+            lines.push(format!("[{record_id}] {role}: {}{suffix}", message.content));
+        }
+        Ok(lines.join("\n"))
     }
 }
 
@@ -329,6 +966,9 @@ impl AgentJournal for SessionJournal {
             encode_message(message),
         );
         self.store.append(record).map_err(|_| AgentError::Session)?;
+        if message.role == Role::User {
+            self.last_user_record_id = Some(id.clone());
+        }
         self.last_record_id = Some(id.clone());
         self.message_record_ids.push(id);
         self.messages.push(message.clone());
@@ -458,6 +1098,7 @@ mod tests {
 
     use dilu_core::agent::{AgentError, AgentJournal};
     use dilu_core::compression::{SummaryOverlay, ToolResultOffloader, apply_summary_overlays};
+    use dilu_core::memory::{MemoryIndexTool, MemoryWriteTool};
     use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry};
     use dilu_core::tools::{
         ApplicationAuthorizer, BashTool, ContextCompressTool, ContextStatusTool, PermissionTier,
@@ -938,6 +1579,340 @@ mod tests {
         }
     }
 
+    /// code-mode P1 回归：走 RuntimeConfig→RuntimeBackend::new 真实构建路径，
+    /// 生产 attach 回填必须生效（评审发现：手工 attach 的测试测不出漏接线）。
+    #[test]
+    fn runtime_backend_attaches_code_mode_registry_in_production_build()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let variables = HashMap::from([(
+            "GEMINI_API_KEY".to_owned(),
+            "very-secret-gemini-key".to_owned(),
+        )]);
+        let config = RuntimeConfig::from_env_map(&variables)?;
+        assert!(config.code_mode_enabled());
+        let backend = RuntimeBackend::new(&config, &directory.0)?;
+        let code_mode = backend
+            .registry
+            .tool("code_mode")
+            .and_then(|tool| tool.as_code_mode_tool())
+            .ok_or_else(|| std::io::Error::other("code_mode not registered in build"))?;
+
+        // 生产 Arc 化后回填已由 RuntimeBackend::build 完成：沙箱内 call_tool 查
+        // 注册表应能找到 read_file 定义（未 attach 时门面返回 registry not attached）。
+        let context = ToolContext::new(backend.workspace.as_path(), &backend.authorizer)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let result = code_mode.execute(
+            &json!({"code": "JSON.stringify(Object.keys(JSON.parse(call_tool('tool_catalog_probe', 'null'))).length)"}),
+            &context,
+        );
+        // 未映射的探针名会被安全拒绝（cannot authorize），但这已证明门面可达注册表；
+        // 关键断言：错误不能是 registry not attached（生产漏接线的特征）。
+        let payload = match result {
+            Ok(value) => value.to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            !payload.contains("registry not attached"),
+            "production attach missing: {payload}"
+        );
+        Ok(())
+    }
+
+    /// trace 装配（trace-subscriber 2.5）：无配置零行为；enabled 才建文件并随真实
+    /// 工具回合落 session_start / pre_tool_use / post_tool_use 三类 span。
+    #[test]
+    fn trace_disabled_by_default_and_enabled_runs_spans_through_real_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use dilu_core::tools::WriteFileTool;
+
+        // 无配置：不建文件，回合行为不变。
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("trace-off.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        registry.register(WriteFileTool)?;
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        let answer = backend
+            .respond("create a file".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        assert_eq!(answer, "The file was written.");
+        let trace_entries = std::fs::read_dir(directory.0.join(".dilu"))
+            .map(|entries| entries.collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(
+            trace_entries.is_empty(),
+            "no trace file expected without config"
+        );
+        drop(backend);
+        drop(trace_entries);
+
+        // 启用：真实回合产生 pre（含 digest）与 post span，且不含 payload 原文。
+        let directory = TempDirectory::new()?;
+        std::fs::create_dir(directory.0.join(".dilu"))?;
+        std::fs::write(directory.0.join(".dilu/trace.json"), r#"{"enabled": true}"#)?;
+        let trace_path = directory
+            .0
+            .join(format!(".dilu/trace-{}.jsonl", std::process::id()));
+        let session_path = directory.0.join("trace-on.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        registry.register(WriteFileTool)?;
+        let subscriber = dilu_core::trace::TraceSubscriber::open(&trace_path)?;
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: Some(Arc::new(subscriber)),
+        };
+        let answer = backend
+            .respond("create a file".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        assert_eq!(answer, "The file was written.");
+        drop(backend);
+
+        let trace = std::fs::read_to_string(&trace_path)?;
+        let events: Vec<String> = trace
+            .lines()
+            .filter_map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|span| span["event"].as_str().map(str::to_owned))
+            })
+            .collect();
+        assert!(
+            events.iter().any(|event| event == "session_start"),
+            "got: {trace}"
+        );
+        assert!(
+            events.iter().any(|event| event == "pre_tool_use"),
+            "got: {trace}"
+        );
+        assert!(
+            events.iter().any(|event| event == "post_tool_use"),
+            "got: {trace}"
+        );
+        // pre span 携带 16 位摘要；全文不含工具入参原文与全文 digest。
+        assert!(trace.contains("tool_input_digest"));
+        assert!(!trace.contains("from mock"), "payload leaked into trace");
+        assert!(!trace.contains("created.txt"));
+        Ok(())
+    }
+
+    /// session-fork-export 1.1（红）：分叉 / 活跃分支 / 导出 API 尚不存在。
+    /// session-fork-export 1.3：旧会话（无 branch 标记）重开行为不变。
+    #[test]
+    fn reopen_without_branch_marker_falls_back_to_trunk() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("legacy-session.jsonl");
+        let mut journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "legacy turn".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        let expected = journal.load_messages()?;
+        drop(journal);
+
+        let reopened = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        assert_eq!(reopened.load_messages()?, expected);
+        Ok(())
+    }
+
+    /// session-fork-export 2.2：RuntimeBackend 集成——mock 回合 → fork → 续对话 → 导出。
+    #[test]
+    fn backend_fork_and_export_round_trip_through_runtime() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("fork-e2e.jsonl");
+        struct PlainProvider(AtomicUsize);
+        impl NativePlugin for PlainProvider {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "provider.mock",
+                    permissions: &[],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Provider(self)
+            }
+        }
+        impl Provider for PlainProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+                Ok(ModelResponse {
+                    text: format!("reply {}", self.0.fetch_add(1, Ordering::Relaxed)),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                })
+            }
+            fn metadata(&self, _: &str) -> ModelMetadata {
+                ModelMetadata::default()
+            }
+        }
+
+        let mut registry = PluginRegistry::default();
+        registry.register(PlainProvider(AtomicUsize::new(0)))?;
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        assert!(backend.supports_session_actions());
+
+        let answer = backend
+            .respond("first question".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        assert_eq!(answer, "reply 0");
+
+        // 分叉：回合已结束，应成功并给出提示文本。
+        let fork_notice = backend
+            .fork_last_user_message()
+            .map_err(std::io::Error::other)?;
+        assert!(fork_notice.contains("Forked from message"));
+        // 分叉后续对话落新分支。
+        let answer = backend
+            .respond("second take".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer after fork"))?;
+        assert_eq!(answer, "reply 1");
+
+        // 导出：落 <session>.export.txt，含元信息头与消息行。
+        let export_notice = backend.export_transcript().map_err(std::io::Error::other)?;
+        let export_path = session_path.with_extension("export.txt");
+        assert!(export_notice.contains(export_path.to_string_lossy().as_ref()));
+        let exported = std::fs::read_to_string(&export_path)?;
+        assert!(exported.contains("# dilu session export"));
+        assert!(exported.contains("# provider: provider.mock"));
+        assert!(exported.contains("["));
+        // 导出无凭据：会话里从没有过密钥，防回归断言。
+        assert!(!exported.contains("very-secret"));
+        // 会话文件在 fork + 续对话 + 导出后仍可重开且新分支消息在。
+        drop(backend);
+        let reopened = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let view = reopened.load_messages()?;
+        // 全视图精确断言：重开必须落在分叉分支（含续对话），不含被弃回复
+        // （review P1-1）。首回合自动加 system，视图 = [system, u1, 分叉后续 u2, a2]。
+        assert_eq!(view.len(), 4, "view: {view:?}");
+        assert_eq!(view[0].role, Role::System);
+        assert_eq!(view[1].content, "first question");
+        assert_eq!(view[2].content, "second take");
+        assert_eq!(view[3].content, "reply 1");
+        Ok(())
+    }
+
+    #[test]
+    fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("fork-session.jsonl");
+        let mut journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let user = Message {
+            role: Role::User,
+            content: "first question".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let answer = Message {
+            role: Role::Assistant,
+            content: "first answer".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        journal.append_message(&user)?;
+        journal.append_message(&answer)?;
+        let ids = journal.load_context()?.message_ids;
+        let bytes_before_fork = std::fs::read(&session_path)?;
+
+        // 从第一条用户消息分叉；旧字节与新分支互不破坏。
+        journal.fork_from(&ids[0])?;
+        assert!(std::fs::read(&session_path)?.starts_with(&bytes_before_fork));
+        let follow_up = Message {
+            role: Role::User,
+            content: "second take".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        journal.append_message(&follow_up)?;
+        let view = journal.load_messages()?;
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].content, "first question");
+        assert_eq!(view[1].content, "second take");
+        journal.mark_branch()?;
+
+        // 重开落标记分支；导出纯读且带记录 ID。
+        drop(journal);
+        let reopened = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let reopened_view = reopened.load_messages()?;
+        assert_eq!(reopened_view.len(), 2);
+        assert_eq!(reopened_view[1].content, "second take");
+        let bytes_before_export = std::fs::read(&session_path)?;
+        let text = reopened.export_text()?;
+        assert!(text.contains(&format!("[{}]", ids[0])));
+        assert!(text.contains("first question"));
+        assert!(text.contains("second take"));
+        assert!(!text.contains("first answer"));
+        assert_eq!(std::fs::read(&session_path)?, bytes_before_export);
+        Ok(())
+    }
+
     #[test]
     fn mock_provider_executes_tool_and_replays_the_complete_turn()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -947,18 +1922,26 @@ mod tests {
         registry.register(MockProvider(AtomicUsize::new(0)))?;
         registry.register(WriteFileTool)?;
         let backend = RuntimeBackend {
-            registry,
+            registry: Arc::new(registry),
             authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
             model: "mock-model".to_owned(),
             context_token_limit: None,
+            code_mode_enabled: false,
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
             session_error: false,
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
         };
         let mut backend = backend;
 
@@ -980,6 +1963,343 @@ mod tests {
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("write-call"));
         assert_eq!(messages[4].content, "The file was written.");
         assert_eq!(std::fs::read(&session_path)?, bytes_before_reopen);
+        Ok(())
+    }
+
+    /// 委托端到端（subagent-delegate 3.1）：RuntimeBackend 组装下，执行档完成
+    /// 父子回路且摘要落父会话树；子代理中间 tool 消息不入会话（design D2）。
+    #[test]
+    fn backend_delegates_in_execute_tier_and_lands_summary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::VecDeque;
+
+        use dilu_core::tools::delegate::{DelegateTool, SubagentRunner};
+
+        struct DelegateScriptProvider(Arc<Mutex<VecDeque<ModelResponse>>>);
+
+        impl NativePlugin for DelegateScriptProvider {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "provider.mock",
+                    permissions: &[],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Provider(self)
+            }
+        }
+        impl Provider for DelegateScriptProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::Gemini
+            }
+            fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+                let mut queue = match self.0.lock() {
+                    Ok(queue) => queue,
+                    Err(_) => {
+                        return Err(ProviderError::new(ProviderErrorKind::InvalidResponse, None));
+                    }
+                };
+                queue
+                    .pop_front()
+                    .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+            }
+            fn metadata(&self, _: &str) -> ModelMetadata {
+                ModelMetadata::default()
+            }
+        }
+
+        // 调用序：req1 父（delegate 调用）→ req2 子（最终文本）→ req3 父（最终文本）。
+        let script = Arc::new(Mutex::new(VecDeque::from([
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "parent-call-1".to_owned(),
+                    name: "delegate".to_owned(),
+                    arguments: json!({"prompt": "summarize the workspace"}),
+                    provider_metadata: None,
+                }],
+                usage: None,
+            },
+            ModelResponse {
+                text: "sub summary".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+            ModelResponse {
+                text: "parent done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ])));
+
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("delegate-session.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(DelegateScriptProvider(Arc::clone(&script)))?;
+        let runner = Arc::new(SubagentRunner::new(directory.0.clone()));
+        registry.register(DelegateTool::new(
+            Arc::clone(&runner),
+            "provider.mock",
+            "mock-model",
+        ))?;
+        // design D5：注册表冻结后 attach。测试中父 backend 与子 runner 各持一份
+        // 等价注册表（生产路径为同一份，见 config.build_registry 的 attach 接线）。
+        let mut sub_registry = PluginRegistry::default();
+        sub_registry.register(DelegateScriptProvider(Arc::clone(&script)))?;
+        runner.attach(Arc::new(sub_registry));
+
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+
+        let answer = backend
+            .respond("delegate now".to_owned())
+            .map_err(|_| std::io::Error::other("delegate backend did not answer"))?;
+        assert_eq!(answer, "parent done");
+
+        // 会话树：system + user + assistant(delegate 调用) + tool(子摘要) + assistant(最终)。
+        drop(backend);
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2].tool_calls[0].name, "delegate");
+        assert!(
+            messages[3].content.contains("sub summary"),
+            "subagent summary must land in the parent session tree: {:?}",
+            messages[3].content
+        );
+        assert_eq!(messages[4].content, "parent done");
+        Ok(())
+    }
+
+    /// 项目指令注入端到端：首条 system 消息含 AGENTS.md 内容（project-instructions）。
+    #[test]
+    fn project_instructions_land_in_the_first_system_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("AGENTS.md"), "repo conventions")?;
+        let session_path = directory.0.join("instructions-session.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        let backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: Some("repo conventions".to_owned()),
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        let mut backend = backend;
+
+        backend
+            .respond("hello".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        drop(backend);
+
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert_eq!(messages[0].role, dilu_core::Role::System);
+        assert!(
+            messages[0].content.contains("repo conventions"),
+            "system must carry project instructions: {:?}",
+            messages[0].content
+        );
+        Ok(())
+    }
+
+    /// 技能索引入首条 system 消息（skills-compat 集成）。
+    #[test]
+    fn skill_index_lands_in_the_first_system_message() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let skill_dir = directory.0.join(".agents").join("skills").join("demo");
+        std::fs::create_dir_all(&skill_dir)?;
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill for tests\n---\n\n# Demo\n",
+        )?;
+        let session_path = directory.0.join("skills-session.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        let backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: Some(
+                "## 可用技能（.agents/skills）\n\n- demo: Demo skill for tests".to_owned(),
+            ),
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        let mut backend = backend;
+
+        backend
+            .respond("list skills".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        drop(backend);
+
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            messages[0].content.contains("demo: Demo skill for tests"),
+            "system must carry skill index: {:?}",
+            messages[0].content
+        );
+        Ok(())
+    }
+
+    /// 记忆索引入首条 system 消息（memory-files 集成，spec 场景 5）。
+    #[test]
+    fn memory_index_lands_in_the_first_system_message() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let memory_dir = directory.0.join(".dilu").join("memory");
+        std::fs::create_dir_all(&memory_dir)?;
+        std::fs::write(memory_dir.join("MEMORY.md"), "- api-keys: 密钥轮换记录\n")?;
+        let session_path = directory.0.join("memory-session.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        let backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: Some(
+                "## 长期记忆索引（.dilu/memory）\n\n- api-keys: 密钥轮换记录".to_owned(),
+            ),
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        let mut backend = backend;
+
+        backend
+            .respond("hello".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        drop(backend);
+
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            messages[0].content.contains("api-keys: 密钥轮换记录"),
+            "system must carry memory index: {:?}",
+            messages[0].content
+        );
+        Ok(())
+    }
+
+    /// 会话中写记忆不回灌本会话首条 system 快照（memory-files spec 场景 5 后半）。
+    #[test]
+    fn memory_write_during_session_does_not_replay_into_system_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("memory-no-replay.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        registry.register(MemoryWriteTool)?;
+        registry.register(MemoryIndexTool)?;
+        let backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        let mut backend = backend;
+
+        backend
+            .respond("hello".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        drop(backend);
+
+        // 磁盘上记忆已写入（mock 工具回合写的是 created.txt，此处直接补写记忆验证工具本身）；
+        // 再开同一会话文件确认首条 system 消息仍是原样（没有记忆段）。
+        let memory_dir = directory.0.join(".dilu").join("memory");
+        std::fs::create_dir_all(&memory_dir)?;
+        std::fs::write(
+            memory_dir.join("MEMORY.md"),
+            "- late: after session start\n",
+        )?;
+
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            !messages[0].content.contains("late: after session start"),
+            "first system snapshot must not replay memory written mid-session: {:?}",
+            messages[0].content
+        );
         Ok(())
     }
 
@@ -1037,18 +2357,26 @@ mod tests {
         registry.register(BackgroundE2EProvider(AtomicUsize::new(0)))?;
         registry.register(BashTool::new("bash", Vec::new()))?;
         let backend = RuntimeBackend {
-            registry,
+            registry: Arc::new(registry),
             authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
             model: "mock-model".to_owned(),
             context_token_limit: None,
+            code_mode_enabled: false,
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
             session_error: false,
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
         };
         let mut backend = backend;
 
@@ -1105,18 +2433,26 @@ mod tests {
         registry.register(ContextCompressTool)?;
         registry.register(ContextStatusTool)?;
         let backend = RuntimeBackend {
-            registry,
+            registry: Arc::new(registry),
             authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
             model: "mock-model".to_owned(),
             context_token_limit: None,
+            code_mode_enabled: false,
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
             session_error: false,
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
         };
         let mut backend = backend;
 
@@ -1241,5 +2577,683 @@ mod tests {
         fn shared_handle(&self) -> std::sync::Arc<dyn dilu_core::compression::SummaryExecutor> {
             std::sync::Arc::new(StubSummaryExecutor)
         }
+    }
+
+    /// 注入端到端（prompt-injection-points 3.1）：回合中 push 注入队列，
+    /// 工具边界后下一轮模型请求带 `[queued] ` 消息，journal 只多一条 user 记录。
+    struct ScriptProvider {
+        responses: Mutex<std::collections::VecDeque<ModelResponse>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl NativePlugin for ScriptProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.mock",
+                permissions: &[],
+            }
+        }
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+    impl Provider for ScriptProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Gemini
+        }
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            if let Ok(mut captured) = self.requests.lock() {
+                captured.push(request.clone());
+            }
+            let mut queue = match self.responses.lock() {
+                Ok(queue) => queue,
+                Err(_) => {
+                    return Err(ProviderError::new(ProviderErrorKind::InvalidResponse, None));
+                }
+            };
+            queue
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            ModelMetadata::default()
+        }
+    }
+
+    /// 注入端到端（prompt-injection-points 3.1）：回合中 push 注入队列，
+    /// 工具边界后下一轮模型请求带 `[queued] ` 消息，journal 只多一条 user 记录。
+    #[test]
+    fn backend_injects_queued_prompt_at_tool_boundary() -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::VecDeque;
+
+        // 调用序：req1 父（probe 调用）→ req2 父（注入后，最终文本）。
+        let provider = Arc::new(ScriptProvider {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "probe_tool".to_owned(),
+                        arguments: json!({"value": "seen"}),
+                        provider_metadata: None,
+                    }],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "with injection done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ])),
+            requests: Mutex::new(Vec::new()),
+        });
+
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("inject-session.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(ReadFileTool)?;
+        registry.register(provider.clone())?;
+
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+
+        // 第一回合：provoker 回合（工具调用 → 注入检查点 → 第二请求）。
+        // 注入队列在回合开始后（模拟 TUI busy 提交）push。
+        let queue = RuntimeBackend::pending_injections(&backend);
+        queue
+            .lock()
+            .map_err(|_| std::io::Error::other("queue poisoned"))?
+            .push_back("focus on file A".to_owned());
+
+        let answer = backend
+            .respond("inspect the workspace".to_owned())
+            .map_err(|_| std::io::Error::other("backend did not answer"))?;
+        assert_eq!(answer, "with injection done");
+
+        // 请求面：第二轮请求尾部是注入的 user 消息。
+        let captured = provider
+            .requests
+            .lock()
+            .map_err(|_| std::io::Error::other("requests poisoned"))?;
+        assert_eq!(captured.len(), 2);
+        assert!(
+            !captured[0]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[queued] "))
+        );
+        let injected = captured[1]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.as_str());
+        assert_eq!(injected, Some("[queued] focus on file A"));
+        drop(captured);
+
+        // 会话面：journal 有一条 [queued] user 记录；重开仍在（append-only 持久）。
+        drop(backend);
+        let journal = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            messages.iter().any(|message| message.role == Role::User
+                && message.content == "[queued] focus on file A")
+        );
+        Ok(())
+    }
+
+    // ---------- conversation-rewind（D5 1-4）----------
+
+    /// 回溯夹具：system + u1 + a1 + u2 + a2 五条消息，返回 journal 与各记录 ID。
+    fn rewind_fixture(
+        path: &std::path::Path,
+    ) -> Result<(SessionJournal, Vec<String>), Box<dyn std::error::Error>> {
+        let mut journal = SessionJournal::open(path, "provider.mock", "mock-model")?;
+        let script = [
+            (Role::System, "system prompt"),
+            (Role::User, "first question"),
+            (Role::Assistant, "first answer"),
+            (Role::User, "second question"),
+            (Role::Assistant, "second answer"),
+        ];
+        let mut ids = Vec::new();
+        for (role, content) in script {
+            let message = Message {
+                role,
+                content: content.to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            };
+            journal.append_message(&message)?;
+            let context = journal.load_context()?;
+            ids.push(context.message_ids[context.message_ids.len() - 1].clone());
+        }
+        Ok((journal, ids))
+    }
+
+    /// D5-1：回溯后视图截到最后一条 user；文件旧字节是前缀（原分支保留）。
+    #[test]
+    fn rewind_drops_last_exchange_from_view_but_not_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("rewind-session.jsonl");
+        let (mut journal, ids) = rewind_fixture(&path)?;
+        let bytes_before = std::fs::read(&path)?;
+
+        journal.rewind_to(&ids[3])?;
+        let view = journal.load_messages()?;
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[0].role, Role::System);
+        assert_eq!(view[1].role, Role::User);
+        assert_eq!(view[1].content, "first question");
+        // 原分支记录字节原样：回溯前缀不变。
+        assert!(std::fs::read(&path)?.starts_with(&bytes_before));
+        // 被回退记录仍可经自身路径读取（Article 4 永不删）。
+        // 回溯落了 branch 标记，祖先链含标记尾记录；消息记录 5 条全在。
+        let rewound = journal.store.read_path(&ids[4])?;
+        assert_eq!(rewound.len(), 6);
+        assert_eq!(journal.btw_exchanges()?, Vec::new());
+        Ok(())
+    }
+
+    /// D5-2：回溯落 branch 标记，重开落在回溯分支（不含被回退记录）。
+    #[test]
+    fn rewind_marks_branch_and_reopen_lands_on_it() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("rewind-mark.jsonl");
+        let (mut journal, ids) = rewind_fixture(&path)?;
+
+        journal.rewind_to(&ids[3])?;
+        // 回溯后续写接在 u1 之下，形成新活跃分支。
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "retry question".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        drop(journal);
+
+        let reopened = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+        let view = reopened.load_messages()?;
+        assert_eq!(view.len(), 3);
+        assert_eq!(view[1].content, "first question");
+        assert_eq!(view[2].content, "retry question");
+        assert!(
+            !view
+                .iter()
+                .any(|message| message.content == "second question"),
+            "rewound exchange must stay out of the reopened branch"
+        );
+        Ok(())
+    }
+
+    /// D5-3：少于两个分支点（无上一条 user）报错且不落盘。
+    #[test]
+    fn rewind_without_earlier_user_message_fails_without_appending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("rewind-short.jsonl");
+        let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "only question".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        let bytes_before = std::fs::read(&path)?;
+        let tip = {
+            let context = journal.load_context()?;
+            context.message_ids[context.message_ids.len() - 1].clone()
+        };
+
+        let result = journal.rewind_to(&tip);
+        assert!(result.is_err(), "single user message must not rewind");
+        assert_eq!(std::fs::read(&path)?, bytes_before);
+        Ok(())
+    }
+
+    /// D5-4：回溯目标非 user 记录被拒（视图与文件都不动）。
+    #[test]
+    fn rewind_to_non_user_record_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("rewind-assistant.jsonl");
+        let (mut journal, ids) = rewind_fixture(&path)?;
+        let bytes_before = std::fs::read(&path)?;
+
+        // ids[2] 是 assistant 记录。
+        assert!(journal.rewind_to(&ids[2]).is_err());
+        assert_eq!(std::fs::read(&path)?, bytes_before);
+        // 视图未变。
+        assert_eq!(journal.load_messages()?.len(), 5);
+        Ok(())
+    }
+
+    // ---------- message-retract-edit（D5 1-4）----------
+
+    /// D5-1：撤回返回被撤文本，视图截到前一条 user，文件前缀不变，旧记录可读。
+    #[test]
+    fn retract_returns_text_and_switches_branch_without_deleting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("retract-session.jsonl");
+        let (mut journal, ids) = rewind_fixture(&path)?;
+        let bytes_before = std::fs::read(&path)?;
+
+        let retracted = journal.retract_last_user()?;
+        assert_eq!(retracted, "second question");
+        let view = journal.load_messages()?;
+        assert_eq!(view.len(), 2);
+        assert_eq!(view[1].content, "first question");
+        // 撤回落 branch 标记后祖先链 6 条（5 消息 + 标记）；旧字节是前缀。
+        assert!(std::fs::read(&path)?.starts_with(&bytes_before));
+        let old_path = journal.store.read_path(&ids[4])?;
+        assert_eq!(old_path.len(), 6);
+        Ok(())
+    }
+
+    /// D5-2：编辑后视图以新文本收尾；旧记录仍在文件；重开落编辑分支。
+    #[test]
+    fn edit_appends_new_user_record_and_reopen_lands_on_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("edit-session.jsonl");
+        let (mut journal, ids) = rewind_fixture(&path)?;
+        let bytes_before = std::fs::read(&path)?;
+
+        journal.edit_last_user("second question, corrected".to_owned())?;
+        let view = journal.load_messages()?;
+        assert_eq!(
+            view.last().map(|message| message.content.as_str()),
+            Some("second question, corrected")
+        );
+        assert!(matches!(
+            view.last().map(|message| &message.role),
+            Some(Role::User)
+        ));
+        // 旧记录仍可读（原文永存）。
+        assert_eq!(journal.store.read_path(&ids[4])?.len(), 6);
+        // 新 user 记录追加（旧字节是前缀）。
+        assert!(std::fs::read(&path)?.starts_with(&bytes_before));
+        drop(journal);
+        let reopened = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+        assert_eq!(
+            reopened
+                .load_messages()?
+                .last()
+                .map(|message| message.content.as_str()),
+            Some("second question, corrected")
+        );
+        Ok(())
+    }
+
+    /// D5-3：单条 user 不可撤回；空白编辑拒绝且不落盘。
+    #[test]
+    fn retract_single_user_and_blank_edit_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let path = directory.0.join("retract-short.jsonl");
+        let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "only question".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        let bytes_before = std::fs::read(&path)?;
+
+        assert!(journal.retract_last_user().is_err());
+        assert!(journal.edit_last_user("   ".to_owned()).is_err());
+        assert_eq!(std::fs::read(&path)?, bytes_before);
+        Ok(())
+    }
+
+    /// D5-4：busy 打断前置——interrupt handle 存在时包装方法先 trigger。
+    #[test]
+    fn retract_and_edit_trigger_interrupt_before_action() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut fixture = btw_fixture(vec![
+            plain_response("first answer"),
+            plain_response("second answer"),
+        ])?;
+        let handle = dilu_core::agent::InterruptFlag::new();
+        if let Ok(mut slot) = fixture.backend.interrupt_flag.lock() {
+            *slot = Some(handle.clone());
+        }
+        fixture
+            .backend
+            .respond("first question".to_owned())
+            .map_err(|_| std::io::Error::other("turn failed"))?;
+
+        // handle 未触发时：retract 先 trigger 再动作。撤回需 >=2 条 user：
+        // 先补发第二条，让最近一条可撤；respond 结束会清标志槽（防回合间泄漏），
+        // 回合结束后重放同一 handle 模拟「回合进行中」的 busy 状态。
+        assert!(!handle.is_triggered());
+        fixture
+            .backend
+            .respond("second question".to_owned())
+            .map_err(|_| std::io::Error::other("second turn failed"))?;
+        if let Ok(mut slot) = fixture.backend.interrupt_flag.lock() {
+            *slot = Some(handle.clone());
+        }
+        fixture
+            .backend
+            .retract_last_message()
+            .map_err(|error| std::io::Error::other(format!("retract failed: {error}")))?;
+        assert!(handle.is_triggered());
+        Ok(())
+    }
+
+    /// btw 测试夹具：ScriptProvider 复用注入测试的同构（请求捕获 + 响应队列），
+    /// 另配一个 ReadFileTool 供主对话回合产生工具边界（bring-back 注入验证用）。
+    struct BtwFixture {
+        backend: RuntimeBackend,
+        provider: Arc<ScriptProvider>,
+        _directory: TempDirectory,
+        session_path: PathBuf,
+    }
+
+    fn btw_fixture(
+        main_responses: Vec<ModelResponse>,
+    ) -> Result<BtwFixture, Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("btw-session.jsonl");
+        let provider = Arc::new(ScriptProvider {
+            responses: Mutex::new(std::collections::VecDeque::from(main_responses)),
+            requests: Mutex::new(Vec::new()),
+        });
+        let mut registry = PluginRegistry::default();
+        registry.register(ReadFileTool)?;
+        registry.register(Arc::clone(&provider))?;
+        let backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        Ok(BtwFixture {
+            backend,
+            provider,
+            _directory: directory,
+            session_path,
+        })
+    }
+
+    fn plain_response(text: &str) -> ModelResponse {
+        ModelResponse {
+            text: text.to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn btw_answer_does_not_enter_main_conversation() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = btw_fixture(vec![
+            plain_response("main answer one"),
+            plain_response("btw side answer"),
+            plain_response("main answer two"),
+        ])?;
+        let main_one = fixture
+            .backend
+            .respond("first main question".to_owned())
+            .map_err(|_| std::io::Error::other("main turn failed"))?;
+        assert_eq!(main_one, "main answer one");
+
+        let btw = fixture
+            .backend
+            .ask_btw("side question".to_owned())
+            .map_err(|_| std::io::Error::other("btw failed"))?;
+        assert_eq!(btw, "btw side answer");
+
+        let main_two = fixture
+            .backend
+            .respond("second main question".to_owned())
+            .map_err(|_| std::io::Error::other("main turn failed"))?;
+        assert_eq!(main_two, "main answer two");
+
+        // 捕获序：两轮主回合 + 一轮 btw（btw 请求合法含问题，不在断言面）。
+        let captured = fixture
+            .provider
+            .requests
+            .lock()
+            .map_err(|_| std::io::Error::other("requests poisoned"))?;
+        assert_eq!(captured.len(), 3);
+        // 捕获序 = 调用序：主回合 1 → btw → 主回合 2。
+        // 两轮主回合都不含 btw 内容（btw 请求合法含问题，不在断言面）。
+        for index in [0, 2] {
+            assert!(
+                !captured[index]
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("side question"))
+            );
+            assert!(
+                !captured[index]
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("btw side answer"))
+            );
+        }
+        assert_eq!(
+            captured[2]
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::User)
+                .map(|message| message.content.as_str()),
+            Some("second main question")
+        );
+        drop(captured);
+
+        // 会话面：无 btw 的 agent.message 记录。
+        let journal = SessionJournal::open(&fixture.session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("side question"))
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("btw side answer"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn btw_exchange_persists_as_btw_records() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = btw_fixture(vec![
+            plain_response("main answer"),
+            plain_response("btw side answer"),
+        ])?;
+        fixture
+            .backend
+            .respond("main question".to_owned())
+            .map_err(|_| std::io::Error::other("main turn failed"))?;
+        let btw = fixture
+            .backend
+            .ask_btw("side question".to_owned())
+            .map_err(|_| std::io::Error::other("btw failed"))?;
+        assert_eq!(btw, "btw side answer");
+
+        // 文件里问/答两条 agent.btw 记录（Article 4：落盘永不删）。
+        let raw = std::fs::read_to_string(&fixture.session_path)?;
+        let question_records = raw
+            .lines()
+            .filter(|line| line.contains("\"agent.btw\""))
+            .count();
+        assert_eq!(question_records, 2);
+        assert!(raw.contains("side question"));
+        assert!(raw.contains("btw side answer"));
+
+        // 重开：活跃分支消息序列不含 btw 内容。
+        let journal = SessionJournal::open(&fixture.session_path, "provider.mock", "mock-model")?;
+        let messages = journal.load_messages()?;
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("btw side answer"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == Role::User && message.content == "main question")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bring_back_btw_injects_into_main_conversation() -> Result<(), Box<dyn std::error::Error>> {
+        // 调用序：主回合 1（普通）→ btw → bring-back → 主回合 2（probe 工具 → 注入 → 最终）。
+        let mut fixture = btw_fixture(vec![
+            plain_response("main answer one"),
+            plain_response("btw side answer"),
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: json!({"path": "artifact.txt"}),
+                    provider_metadata: None,
+                }],
+                usage: None,
+            },
+            plain_response("main answer two"),
+        ])?;
+        // 预置被读文件，工具调用成功产生 Tool 记录 → 注入检查点可达。
+        // （TempDirectory 保证 session_path 有父目录；unwrap 由测试模块放行规则覆盖。）
+        let workspace = fixture._directory.0.clone();
+        std::fs::write(workspace.join("artifact.txt"), "hello")?;
+        fixture
+            .backend
+            .respond("first main question".to_owned())
+            .map_err(|_| std::io::Error::other("main turn failed"))?;
+        fixture
+            .backend
+            .ask_btw("side question".to_owned())
+            .map_err(|_| std::io::Error::other("btw failed"))?;
+        fixture
+            .backend
+            .bring_back_btw()
+            .map_err(|_| std::io::Error::other("bring back failed"))?;
+
+        // 注入队列已含格式化文本（带 [btw] 标记）。
+        let queue = RuntimeBackend::pending_injections(&fixture.backend);
+        let queued = queue
+            .lock()
+            .map_err(|_| std::io::Error::other("queue poisoned"))?;
+        assert_eq!(queued.len(), 1);
+        let queued_text = queued[0].clone();
+        drop(queued);
+        assert!(queued_text.contains("[btw] side question"));
+        assert!(queued_text.contains("[btw answer] btw side answer"));
+
+        // 下一主回合工具边界注入该文本。
+        let answer = fixture
+            .backend
+            .respond("second main question".to_owned())
+            .map_err(|_| std::io::Error::other("main turn failed"))?;
+        assert_eq!(answer, "main answer two");
+        let captured = fixture
+            .provider
+            .requests
+            .lock()
+            .map_err(|_| std::io::Error::other("requests poisoned"))?;
+        let injected = captured[captured.len() - 1]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.as_str());
+        // 注入通道对队列文本统一加 [queued] 前缀（prompt-injection-points 既有语义），
+        // btw 标记随文本一起进入。
+        assert_eq!(injected, Some(format!("[queued] {queued_text}").as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn btw_bring_back_available_after_reopen() -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = btw_fixture(vec![plain_response("btw side answer")])?;
+        fixture
+            .backend
+            .ask_btw("side question".to_owned())
+            .map_err(|_| std::io::Error::other("btw failed"))?;
+
+        // 重开新 backend：bring-back 面从文件重建，全部视为未带回，可再次注入。
+        let directory = fixture._directory.0.clone();
+        let mut reopened = RuntimeBackend {
+            registry: {
+                let mut registry = PluginRegistry::default();
+                registry.register(ReadFileTool)?;
+                registry.register(Arc::clone(&fixture.provider))?;
+                Arc::new(registry)
+            },
+            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            workspace: directory.clone(),
+            journal: SessionJournal::open(&fixture.session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+        };
+        reopened
+            .bring_back_btw()
+            .map_err(|_| std::io::Error::other("bring back failed"))?;
+        let queue = RuntimeBackend::pending_injections(&reopened);
+        let queued = queue
+            .lock()
+            .map_err(|_| std::io::Error::other("queue poisoned"))?;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].contains("[btw] side question"));
+        drop(queued);
+        Ok(())
     }
 }

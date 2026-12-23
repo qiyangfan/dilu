@@ -17,8 +17,9 @@
 | 6 | 文档死链 | `make doclink`（scripts/linkcheck.py） | 本地 + CI | ✅ 已验红（2026-12-22，注入死链 exit 1；顺带抓到真死链一处） |
 | 7 | 规格校验 | `make spec-check`（openspec validate --all --strict） | 本地 + CI | 绿已验（空仓 exit 0）；⬜ 红待首个含缺陷 change |
 | 8 | workflow 语法 | `make ci-lint`（actionlint） | 本地 + CI | ✅ 已验红（2026-12-22，坏 YAML 注入 exit 1） |
-| 9 | CI 全量 | ci.yml `gate` job（1–4、6–8） | GitHub 阻断 | ⬜ 待首推后实跑 |
-| 10 | 安全扫描 | security.yml：gitleaks 全历史 + CodeQL（Rust） | GitHub 阻断 | ⬜ 待首推后实跑 |
+| 9 | 工具文档强校验 | `make tool-docs`（dilu tool-docs check：生成器真启动插件读运行时定义，与 docs/tools.md 逐字节比对；ADR-0016） | 本地 + CI | ✅ 已验红（2026-12-23，描述篡改注入报 drifted for 'background_status' exit 1，复原后绿；红绿实录见 openspec/changes/plugin-docs/red-record.md） |
+| 10 | CI 全量 | ci.yml `gate` job（1–4、6–9） | GitHub 阻断 | ⬜ 待首推后实跑 |
+| 11 | 安全扫描 | security.yml：gitleaks 全历史 + CodeQL（Rust） | GitHub 阻断 | ⬜ 待首推后实跑 |
 
 **首推后动作**：设分支保护，把 ci.yml 与 security.yml 的全部 job 设为 required check
 （QUALITY-BASELINE 口径：红灯必须拦合并，否则是纸面门禁）。
@@ -50,4 +51,3 @@
 | markdownlint / yamllint | 工具可用时进 CI（当前本机未装，装后按负向验收流程补红） |
 | commitcheck 提交格式脚本 | 提交格式出现漂移事实后 |
 | golden set / 评测基线进 CI | M0 退出判据的效率基准跑通后 |
-| 工具文档自动生成强校验 | M0 工具注册表定型后引入（dsh 思路：生成器真启动每个插件读定义；ADR-0016），漂移注入须红一次 |

@@ -4,10 +4,10 @@
 
 CARGO ?= cargo
 
-.PHONY: check fmt lint test deny secrets doclink spec-check ci-lint hooks
+.PHONY: check fmt lint test deny secrets doclink tool-docs spec-check ci-lint hooks
 
 ## 全量门禁 = 完成的唯一标准（开发与提交前必跑）
-check: fmt lint test deny secrets doclink spec-check ci-lint
+check: fmt lint test deny secrets tool-docs doclink spec-check ci-lint
 
 fmt: ## 格式校验
 	$(CARGO) fmt --all --check
@@ -28,6 +28,9 @@ secrets: ## gitleaks 扫工作区未提交内容（全历史扫描在 security.y
 
 doclink: ## 文档死链检查（本地路径与锚点）
 	@python3 scripts/linkcheck.py
+
+tool-docs: ## 工具文档强校验（ADR-0016：生成器真启动插件读定义，漂移即红）
+	$(CARGO) run --quiet -p dilu --locked -- tool-docs check
 
 spec-check: ## openspec 规格校验（缺失报错，不静默跳过）
 	@command -v openspec >/dev/null 2>&1 || { echo "缺 openspec: npm i -g @fission-ai/openspec"; exit 1; }

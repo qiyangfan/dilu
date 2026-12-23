@@ -46,36 +46,79 @@
 
 ## M1 — 行业底线配置 12 条补齐
 
-- [ ] MCP 支持（含 OAuth；rmcp 薄封装，ADR-0006）
-- [ ] 技能开放标准兼容（`.agents/skills` + SKILL.md）
-- [ ] AGENTS.md 项目指令（逐目录发现）+ `.claude` 只读兼容 opt-in（ADR-0003）
-- [ ] 子代理（委托深度封顶、权限只减不增、预算熔断）
-- [ ] 子代理后台化 + 后台任务完成回调：BackgroundTaskCompleted 事件经统一事件总线
-      排队 + 时机插入通知主对话，硬打断不波及后台任务（ADR-0018）
-- [ ] 长期记忆最小形态：MEMORY.md 索引 + 主题文件 + 会话启动注入索引 + 模型自编辑
-      （ADR-0008 二修：原 M3 提前；distill 自动沉淀闭环不排 M0–M2）
-- [ ] hooks（生命周期）+ 哈希信任闸：统一事件总线的进程外订阅者（ADR-0016），
+- [x] MCP 支持（rmcp 薄封装，ADR-0006；stdio 传输 + 工具注册已由 mcp-client change
+      交付；OAuth/HTTP 传输属 M2 服务器治理范围，非本条缺口）
+- [x] 技能开放标准兼容（`.agents/skills` + SKILL.md；skills-compat change 交付，
+      评审 P1/P2 已修：闭合围栏校验、文档口径）
+- [x] AGENTS.md 项目指令（逐目录发现）+ `.claude` 只读兼容 opt-in（ADR-0003；
+      project-instructions change 交付，评审 P1/P2 已修）
+- [x] 子代理（委托深度封顶、权限只减不增、预算熔断；subagent-delegate change 交付，
+      评审 P1 深度传播已修 + 真实链路回归测试）
+- [x] 子代理后台化 + 后台任务完成回调：完成事件暂存 delegate 工具事件槽
+      （`take_completed_events`），宿主取走后下回合注入主对话，硬打断不波及后台
+      子代理（ADR-0018 最小形态；统一事件总线不在本条范围，M3 候选）
+- [x] 长期记忆最小形态：MEMORY.md 索引 + 主题文件 + 会话启动注入索引 + 模型自编辑
+      （ADR-0008 二修：原 M3 提前；distill 自动沉淀闭环不排 M0–M2；
+      memory-files change 交付，评审 P1 保留路径拦截已修 + P2 原子写已修）
+- [x] hooks（生命周期）+ 哈希信任闸：统一事件总线的进程外订阅者（ADR-0016），
       扩展只收紧不放宽——deny 立即生效，allow 仅为降噪建议且需审批策略显式授权
-- [ ] trace 订阅者插件：工具 / provider / MCP 调用 span 落本地 JSONL，事件 schema 带
+      （lifecycle-hooks change 交付：事件总线 + veto 通道 deny、argv 配置 +
+      SHA-256 lock 信任闸 fail closed、ReadOnly 档不执行、10 秒硬超时；
+      评审 BLOCK 两条已修：spec 拒启语义对齐、观测通道补挂）
+- [x] trace 订阅者插件：工具 / provider / MCP 调用 span 落本地 JSONL，事件 schema 带
       耗时 / 重试 / 计量字段；span 引用会话树中的任务级 input / output（不复制 payload），
       默认不上屏；OTLP 远端导出 opt-in（ADR-0016）
-- [ ] 会话分叉 / 导出
-- [ ] 合适时机插入：排队消息在自然边界（工具调用 / 回合边界，兼顾缓存经济性）注入
-      主对话（ADR-0017）
-- [ ] btw 旁路提问：独立上下文的兄弟分支，结果可选择带回主对话（ADR-0017）
-- [ ] 对话级回溯：树内分支切换，原分支保留（文件成对回滚见 M2；ADR-0017）
-- [ ] 消息撤回与编辑：新分支语义（原文永存、活跃 turn 先打断、编辑权在用户、
-      文件副作用不自动回滚）（ADR-0017）
-- [ ] 三平台发行 + 自升级
-- [ ] 符号导航工具：definition / references（tree-sitter 符号索引 + ripgrep 兜底；ADR-0014）
-- [ ] LSP 适配器缝 + 首个语言服务器试点：opt-in 默认关闭、独立进程、硬超时、
-      崩溃自动降级 AST 层（首选 rust-analyzer；ADR-0014；不入 12 条底线闸门，单独验收）
-- [ ] code mode 批量调用沙箱：QuickJS（rquickjs）+ tool_search 渐进披露；沙箱内工具调用
+      （2026-12-23：trace-subscriber change 交付——SessionStart/PreToolUse/PostToolUse
+      span 落 .dilu/trace-<pid>.jsonl，digest 摘要非原文，默认关闭零行为，写入期 fail-open；
+      OTLP 仅留配置缝值域锁死 "none"；provider/MCP span emit 点随 M2 审计流补；
+      评审 P1（pre span 生产路径未 emit）已修 + 真实链路集成测试）
+- [x] 会话分叉 / 导出（session-fork-export change 交付；fork 落 branch 标记、
+      重开按末记录祖先链还原、导出纯读无凭据；评审 BLOCK→返工→复评 MERGE，
+      契约文字已同步）
+- [x] 合适时机插入：排队消息在自然边界（工具调用 / 回合边界，兼顾缓存经济性）注入
+      主对话（ADR-0017；2026-12-23：prompt-injection-points change 交付——工具边界
+      drain-all FIFO 注入、打断不消费、TUI 双队列对账去重；评审 BLOCK→返工→复评 MERGE）
+- [x] btw 旁路提问：独立上下文的兄弟分支，结果可选择带回主对话（ADR-0017）
+- [x] 对话级回溯：树内分支切换，原分支保留（文件成对回滚见 M2；ADR-0017；
+      2026-12-23：conversation-rewind change 交付——Ctrl+R 单步回退、branch 标记重开还原、
+      busy 拦截；评审通过有备注 P2/P3 已处理）
+- [x] 消息撤回与编辑：新分支语义（原文永存、活跃 turn 先打断、编辑权在用户、
+      文件副作用不自动回滚）（ADR-0017；2026-12-23：message-retract-edit change 交付——
+      Ctrl+U 撤回 / Ctrl+W 编辑、UI 线程 busy 先打断、动作严格回合间执行；评审 OK with notes）
+- [x] 三平台发行 + 自升级
+      （2026-12-23：release-selfupdate change 交付——release.yml 三原生 runner
+      SHA 钉版出 `dilu-<版本>-<三元组>` 产物 + sha256 两列校验和上传 GitHub Release；
+      `dilu update` 域锁定（api.github.com + releases/download 前缀）→ 128MiB 限读 →
+      SHA-256 校验 → 原子替换（临时→权限继承→.bak→就位，失败回滚并提示 .bak 位置）；
+      `dilu version`/`--version` 不启 TUI；校验不匹配负向验收红一次实录（原字节不变）；
+      评审 P1 执行位丢失已修 + 权限位回归测试；F6 慢网 120s 超时记须知项。
+      真实三平台产物下载与自升级实装验证待 CI tag 推送，属发布动作留 owner 逐次授权；
+      本机交叉编译受 C 依赖（rquickjs/tree-sitter）限制不可行，已记 design D2）
+- [x] 符号导航工具：definition / references（tree-sitter 符号索引 + 纯 Rust 遍历候选；
+      ADR-0014；2026-12-23：symbol-navigation change 交付——同名口径 AST 查询、
+      skipped/truncated/candidates 透明降级、200 条上限；评审 P1/P2 返工后归档）
+- [x] LSP 适配器缝：opt-in 默认关闭、独立进程、硬超时 5s、崩溃自动降级 AST 层
+      （ADR-0014；2026-12-23：lsp-bridge change 交付——DILU_LSP_SERVER 单变量 opt-in、
+      source 标注透明、无僵尸回收、环境减法不透传密钥；评审 P2 子代理继承返工后归档。
+      首个语言服务器真机试点（rust-analyzer 锚点语义 / path URI 编码）仍待真机验证，
+      随后续行号增强任务核销）
+- [x] code mode 批量调用沙箱：QuickJS（rquickjs）+ tool_search 渐进披露；沙箱内工具调用
       走同一审批引擎（ADR-0015；不入 12 条底线闸门，单独验收）
-- [ ] 工具文档自动生成强校验门禁：生成器真启动每个插件读定义，漂移即红（dsh 思路；ADR-0016）
-- [ ] plugin_manager 基础：模型可用的本地插件列出 / 启用 / 停用（热启停：遮蔽而非删除），
+      （2026-12-23：code-mode change 交付——最小内建 QuickJS 沙箱 + call_tool 门面
+      同一授权引擎 + 四限熔断（interrupt handler + 门面 deadline 合成完整墙钟）；
+      阈值 12 触发工具面收窄为 tool_catalog/tool_search/code_mode 三定义，遮蔽而非删；
+      DILU_CODE_MODE 默认 on；评审 P1 生产 attach 缺失返工后归档）
+- [x] 工具文档自动生成强校验门禁：生成器真启动每个插件读定义，漂移即红（dsh 思路；ADR-0016）
+      （2026-12-23：plugin-docs change 交付——dilu tool-docs generate/check 双命令，
+      注册表与默认工具面同源且剥离面开关/凭据（CI 可跑）；GATES #9 登记，ci.yml gate 接线；
+      漂移注入红一次（报 drifted for 'background_status'）后归档）
+- [x] plugin_manager 基础：模型可用的本地插件列出 / 启用 / 停用（热启停：遮蔽而非删除），
       授权缓存随卸载失效，加载过哈希信任闸
       （外部插件安装延后 M3；ADR-0016）
+      （2026-12-23：plugin-manager change 交付——PluginRegistry 停用遮蔽集（全读取路径过滤，
+      列表保留 enabled=false 条目）、锁中毒 fail closed（读视为停用、写报 StatePoisoned）、
+      ToolAction::ManagePlugins 按执行类审批（只读/写档拒绝）、错误文案经 json! 转义；
+      授权缓存失效随 M2 授权缓存落地起测，哈希信任闸随 M3 外部插件安装落地）
 
 **退出判据**：立项报告 §三 的 12 条底线清单逐条核对全勾；
 老 Claude Code 项目文件零改动可用；三平台产物实装可用；

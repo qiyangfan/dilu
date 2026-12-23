@@ -1,8 +1,16 @@
 pub mod agent;
 pub mod compression;
+pub mod docs_gen;
+pub mod events;
+pub mod hooks;
+pub mod instructions;
+pub mod memory;
 pub mod plugins;
+pub mod skills;
+pub mod symbol;
 pub mod syntax;
 pub mod tools;
+pub mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +33,7 @@ pub struct Message {
     pub tool_call_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,

@@ -20,7 +20,7 @@ env:
 
 jobs:
   gate:
-    name: 门禁（fmt/lint/test/deny/doclink/spec-check）
+    name: 门禁（fmt/lint/test/deny/doclink/tool-docs/spec-check）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -33,4 +33,4 @@ jobs:
         with:
           tool: cargo-deny,actionlint
       - name: CI 侧门禁（secrets 由 security.yml 全历史承担）
-        run: make fmt lint test deny doclink spec-check ci-lint
+        run: make fmt lint test deny doclink tool-docs spec-check ci-lint
