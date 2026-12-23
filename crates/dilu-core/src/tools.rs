@@ -90,6 +90,19 @@ pub trait ToolAuthorizer: Send + Sync {
     }
 }
 
+/// 沙箱启动缝（ADR-0005 / os-sandbox）：把平台沙箱启动器接进 bash 执行路径。
+/// 返回 Ok(()) 表示子进程已经按沙箱策略启动；Err 文案必须含原因（fail closed）。
+pub trait SandboxSpawn: Send + Sync {
+    /// 以给定 argv/cwd/环境启动沙箱子进程，返回已 spawn 的子进程。
+    fn spawn_sandboxed(
+        &self,
+        program: &std::path::Path,
+        args: &[String],
+        cwd: &std::path::Path,
+        environment: &[(String, String)],
+    ) -> Result<std::process::Child, String>;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ToolErrorKind {
     AuthorizationDenied,
@@ -157,11 +170,17 @@ pub struct ToolContext<'a> {
     syntax_validator: Option<Arc<SyntaxValidator>>,
     /// LSP 前置缝（ADR-0014）：None = 未启用，纯 AST；Some = 先问语义层。
     symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    /// 沙箱启动缝（ADR-0005）：None = 未启用（应用层权限兑底，现状行为）；
+    /// Some = bash 子进程必须经沙箱启动。dilu-core 不依赖平台 crate，
+    /// 由上层把 dilu-sandbox::SandboxLauncher 适配到本 trait。
+    pub sandbox: Option<Arc<dyn SandboxSpawn>>,
     /// 委托深度：父会话 0，子代理上下文 1；达 MAX_DELEGATION_DEPTH 即拒再委托。
     delegation_depth: usize,
     /// 委托档位降档注记（宽档请求被压回继承档时填充，随 tool 结果回传）。
     /// Mutex 而非 RefCell：子代理线程要持有整个 ToolContext（Send+Sync 需要）。
     delegation_notes: std::sync::Mutex<Vec<String>>,
+    /// 审计决策事件发射源（None = 静默，测试构造不受影响）。
+    event_bus: Option<Arc<crate::events::EventBus>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -179,7 +198,9 @@ impl<'a> ToolContext<'a> {
             context_control: None,
             syntax_validator: None,
             symbol_enhancer: None,
+            sandbox: None,
             delegation_depth: 0,
+            event_bus: None,
         }
     }
 
@@ -199,7 +220,9 @@ impl<'a> ToolContext<'a> {
             context_control: None,
             syntax_validator: None,
             symbol_enhancer: None,
+            sandbox: None,
             delegation_depth: 0,
+            event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -222,7 +245,9 @@ impl<'a> ToolContext<'a> {
             context_control: None,
             syntax_validator: None,
             symbol_enhancer: None,
+            sandbox: None,
             delegation_depth: 0,
+            event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -245,7 +270,9 @@ impl<'a> ToolContext<'a> {
             context_control: Some(context_control),
             syntax_validator: None,
             symbol_enhancer: None,
+            sandbox: None,
             delegation_depth: 0,
+            event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -268,7 +295,9 @@ impl<'a> ToolContext<'a> {
             context_control: None,
             syntax_validator: Some(syntax_validator),
             symbol_enhancer: None,
+            sandbox: None,
             delegation_depth: 0,
+            event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -288,6 +317,11 @@ impl<'a> ToolContext<'a> {
     /// LSP 前置缝（只读访问）：工具缝据此先问语义层再降级 AST。
     pub fn symbol_enhancer(&self) -> Option<&Arc<dyn crate::symbol::SymbolNavigationEnhancer>> {
         self.symbol_enhancer.as_ref()
+    }
+
+    /// 审计事件总线（audit-event-stream）：委托链继承用，子代理判定同一账本。
+    pub fn event_bus(&self) -> Option<Arc<crate::events::EventBus>> {
+        self.event_bus.clone()
     }
 
     /// 当前授权档位（委托档位继承的基准）。
@@ -340,7 +374,10 @@ pub struct ToolContextBuilder<'a> {
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<SyntaxValidator>>,
     symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    sandbox: Option<Arc<dyn SandboxSpawn>>,
     delegation_depth: usize,
+    /// 事件总线引用（audit-event-stream）：None = 不发射决策事件（测试构造）。
+    event_bus: Option<Arc<crate::events::EventBus>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -357,12 +394,34 @@ impl<'a> ToolContext<'a> {
         action: &ToolAction,
         operation: impl FnOnce() -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
+        self.emit_decision(action);
         with_authorization(self.authorizer, action, operation)
     }
 
     /// 只读授权：状态查询类动作走这里。
     pub fn read_authorized(&self, action: &ToolAction) -> Result<(), ToolError> {
+        self.emit_decision(action);
         authorize(self.authorizer, action)
+    }
+
+    /// 审计决策事件（audit-event-stream）：记决策而非调用——只落动作类型 +
+    /// 目标摘要 + 决策 + 来源，不含命令原文与凭据。
+    fn emit_decision(&self, action: &ToolAction) {
+        let Some(bus) = self.event_bus.as_ref() else {
+            return;
+        };
+        let decision = match self.authorizer.authorize(action) {
+            AuthorizationDecision::Allowed => "allowed",
+            AuthorizationDecision::Denied => "denied",
+            AuthorizationDecision::Indeterminate => "indeterminate",
+        };
+        let (action_name, target_digest) = audit_action_fields(action);
+        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+            action_name,
+            target_digest,
+            decision,
+            "application_tier",
+        ));
     }
 }
 
@@ -391,6 +450,45 @@ fn authorize(authorizer: &dyn ToolAuthorizer, action: &ToolAction) -> Result<(),
         AuthorizationDecision::Indeterminate => {
             Err(ToolError::new(ToolErrorKind::AuthorizationIndeterminate))
         }
+    }
+}
+
+/// 审计决策事件的动作类型与目标摘要（audit-event-stream D3）：所有目标
+/// 一律只落摘要（spec 措辞以摘要为准）；决策字段记录判定结果，不含原文。
+fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<String>) {
+    match action {
+        ToolAction::ReadFile { path }
+        | ToolAction::WriteFile { path }
+        | ToolAction::EditFile { path } => {
+            let name = match action {
+                ToolAction::ReadFile { .. } => "read_file",
+                ToolAction::WriteFile { .. } => "write_file",
+                _ => "edit_file",
+            };
+            (
+                name,
+                Some(crate::events::digest_prefix(&path.to_string_lossy())),
+            )
+        }
+        ToolAction::RunCommand { command, .. } => {
+            ("run_command", Some(crate::events::digest_prefix(command)))
+        }
+        ToolAction::SearchFiles { query } => {
+            ("search_files", Some(crate::events::digest_prefix(query)))
+        }
+        ToolAction::WebSearch { query } => {
+            ("web_search", Some(crate::events::digest_prefix(query)))
+        }
+        ToolAction::ReadBackgroundTasks => ("read_background_tasks", None),
+        ToolAction::Delegate { prompt, .. } => {
+            ("delegate", Some(crate::events::digest_prefix(prompt)))
+        }
+        ToolAction::ReadContextControl => ("read_context_control", None),
+        ToolAction::ManagePlugins => ("plugin_manager", None),
+        ToolAction::McpCall { server, tool } => (
+            "mcp_call",
+            Some(crate::events::digest_prefix(&format!("{server}.{tool}"))),
+        ),
     }
 }
 
@@ -437,9 +535,21 @@ impl<'a> ToolContextBuilder<'a> {
         self
     }
 
+    /// 沙箱启动器注入（opt-in）：不调 = 无沙箱（现状行为，spec os-sandbox）。
+    pub fn with_sandbox_opt(mut self, sandbox: Option<Arc<dyn SandboxSpawn>>) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
     /// 子代理上下文构造：委托深度比父上下文深一层。
     pub fn with_delegation_depth(mut self, depth: usize) -> Self {
         self.delegation_depth = depth;
+        self
+    }
+
+    /// 审计决策事件总线注入（audit-event-stream）：不调 = 不发射（测试构造零行为）。
+    pub fn with_event_bus_opt(mut self, bus: Option<Arc<crate::events::EventBus>>) -> Self {
+        self.event_bus = bus;
         self
     }
 
@@ -457,20 +567,25 @@ impl<'a> ToolContextBuilder<'a> {
             context_control: self.context_control,
             syntax_validator: self.syntax_validator,
             symbol_enhancer: self.symbol_enhancer,
+            sandbox: self.sandbox,
             delegation_depth: self.delegation_depth,
+            event_bus: self.event_bus,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use std::cell::Cell;
+    use std::sync::Mutex;
 
     use super::{
-        AuthorizationDecision, ToolAction, ToolAuthorizer, ToolError, ToolErrorKind,
+        AuthorizationDecision, ToolAction, ToolAuthorizer, ToolContext, ToolError, ToolErrorKind,
         with_authorization,
     };
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     struct FixedAuthorizer(AuthorizationDecision);
 
@@ -478,6 +593,130 @@ mod tests {
         fn authorize(&self, _: &ToolAction) -> AuthorizationDecision {
             self.0
         }
+    }
+
+    /// 审计决策事件（audit-event-stream）：run_authorized 经总线发射
+    /// authorization_decision；无总线时零行为不 panic。
+    #[test]
+    fn run_authorized_emits_audit_decision_events() {
+        use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        struct SharedCapturing(std::sync::Arc<Mutex<Vec<String>>>);
+        impl EventSubscriber for SharedCapturing {
+            fn on_event(&self, event: &LifecycleEvent) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(event.kind.as_str().to_owned());
+            }
+        }
+
+        static NEXT_WS: AtomicU64 = AtomicU64::new(0);
+        let ws = std::env::temp_dir().join(format!(
+            "dilu-audit-test-{}-{}",
+            std::process::id(),
+            NEXT_WS.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&ws).unwrap();
+
+        let mut bus = EventBus::new();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        bus.subscribe(Box::new(SharedCapturing(events.clone())));
+
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
+        let context = ToolContext::build(ws.clone(), &authorizer)
+            .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
+            .finish()
+            .unwrap();
+        let action = ToolAction::SearchFiles {
+            query: "needle".to_owned(),
+        };
+        let _ = context.run_authorized(&action, || Ok::<(), ToolError>(()));
+
+        let kinds = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(kinds, vec!["authorization_decision"]);
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    /// denied 判定同样落行且带 decision=denied（spec Req2：放行/拒绝/存疑都留痕）。
+    #[test]
+    fn run_authorized_denied_emits_denied_decision() {
+        use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        struct DecisionCapture(std::sync::Arc<Mutex<Vec<(String, String, String)>>>);
+        impl EventSubscriber for DecisionCapture {
+            fn on_event(&self, event: &LifecycleEvent) {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).push((
+                    event.kind.as_str().to_owned(),
+                    event.decision.unwrap_or("").to_owned(),
+                    event.decision_source.unwrap_or("").to_owned(),
+                ));
+            }
+        }
+
+        static NEXT_WS3: AtomicU64 = AtomicU64::new(0);
+        let ws3 = std::env::temp_dir().join(format!(
+            "dilu-audit-test3-{}-{}",
+            std::process::id(),
+            NEXT_WS3.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&ws3).unwrap();
+
+        let mut bus = EventBus::new();
+        let decisions = std::sync::Arc::new(Mutex::new(Vec::new()));
+        bus.subscribe(Box::new(DecisionCapture(decisions.clone())));
+
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
+        let context = ToolContext::build(ws3.clone(), &authorizer)
+            .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
+            .finish()
+            .unwrap();
+        let action = ToolAction::RunCommand {
+            command: "secret-cmd".to_owned(),
+            workspace: ws3.clone(),
+        };
+        let _ = context.run_authorized(&action, || Ok::<(), ToolError>(()));
+
+        let rows = decisions.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            rows,
+            vec![(
+                "authorization_decision".to_owned(),
+                "denied".to_owned(),
+                "application_tier".to_owned()
+            )]
+        );
+        std::fs::remove_dir_all(&ws3).ok();
+    }
+
+    /// 无总线（默认构造）时发射点零行为：授权照常工作、无 panic。
+    #[test]
+    fn run_authorized_without_bus_stays_silent() {
+        static NEXT_WS2: AtomicU64 = AtomicU64::new(0);
+        let ws2 = std::env::temp_dir().join(format!(
+            "dilu-audit-test2-{}-{}",
+            std::process::id(),
+            NEXT_WS2.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&ws2).unwrap();
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
+        let context = ToolContext::build(ws2.clone(), &authorizer)
+            .finish()
+            .unwrap();
+        let action = ToolAction::RunCommand {
+            command: "ls".to_owned(),
+            workspace: ws2.clone(),
+        };
+        let result = context.run_authorized(&action, || Ok::<(), ToolError>(()));
+        assert!(matches!(
+            result,
+            Err(ToolError {
+                kind: ToolErrorKind::AuthorizationDenied,
+                ..
+            })
+        ));
     }
 
     #[test]

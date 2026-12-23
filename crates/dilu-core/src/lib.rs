@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod audit;
 pub mod compression;
 pub mod docs_gen;
 pub mod events;
@@ -11,6 +12,7 @@ pub mod symbol;
 pub mod syntax;
 pub mod tools;
 pub mod trace;
+pub mod trust;
 
 use std::collections::{BTreeMap, BTreeSet};
 

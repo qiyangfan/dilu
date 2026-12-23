@@ -6,12 +6,21 @@
 
 use serde_json::{Value, json};
 
-/// 生命周期事件类型（本 change 三个；插件启停 / PreCompact 留后续 change）。
+/// 生命周期事件类型。审计域四个（audit-event-stream）：授权决策 / 后台任务
+/// 生命周期 / provider 回合完成；插件启停 / PreCompact 留后续 change。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     SessionStart,
     PreToolUse,
     PostToolUse,
+    /// 授权判定产生一条决策（记决策而非调用；审计口径核心事件）。
+    AuthorizationDecision,
+    /// 后台任务转后台登记（ADR-0018 M2：生命周期进审计流）。
+    BackgroundTaskStarted,
+    /// 后台任务被观测到退出（退出码随事件）。
+    BackgroundTaskExited,
+    /// provider 单回合完成（模型 / 耗时 / 输出规模摘要）。
+    ProviderCompleted,
 }
 
 impl EventKind {
@@ -21,6 +30,10 @@ impl EventKind {
             EventKind::SessionStart => "session_start",
             EventKind::PreToolUse => "pre_tool_use",
             EventKind::PostToolUse => "post_tool_use",
+            EventKind::AuthorizationDecision => "authorization_decision",
+            EventKind::BackgroundTaskStarted => "background_task_started",
+            EventKind::BackgroundTaskExited => "background_task_exited",
+            EventKind::ProviderCompleted => "provider_completed",
         }
     }
 }
@@ -34,6 +47,27 @@ pub struct LifecycleEvent {
     pub tool_input_digest: Option<String>,
     pub duration_ms: Option<u64>,
     pub attempt: u32,
+    /// 审计域扩展字段：决策（allowed / denied / indeterminate）。None = 非决策事件。
+    pub decision: Option<&'static str>,
+    /// 决策来源（application_tier / hook_veto）。None = 非决策事件。
+    pub decision_source: Option<&'static str>,
+    /// 后台任务标识 / provider 回合输出 token 摘要（事件专属载荷）。
+    pub detail: Option<AuditDetail>,
+}
+
+/// 决策 / 生命周期事件的专属载荷（只含摘要，不含原文与凭据）。
+#[derive(Debug, Clone)]
+pub enum AuditDetail {
+    /// 后台任务：表内序号 + 退出码（None = 不可等待，视为已退出无码）。
+    BackgroundTask {
+        task_id: u64,
+        exit_code: Option<i32>,
+    },
+    /// provider 回合：模型、耗时、输出 token（None = provider 未回报计量）。
+    ProviderTurn {
+        model: String,
+        output_tokens: Option<u64>,
+    },
 }
 
 impl LifecycleEvent {
@@ -44,6 +78,9 @@ impl LifecycleEvent {
             tool_input_digest: None,
             duration_ms: None,
             attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: None,
         }
     }
 
@@ -54,6 +91,9 @@ impl LifecycleEvent {
             tool_input_digest,
             duration_ms: None,
             attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: None,
         }
     }
 
@@ -64,6 +104,68 @@ impl LifecycleEvent {
             tool_input_digest: None,
             duration_ms: Some(duration_ms),
             attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: None,
+        }
+    }
+
+    /// 授权决策事件：动作类型 + 目标摘要 + 决策 + 来源（不含原文与凭据）。
+    pub fn authorization_decision(
+        action: &str,
+        target_digest: Option<String>,
+        decision: &'static str,
+        source: &'static str,
+    ) -> Self {
+        Self {
+            kind: EventKind::AuthorizationDecision,
+            tool_name: Some(action.to_owned()),
+            tool_input_digest: target_digest,
+            duration_ms: None,
+            attempt: 1,
+            decision: Some(decision),
+            decision_source: Some(source),
+            detail: None,
+        }
+    }
+
+    /// 后台任务生命周期事件（started：exit None；exited：exit Some）。
+    /// started 携带命令摘要（spec Req3：含命令摘要）；exited 不带。
+    pub fn background_task(
+        task_id: u64,
+        exit_code: Option<i32>,
+        command_digest: Option<String>,
+    ) -> Self {
+        Self {
+            kind: if exit_code.is_none() {
+                EventKind::BackgroundTaskStarted
+            } else {
+                EventKind::BackgroundTaskExited
+            },
+            tool_name: None,
+            tool_input_digest: command_digest,
+            duration_ms: None,
+            attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: Some(AuditDetail::BackgroundTask { task_id, exit_code }),
+        }
+    }
+
+    /// provider 回合完成事件（duration_ms 复用 span 缝字段）。
+    pub fn provider_completed(model: &str, duration_ms: u64, output_tokens: Option<u64>) -> Self {
+        Self {
+            kind: EventKind::ProviderCompleted,
+            tool_name: None,
+            tool_input_digest: None,
+            duration_ms: Some(duration_ms),
+            attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: Some(AuditDetail::ProviderTurn {
+                model: model.to_owned(),
+                output_tokens,
+            }),
         }
     }
 
@@ -84,6 +186,30 @@ impl LifecycleEvent {
         }
         if let Some(duration) = self.duration_ms {
             object.insert("duration_ms".to_owned(), json!(duration));
+        }
+        if let Some(decision) = self.decision {
+            object.insert("decision".to_owned(), json!(decision));
+        }
+        if let Some(source) = self.decision_source {
+            object.insert("decision_source".to_owned(), json!(source));
+        }
+        match &self.detail {
+            Some(AuditDetail::BackgroundTask { task_id, exit_code }) => {
+                object.insert("task_id".to_owned(), json!(task_id));
+                if let Some(code) = exit_code {
+                    object.insert("exit_code".to_owned(), json!(code));
+                }
+            }
+            Some(AuditDetail::ProviderTurn {
+                model,
+                output_tokens,
+            }) => {
+                object.insert("model".to_owned(), json!(model));
+                if let Some(tokens) = output_tokens {
+                    object.insert("output_tokens".to_owned(), json!(tokens));
+                }
+            }
+            None => {}
         }
         value
     }
@@ -214,5 +340,44 @@ mod tests {
         let post_json = post.to_json();
         assert_eq!(post_json["event"], "post_tool_use");
         assert_eq!(post_json["duration_ms"], 42);
+    }
+
+    /// 审计域事件：决策字段、后台任务载荷、provider 回合载荷入 JSON 视图；
+    /// 非决策事件不带 decision 键。
+    #[test]
+    fn audit_events_carry_decision_and_detail_fields() {
+        let denied = LifecycleEvent::authorization_decision(
+            "run_command",
+            Some("ab12".to_owned()),
+            "denied",
+            "application_tier",
+        );
+        let denied_json = denied.to_json();
+        assert_eq!(denied_json["event"], "authorization_decision");
+        assert_eq!(denied_json["decision"], "denied");
+        assert_eq!(denied_json["decision_source"], "application_tier");
+        assert_eq!(denied_json["tool"], "run_command");
+        assert_eq!(denied_json["tool_input_digest"], "ab12");
+
+        let started = LifecycleEvent::background_task(3, None, Some("abc".to_owned()));
+        let started_json = started.to_json();
+        assert_eq!(started_json["event"], "background_task_started");
+        assert_eq!(started_json["task_id"], 3);
+        assert!(started_json.get("exit_code").is_none());
+
+        let exited = LifecycleEvent::background_task(3, Some(0), None);
+        let exited_json = exited.to_json();
+        assert_eq!(exited_json["event"], "background_task_exited");
+        assert_eq!(exited_json["exit_code"], 0);
+
+        let provider = LifecycleEvent::provider_completed("mock-model", 120, Some(64));
+        let provider_json = provider.to_json();
+        assert_eq!(provider_json["event"], "provider_completed");
+        assert_eq!(provider_json["model"], "mock-model");
+        assert_eq!(provider_json["output_tokens"], 64);
+        assert_eq!(provider_json["duration_ms"], 120);
+
+        let session = LifecycleEvent::session_start().to_json();
+        assert!(session.get("decision").is_none());
     }
 }

@@ -17,3 +17,9 @@
 HANDOFF.md
 docs/HANDOFF.md
 .dilu/trace-*.jsonl
+
+# 项目信任记录是本机决定（评审 P1）：入库则 PR 可同时提交「篡改内容 + 匹配摘要」静默重信任
+.dilu/
+
+# Docker Linux 测试的 CARGO_HOME 挂载缓存，与 /target/ 同源不入库
+.cargo-docker-cache/

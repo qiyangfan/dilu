@@ -123,6 +123,7 @@ pub struct AgentLoop<'a> {
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<crate::syntax::SyntaxValidator>>,
     symbol_enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    sandbox: Option<Arc<dyn crate::tools::SandboxSpawn>>,
     project_instructions: Option<String>,
     skill_index: Option<String>,
     memory_index: Option<String>,
@@ -159,6 +160,7 @@ impl<'a> AgentLoop<'a> {
             context_control: None,
             syntax_validator: None,
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -336,6 +338,12 @@ impl<'a> AgentLoop<'a> {
         self
     }
 
+    /// 沙箱启动器注入（opt-in，os-sandbox）：不调 = 直连执行（旧行为）。
+    pub fn with_sandbox_opt(mut self, spawn: Option<Arc<dyn crate::tools::SandboxSpawn>>) -> Self {
+        self.sandbox = spawn;
+        self
+    }
+
     pub fn respond(
         &self,
         prompt: String,
@@ -441,6 +449,7 @@ impl<'a> AgentLoop<'a> {
                 .registry
                 .provider(&self.provider_id)
                 .ok_or(AgentError::Provider)?;
+            let started = std::time::Instant::now();
             let response = provider
                 .complete(&ModelRequest {
                     model: self.model.clone(),
@@ -450,6 +459,14 @@ impl<'a> AgentLoop<'a> {
                     temperature: None,
                 })
                 .map_err(|_: ProviderError| AgentError::Provider)?;
+            // provider 完成点（audit-event-stream）：回合级观测，失败不计（ProviderError
+            // 直接转 AgentError::Provider，此处只观测成功返回的回合）。
+            self.event_bus
+                .emit(&crate::events::LifecycleEvent::provider_completed(
+                    &self.model,
+                    started.elapsed().as_millis() as u64,
+                    response.usage.as_ref().map(|usage| usage.output_tokens),
+                ));
             let assistant = Message {
                 role: Role::Assistant,
                 content: response.text,
@@ -501,6 +518,16 @@ impl<'a> AgentLoop<'a> {
                     // HookSubscriber 观测通道对 PreToolUse 早返回，不会重复执行 hook。
                     self.event_bus.emit(&pre_event);
                     if let Some(reason) = self.event_bus.pre_tool_use_veto(&pre_event) {
+                        // 审计决策事件（audit-event-stream）：hook 否决单独落账，
+                        // 与应用层决策（application_tier）区分来源。
+                        self.event_bus.emit(
+                            &crate::events::LifecycleEvent::authorization_decision(
+                                &call.name,
+                                Some(crate::events::digest_prefix(&call.arguments.to_string())),
+                                "denied",
+                                "hook_veto",
+                            ),
+                        );
                         let message = Message {
                             role: Role::Tool,
                             content: json!({
@@ -675,6 +702,13 @@ impl<'a> AgentLoop<'a> {
             Some(enhancer) => builder.with_symbol_enhancer(enhancer),
             None => builder,
         };
+        let builder = match self.sandbox.clone() {
+            Some(spawn) => builder.with_sandbox_opt(Some(spawn)),
+            None => builder,
+        };
+        // 审计事件缝（audit-event-stream）：agent 持有的总线同步传给工具上下文，
+        // 决策事件在 run_authorized / read_authorized 内发射。
+        let builder = builder.with_event_bus_opt(Some(self.event_bus.clone()));
         let context = match builder.finish() {
             Ok(context) => context,
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
@@ -1093,6 +1127,72 @@ mod tests {
             .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
             .expect("registry ok");
         (registry, AllowAll)
+    }
+
+    /// hook 否决落审计（audit-event-stream spec Req2）：deny hook 拦一次工具调用，
+    /// 审计文件出一条 authorization_decision / denied / hook_veto 行，含摘要无原文。
+    #[test]
+    fn hook_veto_lands_denied_decision_in_audit() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::hooks;
+
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+
+        // deny hook：对 probe_tool 退出码 2。
+        let script = workspace.0.join("deny.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 2\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let hooks_config = hooks::load_hooks_config_for_test(&format!(
+            r#"[{{"on":"pre_tool_use","match":"probe_tool","command":["{}"]}}]"#,
+            script.display()
+        ));
+
+        let audit_path = workspace.0.join("audit-test.jsonl");
+        let audit = crate::audit::AuditSubscriber::open(&audit_path)?;
+        let mut bus = crate::events::EventBus::new();
+        hooks::attach_hooks(
+            &mut bus,
+            hooks::HookSubscriber::new(
+                hooks_config,
+                crate::tools::PermissionTier::CommandExecution,
+            ),
+        );
+        bus.subscribe(Box::new(audit));
+
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_event_bus(Arc::new(bus));
+        let mut journal = MemoryJournal::default();
+        let answer = agent.respond("inspect the workspace".to_owned(), &mut journal)?;
+        // veto 后调用被拦：模型收到 tool 错误消息后收尾，不再重试。
+        assert_eq!(answer, "done");
+
+        let content = std::fs::read_to_string(&audit_path)?;
+        let rows: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("audit line json"))
+            .collect();
+        let veto_row = rows
+            .iter()
+            .find(|row| row["event"] == "authorization_decision" && row["source"] == "hook_veto")
+            .expect("hook_veto decision row present");
+        assert_eq!(veto_row["decision"], "denied");
+        assert_eq!(veto_row["action"], "probe_tool");
+        assert!(
+            !content.contains("seen"),
+            "tool arguments must not land in audit"
+        );
+        Ok(())
     }
 
     #[test]

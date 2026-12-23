@@ -109,6 +109,8 @@ pub struct RuntimeConfig {
     context_tools_enabled: bool,
     code_mode_enabled: bool,
     lsp_server: Option<String>,
+    sandbox_enabled: bool,
+    egress_allow: String,
     api_key: Option<String>,
     compatible_endpoint: Option<String>,
     gemini_search_api_key: Option<String>,
@@ -190,6 +192,17 @@ impl RuntimeConfig {
         };
         // LSP 语义缝（opt-in）：仅设 DILU_LSP_SERVER 才启用；缺省即关（spec 默认关）。
         let lsp_server = non_empty(variables, "DILU_LSP_SERVER").map(str::to_owned);
+        // os-sandbox（opt-in）：仅 DILU_SANDBOX=on 才启用；缺省即关（spec 默认关，
+        // Windows 降级告警见 runtime 接线）。
+        let sandbox_enabled = matches!(
+            variables.get("DILU_SANDBOX").map(|v| v.trim()),
+            Some("on") | Some("1") | Some("true")
+        );
+        // egress-proxy：显式放行清单；不读 HTTP(S)_PROXY 等环境变量（spec）。
+        let egress_allow = variables
+            .get("DILU_EGRESS_ALLOW")
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_default();
         let shell_environment = approved_shell_environment(variables);
         let mcp_servers = match variables.get("DILU_MCP_SERVERS") {
             Some(raw) if !raw.trim().is_empty() => parse_mcp_servers(raw)?,
@@ -209,6 +222,8 @@ impl RuntimeConfig {
             context_tools_enabled,
             code_mode_enabled,
             lsp_server,
+            sandbox_enabled,
+            egress_allow,
             api_key,
             compatible_endpoint,
             gemini_search_api_key,
@@ -264,6 +279,16 @@ impl RuntimeConfig {
     /// LSP 服务器可执行文件路径（opt-in）：None = 语义层关，纯 AST。
     pub fn lsp_server_path(&self) -> Option<&str> {
         self.lsp_server.as_deref()
+    }
+
+    /// os-sandbox 开关（opt-in，DILU_SANDBOX=on）：缺省关。
+    pub fn sandbox_enabled(&self) -> bool {
+        self.sandbox_enabled
+    }
+
+    /// egress-proxy 放行清单原文（空 = 默认拒绝一切）。
+    pub fn egress_allow(&self) -> &str {
+        &self.egress_allow
     }
 
     pub fn build_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {

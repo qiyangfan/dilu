@@ -111,8 +111,15 @@ impl SubagentRunner {
         let agent = AgentLoop::new(provider_id, model, registry, &self.workspace, authorizer)
             .with_tool_call_limit(SUBAGENT_TOOL_CALL_LIMIT)
             .with_delegation_depth(subagent_depth)
+            .with_sandbox_opt(context.sandbox.clone())
             // 语义缝随链继承（父开 LSP，子代理同源，行为不随深度漂移）。
             .with_symbol_enhancer_opt(context.symbol_enhancer().cloned());
+        // 审计随链继承（audit-event-stream）：子代理授权判定同一总线同一账本，
+        // 否则子代理内部读写执行审计全盲（spec Req2 每个判定 SHALL 留痕）。
+        let agent = match context.event_bus() {
+            Some(bus) => agent.with_event_bus(bus),
+            None => agent,
+        };
 
         let mut journal = MemoryJournal::default();
         let answer = agent
@@ -273,19 +280,24 @@ impl Tool for DelegateTool {
             let sender = self.background_sender.clone();
             let inherited_tier = context.tier();
             let parent_depth = context.delegation_depth();
+            let inherited_sandbox = context.sandbox.clone();
             let workspace = self.runner.workspace.clone();
             let runner = Arc::clone(&self.runner);
 
             // 线程内自建 ToolContext（跨线程借用父上下文不可行）；深度与档位显式传值。
-            // 语义缝克隆进线程（Arc 克隆，不借用父 context 引用）。
+            // 语义缝克隆进线程（Arc 克隆，不借用父 context 引用）；
+            // 审计总线同链继承（子代理内部判定同一账本）。
             let inherited_enhancer = context.symbol_enhancer().cloned();
+            let inherited_bus = context.event_bus();
             std::thread::spawn(move || {
                 let authorizer: &'static dyn crate::tools::ToolAuthorizer = Box::leak(Box::new(
                     crate::tools::ApplicationAuthorizer::new(inherited_tier),
                 ));
                 let agent_context = ToolContext::build(workspace, authorizer)
                     .with_delegation_depth(parent_depth)
+                    .with_sandbox_opt(inherited_sandbox)
                     .with_symbol_enhancer_opt(inherited_enhancer)
+                    .with_event_bus_opt(inherited_bus)
                     .finish();
                 let agent_context = match agent_context {
                     Ok(context) => context,
@@ -374,8 +386,27 @@ fn rand_task_id() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    // delegate 测试用 unwrap/expect 断言装配与剧本推进，非生产路径。
+    #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
     use super::*;
     use crate::tools::ApplicationAuthorizer;
+
+    struct RecordingSandbox {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::tools::SandboxSpawn for RecordingSandbox {
+        fn spawn_sandboxed(
+            &self,
+            _program: &std::path::Path,
+            _args: &[String],
+            _cwd: &std::path::Path,
+            _environment: &[(String, String)],
+        ) -> Result<std::process::Child, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("test sandbox call recorded".to_owned())
+        }
+    }
 
     fn runner() -> SubagentRunner {
         // 未 attach 注册表的 runner：任何 run 都按「注册表缺失」类型化失败。
@@ -510,6 +541,157 @@ mod tests {
         );
     }
 
+    #[test]
+    fn background_delegate_propagates_sandbox_to_child_tool() {
+        use crate::{
+            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId,
+            ToolCall,
+        };
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ScriptProvider(StdArc<AtomicUsize>);
+        impl NativePlugin for ScriptProvider {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "provider.background_sandbox_test",
+                    permissions: &[],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Provider(self)
+            }
+        }
+        impl Provider for ScriptProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::OpenAiChat
+            }
+            fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+                let call = self.0.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    Ok(ModelResponse {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "sandbox-probe-call".to_owned(),
+                            name: "sandbox_probe".to_owned(),
+                            arguments: json!({}),
+                            provider_metadata: None,
+                        }],
+                        usage: None,
+                    })
+                } else {
+                    Ok(ModelResponse {
+                        text: "background done".to_owned(),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    })
+                }
+            }
+            fn metadata(&self, _: &str) -> ModelMetadata {
+                ModelMetadata::default()
+            }
+        }
+
+        struct SandboxProbe;
+        impl NativePlugin for SandboxProbe {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "sandbox_probe",
+                    permissions: &[PluginPermission::ReadWorkspace],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Tool(self)
+            }
+        }
+        impl Tool for SandboxProbe {
+            fn name(&self) -> &'static str {
+                "sandbox_probe"
+            }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: self.name().to_owned(),
+                    description: "Observe the inherited sandbox.".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+                if let Some(sandbox) = context.sandbox.as_ref() {
+                    let _ = sandbox.spawn_sandboxed(
+                        std::path::Path::new("probe"),
+                        &[],
+                        context.workspace_path(),
+                        &[],
+                    );
+                }
+                Ok(json!({"sandbox_seen": context.sandbox.is_some()}))
+            }
+        }
+
+        let sandbox_calls = StdArc::new(AtomicUsize::new(0));
+        let sandbox = StdArc::new(RecordingSandbox {
+            calls: StdArc::clone(&sandbox_calls),
+        });
+        let provider_calls = StdArc::new(AtomicUsize::new(0));
+        let runner = StdArc::new(SubagentRunner::new(std::env::temp_dir()));
+        let mut registry = crate::plugins::PluginRegistry::default();
+        assert!(
+            registry
+                .register(ScriptProvider(StdArc::clone(&provider_calls)))
+                .is_ok()
+        );
+        assert!(registry.register(SandboxProbe).is_ok());
+        assert!(
+            registry
+                .register(DelegateTool::new(
+                    StdArc::clone(&runner),
+                    "provider.background_sandbox_test",
+                    "model",
+                ))
+                .is_ok()
+        );
+        let registry = StdArc::new(registry);
+        assert!(runner.attach(StdArc::clone(&registry)));
+
+        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
+            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+        ));
+        let workspace = std::env::temp_dir();
+        let context = match ToolContext::build(&workspace, authorizer)
+            .with_sandbox_opt(Some(sandbox))
+            .finish()
+        {
+            Ok(context) => context,
+            Err(_) => unreachable!(),
+        };
+        let delegate = match registry.tool("delegate") {
+            Some(tool) => tool,
+            None => unreachable!(),
+        };
+        let started = delegate.execute(&json!({"prompt": "probe", "background": true}), &context);
+        assert!(started.is_ok());
+
+        for _ in 0..100 {
+            let events = match registry
+                .tool("delegate")
+                .and_then(|tool| tool.as_delegate_tool())
+            {
+                Some(tool) => tool.take_completed_events(),
+                None => Vec::new(),
+            };
+            if events.iter().any(|event| event["status"] == "completed") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sandbox_calls.load(Ordering::SeqCst),
+            1,
+            "the background subagent tool must receive and use the inherited sandbox"
+        );
+    }
+
     /// 端到端：父会话 mock provider 请求 delegate → 子代理（同注册表、真实
     /// AgentLoop）调 probe 工具 → 摘要回父会话树（tasks 2.3）。
     /// 剧本顺序：子 probe 调用 → 子最终文本 → 父 delegate 调用 → 父最终文本。
@@ -587,7 +769,9 @@ mod tests {
         ])));
 
         // 本文件内的探针工具：读类动作 + 计数（agent.rs 的 ProbeTool 是其测试模块私有）。
-        struct ProbeTool(StdArc<std::sync::atomic::AtomicUsize>);
+        struct ProbeTool {
+            calls: StdArc<std::sync::atomic::AtomicUsize>,
+        }
         impl NativePlugin for ProbeTool {
             fn descriptor(&self) -> PluginDescriptor {
                 PluginDescriptor {
@@ -619,13 +803,25 @@ mod tests {
                     path: std::path::PathBuf::from("probe.txt"),
                 };
                 context.run_authorized(&action, || {
-                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(sandbox) = context.sandbox.as_ref() {
+                        let _ = sandbox.spawn_sandboxed(
+                            std::path::Path::new("probe"),
+                            &[],
+                            context.workspace_path(),
+                            &[],
+                        );
+                    }
+                    self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(json!({"value": input["value"]}))
                 })
             }
         }
 
         let probe = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sandbox_calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sandbox = StdArc::new(RecordingSandbox {
+            calls: StdArc::clone(&sandbox_calls),
+        });
         let mut registry = crate::plugins::PluginRegistry::default();
         let runner = StdArc::new(SubagentRunner::new(std::env::temp_dir()));
         let tool = DelegateTool::new(StdArc::clone(&runner), "provider.script", "model");
@@ -633,7 +829,9 @@ mod tests {
             Ok(()) => {}
             Err(_) => unreachable!(),
         }
-        match registry.register(ProbeTool(StdArc::clone(&probe))) {
+        match registry.register(ProbeTool {
+            calls: StdArc::clone(&probe),
+        }) {
             Ok(()) => {}
             Err(_) => unreachable!(),
         }
@@ -657,7 +855,8 @@ mod tests {
             &workspace,
             authorizer,
         )
-        .with_delegation_depth(0);
+        .with_delegation_depth(0)
+        .with_sandbox_opt(Some(sandbox));
         let mut journal = MemoryJournal::default();
         let answer = match agent.respond("delegate something".to_owned(), &mut journal) {
             Ok(answer) => answer,
@@ -667,6 +866,11 @@ mod tests {
 
         // 子代理真实执行过工具。
         assert_eq!(probe.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sandbox_calls.load(Ordering::SeqCst),
+            1,
+            "the subagent tool must receive and use the inherited sandbox"
+        );
         // 父会话树里有 delegate 工具结果（摘要回树）。
         let delegate_result = journal
             .messages
@@ -677,6 +881,187 @@ mod tests {
             "subagent summary must land in parent journal: {:?}",
             journal.messages
         );
+    }
+
+    /// 子代理审计继承（audit-event-stream spec Req2）：父会话带总线时，
+    /// 子代理内部的工具授权判定也落同一审计流（决策行 + 摘要，无原文）。
+    #[test]
+    fn subagent_tool_decision_lands_in_inherited_audit_stream() {
+        use crate::{
+            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
+            ProviderId, ToolCall,
+        };
+        use std::collections::VecDeque;
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        struct ScriptProvider(StdArc<StdMutex<VecDeque<ModelResponse>>>);
+        impl NativePlugin for ScriptProvider {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "provider.script-audit",
+                    permissions: &[],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Provider(self)
+            }
+        }
+        impl Provider for ScriptProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::OpenAiChat
+            }
+            fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+                self.0
+                    .lock()
+                    .ok()
+                    .and_then(|mut queue| queue.pop_front())
+                    .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+            }
+            fn metadata(&self, _: &str) -> ModelMetadata {
+                ModelMetadata::default()
+            }
+        }
+
+        struct ProbeTool;
+        impl NativePlugin for ProbeTool {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "probe_tool",
+                    permissions: &[PluginPermission::ReadWorkspace],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Tool(self)
+            }
+        }
+        impl Tool for ProbeTool {
+            fn name(&self) -> &'static str {
+                "probe_tool"
+            }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: self.name().to_owned(),
+                    description: "Probe with authorized read.".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+                let action = ToolAction::ReadFile {
+                    path: std::path::PathBuf::from("probe.txt"),
+                };
+                context.run_authorized(&action, || Ok(json!({"ok": true})))
+            }
+        }
+
+        let script = StdArc::new(StdMutex::new(VecDeque::from([
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "parent-call-1".to_owned(),
+                    name: "delegate".to_owned(),
+                    arguments: json!({"prompt": "run probe with secret-args"}),
+                    provider_metadata: None,
+                }],
+                usage: None,
+            },
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "sub-call-1".to_owned(),
+                    name: "probe_tool".to_owned(),
+                    arguments: json!({"value": "sub-secret"}),
+                    provider_metadata: None,
+                }],
+                usage: None,
+            },
+            ModelResponse {
+                text: "sub done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+            ModelResponse {
+                text: "parent done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ])));
+
+        // 唯一临时工作区 + 审计文件：父与子共享同一总线与同一账本。
+        static NEXT_WS4: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ws = std::env::temp_dir().join(format!(
+            "dilu-subaudit-{}-{}",
+            std::process::id(),
+            NEXT_WS4.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&ws).unwrap();
+        let audit_path = ws.join("audit.jsonl");
+        let audit = crate::audit::AuditSubscriber::open(&audit_path).unwrap();
+        let mut bus_inner = crate::events::EventBus::new();
+        bus_inner.subscribe(Box::new(audit));
+        let bus = StdArc::new(bus_inner);
+
+        let mut registry = crate::plugins::PluginRegistry::default();
+        let runner = StdArc::new(SubagentRunner::new(ws.clone()));
+        registry
+            .register(ScriptProvider(StdArc::clone(&script)))
+            .unwrap();
+        registry.register(ProbeTool).unwrap();
+        registry
+            .register(DelegateTool::new(
+                StdArc::clone(&runner),
+                "provider.script-audit",
+                "model",
+            ))
+            .unwrap();
+        let registry = StdArc::new(registry);
+        assert!(runner.attach(StdArc::clone(&registry)));
+
+        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
+            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+        ));
+        let agent = AgentLoop::new("provider.script-audit", "model", &registry, &ws, authorizer)
+            .with_delegation_depth(0)
+            .with_event_bus(StdArc::clone(&bus));
+        let mut journal = MemoryJournal::default();
+        let answer = agent
+            .respond("delegate something".to_owned(), &mut journal)
+            .unwrap();
+        assert_eq!(answer, "parent done");
+
+        // 审计含：父 delegate 决策 + 子代理内 probe 授权决策 + 两回合 provider 完成。
+        let content = std::fs::read_to_string(&audit_path).unwrap();
+        let rows: Vec<Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let decisions: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row["event"] == "authorization_decision")
+            .collect();
+        assert!(
+            decisions
+                .iter()
+                .any(|row| row["action"] == "delegate" && row["decision"] == "allowed"),
+            "parent delegate decision missing: {content}"
+        );
+        assert!(
+            decisions
+                .iter()
+                .any(|row| row["action"] == "read_file" && row["decision"] == "allowed"),
+            "subagent probe decision missing — audit chain broken: {content}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["event"] == "provider_completed")
+                .count(),
+            4,
+            "parent (2 turns) and subagent (2 turns) all observed"
+        );
+        // 原文不落盘（子代理工具入参含 sub-secret）。
+        assert!(!content.contains("sub-secret"));
+        assert!(!content.contains("secret-args"));
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     /// 回归（评审 P1）：子代理（真实 AgentLoop，深度 1）内再请求 delegate，

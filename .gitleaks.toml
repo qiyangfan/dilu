@@ -3,8 +3,10 @@
 useDefault = true
 
 # 本地构建产物里的测试夹具二进制会误中私钥规则（如 pem_rfc7468 的 rmeta），
-# 与 .gitignore 的 /target/ 同源排除。
+# 与 .gitignore 的 /target/ 同源排除；.cargo-docker-cache 是 Docker Linux 测试的
+# CARGO_HOME 挂载点（依赖源码误中 generic-api-key，如 linux-raw-sys netlink 常量）。
 [allowlist]
 paths = [
   '''(^|/)target/''',
+  '''(^|/)\.cargo-docker-cache/''',
 ]

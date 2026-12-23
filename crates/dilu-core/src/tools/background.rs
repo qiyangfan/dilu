@@ -15,17 +15,41 @@ struct BackgroundTask {
     child: Child,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    /// 退出事件已发过（audit-event-stream）：exited 只在 running→exited 边沿发一次。
+    exit_event_emitted: bool,
 }
+
+/// 生命周期事件回调类型（D4 发射缝）：回调而非持总线，避免表 → 总线 → 订阅者持表的 Arc 环。
+type LifecycleSink = Arc<dyn Fn(&crate::events::LifecycleEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct BackgroundTaskTable {
     tasks: Arc<Mutex<BTreeMap<u64, BackgroundTask>>>,
     next_id: Arc<Mutex<u64>>,
+    /// 生命周期事件发射缝（audit-event-stream D4）；None = 不发射（测试构造）。
+    event_sink: Arc<Mutex<Option<LifecycleSink>>>,
 }
 
 impl BackgroundTaskTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 接入事件发射缝（audit-event-stream）：转后台与退出都发 background_task_*。
+    pub fn with_event_sink(
+        self,
+        sink: Arc<dyn Fn(&crate::events::LifecycleEvent) + Send + Sync>,
+    ) -> Self {
+        *self.event_sink.lock().unwrap_or_else(|p| p.into_inner()) = Some(sink);
+        self
+    }
+
+    /// 发射生命周期事件（缝未接时零行为；发射失败不影响任务状态）。
+    fn emit_lifecycle(&self, event: crate::events::LifecycleEvent) {
+        let sink = self.event_sink.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sink) = sink.as_ref() {
+            sink(&event);
+        }
     }
 
     /// 转后台：登记进程，返回任务标识。进程不杀，管道归表所有；运行中不读管道（阻塞）。
@@ -42,12 +66,21 @@ impl BackgroundTaskTable {
             .insert(
                 id,
                 BackgroundTask {
-                    command,
+                    command: command.clone(),
                     child,
                     stdout: Vec::new(),
                     stderr: Vec::new(),
+                    exit_event_emitted: false,
                 },
             );
+        // started 事件携带命令摘要（spec Req3）；原文不留，只落 digest。先取摘要再
+        // 把 command 移进任务表。
+        let started_digest = Some(crate::events::digest_prefix(&command));
+        self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+            id,
+            None,
+            started_digest,
+        ));
         Ok(id)
     }
 
@@ -76,14 +109,24 @@ impl BackgroundTaskTable {
         let task = tasks.get_mut(&id)?;
         let command = task.command.clone();
         match Self::reap(task) {
-            Some(exit_code) => Some(json!({
-                "task_id": id,
-                "command": command,
-                "running": false,
-                "exit_code": exit_code,
-                "stdout": String::from_utf8_lossy(&task.stdout),
-                "stderr": String::from_utf8_lossy(&task.stderr),
-            })),
+            Some(exit_code) => {
+                // 退出边沿只发一次：reap 可重复收割（try_wait 幂等），但 exited 事件
+                // 仅在 running→exited 首次确认时发。
+                if !task.exit_event_emitted {
+                    task.exit_event_emitted = true;
+                    self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+                        id, exit_code, None,
+                    ));
+                }
+                Some(json!({
+                    "task_id": id,
+                    "command": command,
+                    "running": false,
+                    "exit_code": exit_code,
+                    "stdout": String::from_utf8_lossy(&task.stdout),
+                    "stderr": String::from_utf8_lossy(&task.stderr),
+                }))
+            }
             None => Some(json!({
                 "task_id": id,
                 "command": command,
@@ -92,7 +135,7 @@ impl BackgroundTaskTable {
         }
     }
 
-    /// 全任务列表（不改变任何任务状态）。
+    /// 全任务列表：顺带收割；新观测到退出同样发 exited 事件（与 status 同边沿）。
     pub fn list(&self) -> Value {
         let mut tasks = match self.tasks.lock() {
             Ok(tasks) => tasks,
@@ -100,7 +143,15 @@ impl BackgroundTaskTable {
         };
         let mut items = Vec::new();
         for (id, task) in tasks.iter_mut() {
-            let running = Self::reap(task).is_none();
+            let reaped = Self::reap(task);
+            let running = reaped.is_none();
+            // 收割发现退出：与 status 同一「首认边沿」发 exited（幂等）。
+            if let Some(exit_code) = reaped.filter(|_| !task.exit_event_emitted) {
+                task.exit_event_emitted = true;
+                self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+                    *id, exit_code, None,
+                ));
+            }
             items.push(json!({
                 "task_id": id,
                 "command": task.command,
@@ -168,5 +219,59 @@ impl Tool for BackgroundStatusTool {
                 .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput)),
             None => Ok(table.list()),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used))] // 测试代码 crate 内放行（项目规范）
+mod background_audit_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// 生命周期事件（audit-event-stream）：转后台发 started、退出查一发 exited、
+    /// 重复收割不再发（幂等）；缝未接零行为。
+    #[test]
+    fn lifecycle_events_fire_on_insert_and_exit_edge() {
+        let table = BackgroundTaskTable::new();
+        let events: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sink_events = events.clone();
+        let table = table.with_event_sink(Arc::new(move |event| {
+            sink_events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event.kind.as_str().to_owned());
+        }));
+
+        let child = std::process::Command::new("true")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let id = table.insert("true".to_owned(), child).unwrap();
+        // 首查可能赶在进程退出前（try_wait = None）：轮询到收割到退出码为止；
+        // 后续重复查不再发（幂等）。
+        for _ in 0..50 {
+            let status = table.status(id).unwrap();
+            if status["running"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = table.status(id).unwrap();
+
+        let kinds = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(
+            kinds,
+            vec!["background_task_started", "background_task_exited"]
+        );
+    }
+
+    #[test]
+    fn silent_without_event_sink() {
+        let table = BackgroundTaskTable::new();
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let id = table.insert("true".to_owned(), child).unwrap();
+        let _ = table.status(id).unwrap();
+        // 不 panic 即通过（无缝时零发射）
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "dilu-egress"
+version = "0.0.0"
+description = "的卢：进程级网络出口代理（默认拒绝、按域名放行、放行后才解析 DNS）"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tempfile = "3"

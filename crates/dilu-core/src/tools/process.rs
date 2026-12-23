@@ -88,12 +88,40 @@ impl Tool for BashTool {
                     command.env(name, value);
                 }
             }
-            // spawn + 轮询 try_wait：超时不杀进程，转交后台任务表继续跑
-            let mut child = command
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|_| ToolError::new(ToolErrorKind::CommandUnavailable))?;
+            // 沙箱缝：注入了启动器时命令必须经沙箱执行（ADR-0005）；
+            // 沙箱失败 fail closed 报错，不落回直连执行。
+            let sandbox_args: Vec<String> = ["--noprofile", "--norc", "-c", command_text]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let sandbox_environment: Vec<(String, String)> = self
+                .environment
+                .iter()
+                .filter(|(name, _)| !is_sensitive_environment_name(name))
+                .map(|(name, value)| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect();
+            let mut child = match context.sandbox.as_ref() {
+                Some(sandbox) => sandbox
+                    .spawn_sandboxed(
+                        &self.executable,
+                        &sandbox_args,
+                        context.workspace_path(),
+                        &sandbox_environment,
+                    )
+                    .map_err(|why| {
+                        ToolError::new(ToolErrorKind::CommandUnavailable).with_message(why)
+                    })?,
+                None => command
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|_| ToolError::new(ToolErrorKind::CommandUnavailable))?,
+            };
             let started = Instant::now();
             loop {
                 if let Some(status) = child
@@ -143,6 +171,7 @@ pub fn is_sensitive_environment_name(name: &OsStr) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::ffi::OsString;
     use std::io;
@@ -215,6 +244,84 @@ mod tests {
                 (OsString::from("MCP_ACCESS_TOKEN"), OsString::from("hidden")),
             ],
         )
+    }
+
+    /// 沙箱缝（ADR-0005/os-sandbox）：注入启动器后 bash 必须经沙箱 spawn，
+    /// 启动失败 fail closed 报 CommandUnavailable（不落回直连）。
+    struct RecordingSandbox {
+        seen_cwd: std::sync::Mutex<Option<std::path::PathBuf>>,
+        seen_program: std::sync::Mutex<Option<std::path::PathBuf>>,
+        fail: bool,
+    }
+
+    impl super::super::SandboxSpawn for RecordingSandbox {
+        fn spawn_sandboxed(
+            &self,
+            program: &Path,
+            _args: &[String],
+            cwd: &Path,
+            _environment: &[(String, String)],
+        ) -> Result<std::process::Child, String> {
+            *self.seen_program.lock().unwrap() = Some(program.to_path_buf());
+            *self.seen_cwd.lock().unwrap() = Some(cwd.to_path_buf());
+            if self.fail {
+                return Err("seatbelt compile refused".to_owned());
+            }
+            std::process::Command::new(program)
+                .args(["-c", "exit 0"])
+                .current_dir(cwd)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandboxed_bash_routes_through_sandbox_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = TempDirectory::new()?;
+        let workspace_path = temp.path().join("workspace");
+        std::fs::create_dir(&workspace_path)?;
+        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let sandbox = std::sync::Arc::new(RecordingSandbox {
+            seen_cwd: std::sync::Mutex::new(None),
+            seen_program: std::sync::Mutex::new(None),
+            fail: false,
+        });
+        let context = ToolContext::build(&workspace_path, &authorizer)
+            .with_sandbox_opt(Some(
+                sandbox.clone() as std::sync::Arc<dyn super::super::SandboxSpawn>
+            ))
+            .finish()?;
+        let tool = bash_tool();
+        let result = tool.execute(&json!({ "command": "true" }), &context)?;
+        assert_eq!(result["exit_code"], json!(0));
+        assert_eq!(
+            sandbox.seen_program.lock().unwrap().as_ref(),
+            Some(&PathBuf::from("/bin/bash"))
+        );
+        let canonical_workspace = std::fs::canonicalize(&workspace_path)?;
+        assert_eq!(
+            sandbox.seen_cwd.lock().unwrap().as_ref(),
+            Some(&canonical_workspace)
+        );
+
+        // fail closed：沙箱拒绝时不得落回直连执行
+        let deny = std::sync::Arc::new(RecordingSandbox {
+            seen_cwd: std::sync::Mutex::new(None),
+            seen_program: std::sync::Mutex::new(None),
+            fail: true,
+        });
+        let context = ToolContext::build(&workspace_path, &authorizer)
+            .with_sandbox_opt(Some(deny as std::sync::Arc<dyn super::super::SandboxSpawn>))
+            .finish()?;
+        let error = tool
+            .execute(&json!({ "command": "true" }), &context)
+            .expect_err("sandbox failure must fail closed");
+        assert_eq!(error.kind, ToolErrorKind::CommandUnavailable);
+        Ok(())
     }
 
     #[cfg(unix)]

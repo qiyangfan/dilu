@@ -14,6 +14,15 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    // Linux 沙箱 helper 隐藏模式（ADR-0020）：launcher spawn 自身并传请求于
+    // stdin；此分支不进 TUI，装配失败即非零退出（fail closed）。
+    // 用 args_os 判断，路径含非 UTF-8 字节也能正确分发。
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == dilu_sandbox::HELPER_ARG)
+    {
+        dilu_sandbox::helper::run_helper();
+    }
     // tool-docs 门禁双命令（ADR-0016 决策 2）：文档漂移即红，不进 TUI。
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("tool-docs") {

@@ -6,7 +6,7 @@
 | [0002](0002-license-and-contribution.md) | Apache-2.0 + CLA 先行 + M0–M1 只收 issue | 已接受（2026-12-22） |
 | [0003](0003-compat-agents-standard.md) | `.agents` 开放标准一等公民；`.claude` 只读兼容 opt-in | 已接受（2026-12-22） |
 | [0004](0004-own-provider-layer.md) | 四协议模型直连层自研 | 已接受（2026-12-22） |
-| [0005](0005-sandbox-foundation.md) | 安全 P0 底座搬 sandbox-runtime；Linux 默认 Landlock+seccomp；Windows 简版 | 已接受（2026-12-22） |
+| [0005](0005-sandbox-foundation.md) | 安全 P0 底座搬 sandbox-runtime；Linux namespace / `.git` / 出口见 ADR-0020；Windows 简版 | 部分取代（ADR-0020） |
 | [0006](0006-mcp-bet-and-hedges.md) | 押 MCP：rmcp 薄封装 + 版本钉死 + ACP 预留 | 已接受（2026-12-22） |
 | [0007](0007-context-compression-pipeline.md) | 上下文压缩五层渐进管道，无损优先 | 已接受（2026-12-22） |
 | [0008](0008-memory-flat-files.md) | 记忆走扁平文件，不上向量库/知识图 | 已接受（2026-12-22） |
@@ -21,6 +21,7 @@
 | [0017](0017-steering-and-timetravel.md) | 运行控制面与会话时间旅行：排队/插入/打断/btw/回溯分三批 | 已接受（2026-12-22） |
 | [0018](0018-background-tasks.md) | 后台任务域：bash/子代理后台运行、打断隔离、完成回调走事件总线 | 已接受（2026-12-22） |
 | [0019](0019-search-layering.md) | 搜索分层：引擎搬运（ripgrep）、形化层自研、结构搜索走符号索引 | 已接受（2026-12-22） |
+| [0020](0020-linux-namespace-egress.md) | Linux 沙箱用用户命名空间与代理桥隔离网络和 Git 元数据 | 已接受（2026-12-23） |
 
 约定：
 

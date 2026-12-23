@@ -130,11 +130,17 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
 
 - [ ] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
       macOS Seatbelt 动态 SBPL；Linux 默认 Landlock + seccomp；Windows 受限令牌简版并明示弱点）
-- [ ] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
-- [ ] hooks / 配置 / 技能哈希信任 + 项目信任闸
-- [ ] 审计决策事件流：记决策而非调用，OTLP / JSONL 导出（与 trace 订阅者共享导出通道，
+      —— 代码与测试已全部落地（os-sandbox change 16/21，ADR-0020 Linux namespace egress）；
+      剩 Linux 真机复验 4 条（外部阻塞：需有 Linux 内核/外网的机器），归档待此项全绿
+- [x] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
+      （2026-12-23 egress-proxy change 归档 2026-12-23-egress-proxy；Linux 侧 ADR-0020 namespace+relay）
+- [x] hooks / 配置 / 技能哈希信任 + 项目信任闸（2026-12-23 project-trust change 归档
+      2026-12-23-project-trust；.dilu/trust.json 基线 + fail closed + 显式重信任）
+- [x] 审计决策事件流：记决策而非调用，OTLP / JSONL 导出（与 trace 订阅者共享导出通道，
       语义分开：审计=安全口径永远在线，trace=诊断口径可关；含后台任务生命周期事件，
       ADR-0016/0018）
+      （2026-12-23 audit-event-stream change 归档 2026-12-23-audit-event-stream；
+      导出通道值域锁死 none，无外发路径）
 - [ ] 密钥路径默认减法：环境变量减法 + 凭据文件默认拒读
 - [ ] 三级审批 + 授权缓存；配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）；
       AI 代审；裁判模型；回收站删除

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SKIP_DIRS = {".git", "target", "node_modules", ".venv"}
+SKIP_DIRS = {".git", "target", "node_modules", ".venv", ".cargo-docker-cache"}
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 

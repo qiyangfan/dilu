@@ -356,6 +356,13 @@ pub fn attach_hooks(bus: &mut EventBus, subscriber: HookSubscriber) {
     bus.subscribe(Box::new(subscriber));
 }
 
+/// 测试专用：从配置文本直接构造（绕过 hooks.lock 信任闸；生产路径走 load_hooks_config）。
+#[cfg(test)]
+#[cfg_attr(test, allow(clippy::expect_used))]
+pub(crate) fn load_hooks_config_for_test(content: &str) -> HooksConfig {
+    parse_hooks_config(content).expect("valid hooks config for test")
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

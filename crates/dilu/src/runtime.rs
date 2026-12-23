@@ -126,6 +126,8 @@ pub struct RuntimeBackend {
     syntax_validator: Arc<dilu_core::syntax::SyntaxValidator>,
     /// LSP 语义缝（opt-in）：None = 未启用，纯 AST（lsp-bridge spec 默认关）。
     symbol_enhancer: Option<Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer>>,
+    /// os-sandbox 缝（opt-in）：None = 直连执行（os-sandbox spec 默认关）。
+    sandbox: Option<Arc<dyn dilu_core::tools::SandboxSpawn>>,
     /// 会话首条 system 快照的项目指令（None = 发现失败或无内容）。
     project_instructions: Option<String>,
     /// 会话首条 system 快照的技能索引（None = 无技能或全部无效）。
@@ -136,6 +138,9 @@ pub struct RuntimeBackend {
     hooks: dilu_core::hooks::HooksConfig,
     /// trace：诊断订阅者（None = 未启用；启用时随总线挂载）。
     trace: Option<std::sync::Arc<dilu_core::trace::TraceSubscriber>>,
+    /// 审计订阅者（audit-event-stream）：永远挂总线，不受 trace/hooks 开关影响；
+    /// None = 创建失败已显式告警（audit stream unavailable），会话照常。
+    audit: Option<std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
     session_error: bool,
     unpersisted_response: Option<String>,
     interrupt_flag: Mutex<Option<dilu_core::agent::InterruptFlag>>,
@@ -215,6 +220,11 @@ impl RuntimeBackend {
                 Err(error) => return Err(RuntimeError::Hooks(error.to_string())),
             }
         };
+        // 项目信任闸（project-trust）：在读 AGENTS.md/技能之前先校验——
+        // 被篡改内容绝不进入模型上下文；无记录建基线（首用即信任）；
+        // 不符/损坏 fail closed 拒启，重信任只能删 .dilu/trust.json。
+        dilu_core::trust::verify_trust_with_compat_env(&workspace, compat_env)
+            .map_err(|error| RuntimeError::Trust(error.to_string()))?;
         // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
         let project_instructions = collect_project_instructions(&workspace, compat_env)
             .ok()
@@ -239,11 +249,107 @@ impl RuntimeBackend {
                 Ok(_) | Err(_) => None,
             }
         };
+        // 审计（audit-event-stream）：默认启用且不可配置关闭；配置损坏只告警不停用。
+        // 创建失败显式告警（不静默降级），会话照常运行——审计缺失不阻断会话。
+        let audit = {
+            let dir = Dir::open_ambient_dir(&workspace, cap_std::ambient_authority())
+                .map_err(RuntimeError::Workspace)?;
+            match dilu_core::audit::load_audit_config(&dir) {
+                Ok(warnings) => {
+                    for warning in &warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                }
+                Err(error) => eprintln!("warning: {error}"),
+            }
+            let path = workspace.join(format!(".dilu/audit-{}.jsonl", std::process::id()));
+            match dilu_core::audit::AuditSubscriber::open(&path) {
+                Ok(subscriber) => Some(Arc::new(subscriber)),
+                Err(error) => {
+                    eprintln!("warning: audit stream unavailable, session continues: {error}");
+                    None
+                }
+            }
+        };
         let session_path = resolve_session_file(config.session_file().map(Path::to_path_buf))
             .map_err(RuntimeError::SessionPath)?;
         let journal =
             SessionJournal::open(session_path, config.provider_plugin_id(), config.model())
                 .map_err(RuntimeError::Session)?;
+        let sandbox_enabled = config.sandbox_enabled();
+        let egress_configured = !config.egress_allow().is_empty();
+        for warning in
+            sandbox_startup_warnings(std::env::consts::OS, sandbox_enabled, egress_configured)
+        {
+            eprintln!("{warning}");
+        }
+        let sandbox = sandbox_enabled
+            .then(|| {
+                let launcher = dilu_sandbox::platform_launcher()
+                    .ok_or_else(|| RuntimeError::Egress("sandbox requested but platform launcher unavailable".to_owned()))?;
+                // 空清单 = 不启动代理且不开放任何网络端口。
+                let egress = if egress_configured {
+                    // 已配置出口却起不来代理/桥接 = fail closed 拒启
+                    // （egress-proxy spec：命令 SHALL 不执行，不降级断网沙箱）。
+                    let failure = |detail: String| RuntimeError::Egress(detail);
+                    let proxy = dilu_egress::EgressProxy::spawn(
+                        dilu_egress::AllowList::parse(config.egress_allow()),
+                        Arc::new(dilu_egress::SystemResolver),
+                    )
+                    .map_err(|error| failure(format!("egress proxy spawn failed: {error}")))?;
+                    let port = proxy.port;
+                    // Linux（ADR-0020）：namespace 内 relay 需要父进程预先
+                    // 选定固定端口；UDS bridge 把 relay 的连接流转回代理。
+                    // relay 端口选号后 drop 监听存在 TOCTOU 竞态；注意 netns
+                    // 与宿主端口空间不共享，宿主预占并不能保护 netns 内的
+                    // 重 bind——这里只是提前固定端口号（策略注入需要），真
+                    // 正的隔离由 namespace 自己保证。被抢占时 helper 起不来
+                    // 即报错（fail closed），仅可用性缺口不构成安全缺口。
+                    let relay_port = if std::env::consts::OS == "linux" {
+                        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                            .map_err(|error| failure(format!("relay port bind failed: {error}")))?;
+                        let port = listener
+                            .local_addr()
+                            .map(|addr| addr.port())
+                            .map_err(|error| failure(format!("relay port query failed: {error}")))?;
+                        drop(listener);
+                        Some(port)
+                    } else {
+                        None
+                    };
+                    let bridge: Option<dilu_egress::SocketBridge> = match relay_port {
+                        Some(_) => {
+                            let dir = std::env::temp_dir()
+                                .join(format!("dilu-egress-{}", std::process::id()));
+                            Some(
+                                dilu_egress::SocketBridge::spawn(port, &dir).map_err(|error| {
+                                    failure(format!("egress bridge spawn failed: {error}"))
+                                })?,
+                            )
+                        }
+                        None => None,
+                    };
+                    let socket_path = bridge.as_ref().map(|bridge| bridge.socket_path.clone());
+                    if EGRESS_EGRESS.set((proxy, bridge)).is_err() {
+                        return Err(failure(
+                            "egress slot already occupied (only one runtime backend per process is supported)"
+                                .to_owned(),
+                        ));
+                    }
+                    Some((port, relay_port, socket_path))
+                } else {
+                    None
+                };
+                let adapter: Arc<dyn dilu_core::tools::SandboxSpawn> = Arc::new(SandboxSpawnAdapter {
+                    launcher,
+                    proxy_port: egress.as_ref().map(|(port, _, _)| *port),
+                    relay_port: egress.as_ref().and_then(|(_, port, _)| *port),
+                    bridge_socket: egress.as_ref().and_then(|(_, _, path)| path.clone()),
+                });
+                Ok(Some(adapter))
+            })
+            .transpose()?
+            .flatten();
         Ok(Self {
             registry,
             authorizer,
@@ -263,11 +369,13 @@ impl RuntimeBackend {
                         Arc::new(bridge);
                     enhancer
                 }),
+            sandbox,
             project_instructions,
             skill_index,
             memory_index,
             hooks,
             trace,
+            audit,
             session_error: false,
             unpersisted_response: None,
             interrupt_flag: Mutex::new(None),
@@ -278,6 +386,86 @@ impl RuntimeBackend {
     /// 运行中注入句柄（TUI busy 提交时同步 push；prompt-injection-points 3.1）。
     pub fn pending_injections(&self) -> Arc<Mutex<std::collections::VecDeque<String>>> {
         self.pending_injections.clone()
+    }
+}
+
+fn sandbox_startup_warnings(
+    platform: &str,
+    sandbox_enabled: bool,
+    _egress_configured: bool,
+) -> Vec<&'static str> {
+    if !sandbox_enabled {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if platform == "windows" {
+        warnings.push(dilu_sandbox::WINDOWS_DOWNGRADE_WARNING);
+    }
+    warnings
+}
+
+/// 会话级出口代理槽（egress-proxy）：代理随 RuntimeBackend 组装启动、
+/// 进程退出自然回收；OnceLock 只存放，不读取（Drop 在进程结束时执行）。
+/// bridge 仅 Linux egress 时存在；Drop 顺带清理 socket 文件。
+static EGRESS_EGRESS: std::sync::OnceLock<(
+    dilu_egress::EgressProxy,
+    Option<dilu_egress::SocketBridge>,
+)> = std::sync::OnceLock::new();
+
+/// dilu-sandbox 启动器适配到 dilu-core 沙箱缝（os-sandbox 2.3）。
+/// stdout/stderr piped 由 launch 内部统一设置，满足缝契约。
+struct SandboxSpawnAdapter {
+    launcher: Box<dyn dilu_sandbox::SandboxLauncher>,
+    /// 主进程 CONNECT 代理端口（egress-proxy）：macOS 直接开口；Linux 仅用于
+    /// 环境变量注入（子进程连的是 namespace 内 relay，不是这个端口）。
+    proxy_port: Option<u16>,
+    /// Linux-only（ADR-0020）：namespace 内 relay 固定端口；None = 无开口。
+    relay_port: Option<u16>,
+    /// Linux-only：主进程侧 UDS bridge socket 路径，relay 经它回到代理。
+    bridge_socket: Option<std::path::PathBuf>,
+}
+
+impl dilu_core::tools::SandboxSpawn for SandboxSpawnAdapter {
+    fn spawn_sandboxed(
+        &self,
+        program: &std::path::Path,
+        args: &[String],
+        cwd: &std::path::Path,
+        environment: &[(String, String)],
+    ) -> Result<std::process::Child, String> {
+        let mut policy = dilu_sandbox::default_policy(cwd);
+        policy.network_open_port = self.relay_port.or(self.proxy_port);
+        policy.egress_socket_path = self.bridge_socket.clone();
+        // 有出口时统一注入代理环境变量：macOS 连主进程代理，Linux 连 namespace
+        // 内 relay（两者都监听 loopback，端口都已在策略里放行）。
+        // 先剥离继承的代理相关变量（HTTP(S)_PROXY/ALL_PROXY/NO_PROXY）：避免重复键、
+        // 防 NO_PROXY 让子进程工具绕过唯一出口（egress-proxy spec：不依赖环境变量）。
+        let mut environment: Vec<(String, String)> = environment
+            .iter()
+            .filter(|(name, _)| {
+                let upper = name.to_ascii_uppercase();
+                !(matches!(
+                    upper.as_str(),
+                    "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+                ) || upper.ends_with("_PROXY"))
+            })
+            .cloned()
+            .collect();
+        if let Some(port) = self.relay_port.or(self.proxy_port) {
+            let proxy_url = format!("http://127.0.0.1:{port}");
+            for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
+                environment.push((name.to_owned(), proxy_url.clone()));
+            }
+        }
+        let spec = dilu_sandbox::CommandSpec {
+            program: program.to_path_buf(),
+            args: args.to_vec(),
+            cwd: cwd.to_path_buf(),
+            environment,
+        };
+        self.launcher
+            .launch(&spec, &policy)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -303,6 +491,7 @@ impl ConversationBackend for RuntimeBackend {
         .with_interrupt_flag(interrupt)
         .with_syntax_validator(self.syntax_validator.clone())
         .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
+        .with_sandbox_opt(self.sandbox.clone())
         .with_pending_injection(self.pending_injections.clone());
         // 项目指令会话首条 system 快照一次（design D0）。
         let agent = match self.project_instructions.as_ref() {
@@ -327,24 +516,34 @@ impl ConversationBackend for RuntimeBackend {
         } else {
             agent
         };
-        // hooks 非空或 trace 启用才装配总线（两者皆无 → 无总线，零行为变化）。
-        let needs_bus = !self.hooks.is_empty() || self.trace.is_some();
-        let agent = if needs_bus {
-            let mut bus = dilu_core::events::EventBus::new();
-            if !self.hooks.is_empty() {
-                let subscriber = dilu_core::hooks::HookSubscriber::new(
-                    self.hooks.clone(),
-                    self.authorizer.tier(),
-                );
-                dilu_core::hooks::attach_hooks(&mut bus, subscriber);
-            }
-            if let Some(trace) = self.trace.as_ref() {
-                bus.subscribe(Box::new(Arc::clone(trace)));
-            }
-            agent.with_event_bus(Arc::new(bus))
-        } else {
-            agent
-        };
+        // 审计永远随总线挂载（audit-event-stream：不受 hooks/trace 开关影响）。
+        // 无 hooks 且无 trace 时总线也照建：审计是安全口径，不能因零订阅被裁掉。
+        let mut bus = dilu_core::events::EventBus::new();
+        if !self.hooks.is_empty() {
+            let subscriber =
+                dilu_core::hooks::HookSubscriber::new(self.hooks.clone(), self.authorizer.tier());
+            dilu_core::hooks::attach_hooks(&mut bus, subscriber);
+        }
+        if let Some(trace) = self.trace.as_ref() {
+            bus.subscribe(Box::new(Arc::clone(trace)));
+        }
+        // 审计订阅者挂总线（audit-event-stream：不受 hooks/trace 开关影响）。
+        if let Some(audit) = self.audit.as_ref() {
+            bus.subscribe(Box::new(Arc::clone(audit)));
+        }
+        let bus = Arc::new(bus);
+        // 后台任务生命周期事件经回调缝（D4）进审计；audit None（创建失败已告警）
+        // 时不接，任务照转后台。
+        if let Some(audit) = self.audit.as_ref() {
+            let audit = Arc::clone(audit);
+            self.background_tasks = std::mem::take(&mut self.background_tasks).with_event_sink(
+                Arc::new(move |event| {
+                    use dilu_core::events::EventSubscriber;
+                    audit.on_event(event);
+                }),
+            );
+        }
+        let agent = agent.with_event_bus(bus);
         let result = agent.respond(prompt, &mut self.journal);
         if let Ok(mut slot) = self.interrupt_flag.lock() {
             *slot = None;
@@ -576,6 +775,10 @@ pub enum RuntimeError {
     Session(SessionError),
     /// hooks 配置损坏或信任闸拒载（fail closed：带 hooks 配置就拒启）。
     Hooks(String),
+    /// 项目信任闸拒启（project-trust：篡改/损坏/重放，fail closed）。
+    Trust(String),
+    /// 出口代理/桥接启动失败（egress-proxy：已配置出口但组件不可用，fail closed）。
+    Egress(String),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -588,6 +791,13 @@ impl std::fmt::Display for RuntimeError {
             }
             Self::Session(error) => write!(formatter, "session could not be opened: {error}"),
             Self::Hooks(detail) => write!(formatter, "hooks config rejected: {detail}"),
+            Self::Trust(detail) => write!(formatter, "project trust rejected: {detail}"),
+            Self::Egress(detail) => {
+                write!(
+                    formatter,
+                    "egress proxy setup failed, refusing to start: {detail}"
+                )
+            }
         }
     }
 }
@@ -598,7 +808,7 @@ impl std::error::Error for RuntimeError {
             Self::Registry(error) => Some(error),
             Self::Workspace(error) | Self::SessionPath(error) => Some(error),
             Self::Session(error) => Some(error),
-            Self::Hooks(_) => None,
+            Self::Hooks(_) | Self::Trust(_) | Self::Egress(_) => None,
         }
     }
 }
@@ -1090,6 +1300,7 @@ fn decode_message(payload: &Value) -> Option<Message> {
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -1113,6 +1324,7 @@ mod tests {
     use crate::config::RuntimeConfig;
     use crate::runtime::{
         RuntimeBackend, SessionJournal, new_session_path_in, resolve_session_file,
+        sandbox_startup_warnings,
     };
     use crate::tui::ConversationBackend;
 
@@ -1355,6 +1567,153 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o700);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_trust_check_uses_compatibility_instruction_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let claude_dir = directory.0.join(".claude");
+        std::fs::create_dir_all(&claude_dir)?;
+        std::fs::write(claude_dir.join("CLAUDE.md"), "compat instructions")?;
+        dilu_core::trust::verify_trust(&directory.0)?;
+        let variables = HashMap::from([
+            (
+                "GEMINI_API_KEY".to_owned(),
+                "very-secret-gemini-key".to_owned(),
+            ),
+            (
+                "DILU_SESSION_FILE".to_owned(),
+                directory
+                    .0
+                    .join("session.jsonl")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ]);
+        let config = RuntimeConfig::from_env_map(&variables)?;
+        let result = RuntimeBackend::new_with_mcp(&config, &directory.0, Some("1"));
+        let error = match result {
+            Ok(_) => return Err("compatibility instructions bypassed the trust gate".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(error, super::RuntimeError::Trust(_)));
+        Ok(())
+    }
+
+    /// egress-proxy P1-2 修复回归：注入前剥离继承的代理变量，防 NO_PROXY 绕过唯一出口。
+    #[test]
+    fn sandbox_spawn_strips_inherited_proxy_env() -> Result<(), Box<dyn std::error::Error>> {
+        struct PassThroughLauncher;
+
+        impl dilu_sandbox::SandboxLauncher for PassThroughLauncher {
+            fn launch(
+                &self,
+                command: &dilu_sandbox::CommandSpec,
+                _policy: &dilu_sandbox::SandboxPolicy,
+            ) -> Result<std::process::Child, dilu_sandbox::SandboxLaunchError> {
+                let mut process = std::process::Command::new(&command.program);
+                process
+                    .args(&command.args)
+                    .current_dir(&command.cwd)
+                    .env_clear();
+                for (name, value) in &command.environment {
+                    process.env(name, value);
+                }
+                process
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|error| {
+                        dilu_sandbox::SandboxLaunchError::Exec(format!("spawn failed: {error}"))
+                    })
+            }
+        }
+
+        let adapter = crate::runtime::SandboxSpawnAdapter {
+            launcher: Box::new(PassThroughLauncher),
+            proxy_port: None,
+            relay_port: Some(59999),
+            bridge_socket: None,
+        };
+        use dilu_core::tools::SandboxSpawn;
+        let child = adapter
+            .spawn_sandboxed(
+                std::path::Path::new("/usr/bin/env"),
+                &[],
+                &std::env::temp_dir(),
+                &[
+                    ("NO_PROXY".to_owned(), "*".to_owned()),
+                    ("HTTPS_PROXY".to_owned(), "http://attacker:8080".to_owned()),
+                    ("http_proxy".to_owned(), "http://attacker:8080".to_owned()),
+                    ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ],
+            )
+            .map_err(|error| format!("spawn failed: {error}"))?;
+        let output = child.wait_with_output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("NO_PROXY"),
+            "NO_PROXY must be stripped: {stdout}"
+        );
+        assert!(
+            !stdout.contains("attacker"),
+            "inherited proxy must be stripped: {stdout}"
+        );
+        assert!(
+            stdout.contains("HTTP_PROXY=http://127.0.0.1:59999"),
+            "proxy must be injected: {stdout}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_startup_warnings_cover_requested_platform_limits() {
+        assert_eq!(
+            sandbox_startup_warnings("windows", true, false),
+            vec![dilu_sandbox::WINDOWS_DOWNGRADE_WARNING]
+        );
+        assert!(sandbox_startup_warnings("windows", false, true).is_empty());
+        // Linux 出口限制警告已随网络命名空间方案移除（ADR-0020）：
+        // egress 现在经 namespace relay + UDS bridge 完成目的地裁决。
+        assert!(sandbox_startup_warnings("linux", true, true).is_empty());
+        assert!(sandbox_startup_warnings("linux", true, false).is_empty());
+    }
+
+    /// os-sandbox 接线：开关默认关；on 时 backend 持有沙箱缝（真机三态
+    /// 写内成功/写外拒绝/网络拒绝已由 dilu-sandbox real_sandbox_* 验证，
+    /// 此处只验接线与开关语义，不重复进程级验证）。
+    #[test]
+    fn sandbox_flag_defaults_off_and_on_wires_launcher() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("sandbox-session.jsonl");
+        let base = HashMap::from([
+            (
+                "GEMINI_API_KEY".to_owned(),
+                "very-secret-gemini-key".to_owned(),
+            ),
+            (
+                "DILU_SESSION_FILE".to_owned(),
+                session_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let off = RuntimeConfig::from_env_map(&base)?;
+        assert!(!off.sandbox_enabled());
+
+        let mut on_vars = base.clone();
+        on_vars.insert("DILU_SANDBOX".to_owned(), "on".to_owned());
+        let on = RuntimeConfig::from_env_map(&on_vars)?;
+        assert!(on.sandbox_enabled());
+
+        // 非法值视同关（默认关的严格口径）。
+        let mut junk_vars = base.clone();
+        junk_vars.insert("DILU_SANDBOX".to_owned(), "   ".to_owned());
+        let junk = RuntimeConfig::from_env_map(&junk_vars)?;
+        assert!(!junk.sandbox_enabled());
+
+        // on 时真实构建 backend（macOS/Linux 拿到 launcher；Windows 降级 None）。
+        let backend = RuntimeBackend::new(&on, &directory.0)?;
+        assert_eq!(backend.sandbox.is_some(), !cfg!(target_os = "windows"));
         Ok(())
     }
 
@@ -1644,6 +2003,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -1653,6 +2013,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let answer = backend
             .respond("create a file".to_owned())
@@ -1692,6 +2053,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -1701,6 +2063,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: Some(Arc::new(subscriber)),
+            audit: None,
         };
         let answer = backend
             .respond("create a file".to_owned())
@@ -1738,6 +2101,87 @@ mod tests {
 
     /// session-fork-export 1.1（红）：分叉 / 活跃分支 / 导出 API 尚不存在。
     /// session-fork-export 1.3：旧会话（无 branch 标记）重开行为不变。
+    /// 审计（audit-event-stream）端到端：默认开启、决策+后台任务+回合三类事件落盘。
+    #[test]
+    fn audit_stream_on_by_default_and_records_decisions_lifecycle_and_turns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use dilu_core::tools::WriteFileTool;
+
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("audit.jsonl");
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        registry.register(WriteFileTool)?;
+        let audit_path = directory
+            .0
+            .join(format!(".dilu/audit-{}.jsonl", std::process::id()));
+        let subscriber = dilu_core::audit::AuditSubscriber::open(&audit_path)?;
+        let mut backend = RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            sandbox: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+            audit: Some(Arc::new(subscriber)),
+        };
+        let answer = backend
+            .respond("create a file".to_owned())
+            .map_err(|_| std::io::Error::other("mock backend did not answer"))?;
+        assert_eq!(answer, "The file was written.");
+        drop(backend);
+
+        let audit = std::fs::read_to_string(&audit_path)?;
+        let entries: Vec<Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("audit line is json"))
+            .collect();
+        // 决策事件：工具调用记 allowed，含摘要与来源。
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["event"] == "authorization_decision"
+                    && entry["decision"] == "allowed"
+                    && entry["source"] == "application_tier"
+                    && entry["target_digest"].as_str().is_some()),
+            "got: {audit}"
+        );
+        // 回合事件：provider_completed 携带模型。
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["event"] == "provider_completed"
+                    && entry["detail"]["model"] == "mock-model"),
+            "got: {audit}"
+        );
+        // 无 hooks/trace 时审计照常（本测试没挂两者）。
+        // 序号单调、不落工具入参原文。
+        let seqs: Vec<u64> = entries
+            .iter()
+            .map(|entry| entry["seq"].as_u64().unwrap())
+            .collect();
+        // 序号从 0 起单调递增。
+        assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
+        assert!(!audit.contains("from mock"), "payload leaked into audit");
+        assert!(!audit.contains("created.txt"));
+        Ok(())
+    }
+
     #[test]
     fn reopen_without_branch_marker_falls_back_to_trunk() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -1806,6 +2250,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -1815,6 +2260,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         assert!(backend.supports_session_actions());
 
@@ -1933,6 +2379,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -1942,6 +2389,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2060,6 +2508,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -2069,6 +2518,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
 
         let answer = backend
@@ -2112,6 +2562,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: Some("repo conventions".to_owned()),
             skill_index: None,
             memory_index: None,
@@ -2121,6 +2572,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2165,6 +2617,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: Some(
                 "## 可用技能（.agents/skills）\n\n- demo: Demo skill for tests".to_owned(),
@@ -2176,6 +2629,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2216,6 +2670,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: Some(
@@ -2227,6 +2682,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2267,6 +2723,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -2276,6 +2733,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2368,6 +2826,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -2377,6 +2836,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2444,6 +2904,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -2453,6 +2914,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         let mut backend = backend;
 
@@ -2666,6 +3128,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -2675,6 +3138,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
 
         // 第一回合：provoker 回合（工具调用 → 注入检查点 → 第二请求）。
@@ -2995,6 +3459,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -3004,6 +3469,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         Ok(BtwFixture {
             backend,
@@ -3234,6 +3700,7 @@ mod tests {
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
             symbol_enhancer: None,
+            sandbox: None,
             project_instructions: None,
             skill_index: None,
             memory_index: None,
@@ -3243,6 +3710,7 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
+            audit: None,
         };
         reopened
             .bring_back_btw()

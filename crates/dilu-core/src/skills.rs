@@ -19,8 +19,14 @@ const DESCRIPTION_LIMIT: usize = 160;
 
 /// 扫描 `<workspace>/.agents/skills/*/SKILL.md` 生成索引文本。
 /// 返回空字符串表示无技能或全部无效；损坏条目跳过并尾注（design D3）。
+/// 符号链接拒读（评审 P1）：路径组件或 SKILL.md 本身为 symlink 时按缺失跳过，
+/// 与 instructions::read_truncated 同口径——仓库可控的重定向不得把读取引到仓库外文件。
 pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
-    let skills_dir = workspace.join(".agents").join("skills");
+    let skills_root = workspace.join(".agents");
+    let skills_dir = skills_root.join("skills");
+    if is_symlink(&skills_root) || is_symlink(&skills_dir) {
+        return Ok(String::new());
+    }
     let entries = match std::fs::read_dir(&skills_dir) {
         Ok(entries) => entries,
         // 目录不存在：无技能面，不是错误。
@@ -33,7 +39,7 @@ pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
     for entry in entries {
         let entry = entry?;
         let skill_md = entry.path().join("SKILL.md");
-        if !skill_md.is_file() {
+        if is_symlink(&entry.path()) || !skill_md.is_file() || is_symlink(&skill_md) {
             continue;
         }
         match parse_frontmatter(&skill_md) {
@@ -71,6 +77,13 @@ pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
         index.push_str(&format!("\n（跳过 {invalid_count} 个无效技能条目）\n"));
     }
     Ok(index)
+}
+
+/// 路径为符号链接时返回 true（不存在返回 false）。
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 /// 解析 SKILL.md frontmatter，返回 (name, description)。
@@ -204,6 +217,43 @@ mod tests {
         let index = collect_skill_index(&root)?;
         fs::remove_dir_all(&root).ok();
         assert_eq!(index, "");
+        Ok(())
+    }
+
+    /// 评审 P1 回归：skills 面拒读符号链接（与 instructions::read_truncated 同口径）。
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_skill_paths_are_ignored() -> std::io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let base = temp_workspace()?;
+        let root = base.join("repo");
+        fs::create_dir_all(&root)?;
+        let outside = base.join("outside.md");
+        fs::write(&outside, "secret from outside")?;
+
+        // SKILL.md 本身是 symlink。
+        let dir = root.join(".agents").join("skills").join("leak");
+        fs::create_dir_all(&dir)?;
+        symlink(&outside, dir.join("SKILL.md"))?;
+        assert_eq!(collect_skill_index(&root)?, "");
+
+        // 技能目录是 symlink。
+        fs::remove_dir_all(&dir)?;
+        symlink(&base, dir)?;
+        assert_eq!(collect_skill_index(&root)?, "");
+
+        // .agents/skills 目录本身是 symlink。
+        fs::remove_dir_all(root.join(".agents"))?;
+        fs::create_dir_all(root.join(".agents"))?;
+        symlink(&base, root.join(".agents").join("skills"))?;
+        assert_eq!(collect_skill_index(&root)?, "");
+
+        // .agents 本身是 symlink。
+        fs::remove_dir_all(root.join(".agents"))?;
+        symlink(&base, root.join(".agents"))?;
+        assert_eq!(collect_skill_index(&root)?, "");
+
+        fs::remove_dir_all(&base).ok();
         Ok(())
     }
 
