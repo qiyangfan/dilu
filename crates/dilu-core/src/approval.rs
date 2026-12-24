@@ -6,6 +6,7 @@
 //! - 裁判建议永不直接放行或拦截：任何裁决结果都只用于组织询问文案，最终由用户定夺。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -86,32 +87,69 @@ struct CacheFile {
 /// 缓存文件格式版本；不识别的版本整份失效（fail closed）。
 const CACHE_VERSION: u32 = 1;
 
+/// 缓存文件字节上限：超过按损坏处理，不整份读入内存。
+const MAX_CACHE_FILE_BYTES: u64 = 1024 * 1024;
+
 /// 授权缓存状态：从 `<workspace>/.dilu/approvals.json` 装载。
 /// 损坏（解析失败/版本不识别）→ 全部失效并标记 corrupted（调用方可审计）。
 pub struct ApprovalCacheState {
     pub(crate) entries: Mutex<Vec<CacheEntry>>,
-    corrupted: bool,
+    corrupted: AtomicBool,
+    /// 装载时盘上文件的 mtime；热加载据此判断外部是否改过文件。
+    /// Mutex 包住是因为 ApprovalCacheState 要跨线程共享（Arc），mtime 只是提示位，
+    /// 竞态下多读一次盘无害。
+    loaded_mtime: Mutex<Option<std::time::SystemTime>>,
 }
 
 impl ApprovalCacheState {
+    /// 先 stat 后读：防止「读到旧内容却记下删除后的 None mtime」——
+    /// 那会让下次 None==None 永不触发 refresh，旧批准滞留。
+    /// stat 成功但读文本失败的竞态窗口方向安全：下次 mtime 不等再重读一次。
     pub fn load(dir: &Path) -> Self {
-        // 文件不存在 = 空缓存（首次使用），不算损坏。
-        let Ok(text) = std::fs::read_to_string(dir.join(".dilu").join("approvals.json")) else {
-            return Self {
-                entries: Mutex::new(Vec::new()),
-                corrupted: false,
-            };
-        };
-        match serde_json::from_str::<CacheFile>(&text) {
-            Ok(file) if file.version == CACHE_VERSION => Self {
-                entries: Mutex::new(file.entries),
-                corrupted: false,
-            },
-            _ => Self {
-                entries: Mutex::new(Vec::new()),
-                corrupted: true,
-            },
+        let mtime = file_mtime(dir);
+        Self::from_read_outcome(read_cache_text(dir), mtime)
+    }
+
+    /// 热加载检查：盘上 mtime 与装载时不一致 → 整份重读（外部编辑生效）。
+    /// 文件已读不到（被删等）→ 清空 + corrupted 置位（fail closed：想保留缓存的
+    /// 用户不该删文件，删了即全部重新询问且审计留痕）。
+    /// 返回是否发生了重读（调用方据此审计）。
+    pub fn refresh_from_disk(&self, dir: &Path) -> bool {
+        let current = file_mtime(dir);
+        if current == self.loaded_mtime() {
+            return false;
         }
+        let outcome = read_cache_text(dir);
+        // 读不到 = 文件被删/不可达/越界：空缓存 + corrupted 置位（与 spec 口径一致）。
+        let missing = !matches!(outcome, CacheText::Read(_));
+        let reloaded = Self::from_read_outcome(outcome, current);
+        if missing {
+            reloaded.corrupted.store(true, Ordering::Release);
+        }
+        {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *entries = reloaded.entries();
+        }
+        self.corrupted.store(
+            reloaded.corrupted.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        *self
+            .loaded_mtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = current;
+        true
+    }
+
+    /// 装载/最近一次热重读时的盘上文件 mtime（热加载比对基准）。
+    pub fn loaded_mtime(&self) -> Option<std::time::SystemTime> {
+        *self
+            .loaded_mtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 命中条件：键一致且请求档 ≤ 记录档（rank 单向覆盖：执行 > 写 > 读）。
@@ -123,9 +161,9 @@ impl ApprovalCacheState {
             .any(|entry| entry.key == key && tier.rank() <= entry.tier.rank())
     }
 
-    /// 缓存文件是否损坏（装载时发现）；宿主据此审计 approval_cache 失效。
+    /// 缓存文件是否损坏（装载/最近一次热重读时发现）；宿主据此审计 approval_cache 失效。
     pub fn corrupted(&self) -> bool {
-        self.corrupted
+        self.corrupted.load(Ordering::Acquire)
     }
 
     pub fn entries(&self) -> Vec<CacheEntry> {
@@ -145,7 +183,17 @@ impl ApprovalCacheState {
 }
 
 /// 覆盖式持久化缓存条目到 `<workspace>/.dilu/approvals.json`。
+/// 状态目录或缓存文件是符号链接/越界时直接拒绝，外部目标字节不变。
+/// 原子写（guard-approval-integrity D1）：同目录独占临时文件 + rename 替换，
+/// 中断不产生截断缓存；被替换目标若是目录/非空则 rename 失败并清理临时文件。
 pub fn persist_cache(dir: &Path, entries: &[CacheEntry]) -> std::io::Result<()> {
+    // 目录不存在交给下方 create_dir_all；存在但越界（符号链接/非目录/缓存文件异常）拒绝。
+    let state_check = cache_state_dir(dir);
+    if let Err(error) = state_check
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
     let file = CacheFile {
         version: CACHE_VERSION,
         entries: entries.to_vec(),
@@ -154,7 +202,148 @@ pub fn persist_cache(dir: &Path, entries: &[CacheEntry]) -> std::io::Result<()> 
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     let target = dir.join(".dilu");
     std::fs::create_dir_all(&target)?;
-    std::fs::write(target.join("approvals.json"), text)
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut temporary = None;
+    for _ in 0..16 {
+        let name = format!(
+            ".approvals-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target.join(&name))
+        {
+            Ok(file) => {
+                temporary = Some((name, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (temporary_name, mut file) = temporary.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "temporary cache file collision",
+        )
+    })?;
+    let result = (|| {
+        use std::io::Write as _;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(target.join(&temporary_name));
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(target.join(&temporary_name), target.join("approvals.json"))
+    {
+        let _ = std::fs::remove_file(target.join(&temporary_name));
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 盘上缓存文件的 mtime（symlink 口径，与读路径一致）；读不到 = None。
+fn file_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::symlink_metadata(dir.join(".dilu").join("approvals.json"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+/// 读缓存文本的三种结局。
+enum CacheText {
+    /// 正常读到文本。
+    Read(String),
+    /// 文件不存在（空缓存，不算损坏）。
+    Missing,
+    /// 不可读：越界/符号链接/超限/IO 失败，一律按损坏处理。
+    Unreadable,
+}
+
+/// 校验缓存状态目录留在工作区内：`.dilu` 与其下的 `approvals.json`
+/// 任一级是符号链接，或存在但不是目录/普通文件，即拒绝（fail closed）。
+/// 返回状态目录路径供调用方继续访问。
+fn cache_state_dir(workspace: &Path) -> std::io::Result<std::path::PathBuf> {
+    let state = workspace.join(".dilu");
+    let metadata = std::fs::symlink_metadata(&state)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "approval cache state directory is not a directory",
+        ));
+    }
+    let cache = state.join("approvals.json");
+    if let Ok(metadata) = std::fs::symlink_metadata(&cache)
+        && (metadata.is_symlink() || !metadata.is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "approval cache file is not a regular file",
+        ));
+    }
+    Ok(state)
+}
+
+/// 读缓存文本：逐级符号链接/越界拒绝 + 1 MiB 限长（超限按损坏，不整份读入内存）。
+fn read_cache_text(dir: &Path) -> CacheText {
+    let state = match cache_state_dir(dir) {
+        Ok(state) => state,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CacheText::Missing,
+        Err(_) => return CacheText::Unreadable,
+    };
+    let cache = state.join("approvals.json");
+    let metadata = match std::fs::symlink_metadata(&cache) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CacheText::Missing,
+        Err(_) => return CacheText::Unreadable,
+    };
+    if metadata.len() > MAX_CACHE_FILE_BYTES {
+        return CacheText::Unreadable;
+    }
+    match std::fs::File::open(&cache).and_then(|mut file| read_to_capped_string(&mut file)) {
+        Ok(text) => CacheText::Read(text),
+        Err(_) => CacheText::Unreadable,
+    }
+}
+
+/// 限长读：超过 `MAX_CACHE_FILE_BYTES` 字节报错，避免无界拷贝。
+fn read_to_capped_string(file: &mut std::fs::File) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut buffer = Vec::new();
+    file.take(MAX_CACHE_FILE_BYTES).read_to_end(&mut buffer)?;
+    // 再读一字节仍有数据 = 超限（symlink_metadata 与读之间文件可被替换，以读到的为准）。
+    if file.read(&mut [0u8; 1])? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "approval cache file exceeds size cap",
+        ));
+    }
+    String::from_utf8(buffer)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+impl ApprovalCacheState {
+    /// 从读取结局构造；Unreadable/Missing 语义见 `read_cache_text`。
+    fn from_read_outcome(outcome: CacheText, mtime: Option<std::time::SystemTime>) -> Self {
+        let (entries, corrupted) = match outcome {
+            CacheText::Missing => (Vec::new(), false),
+            CacheText::Read(text) => match serde_json::from_str::<CacheFile>(&text) {
+                Ok(file) if file.version == CACHE_VERSION => (file.entries, false),
+                _ => (Vec::new(), true),
+            },
+            CacheText::Unreadable => (Vec::new(), true),
+        };
+        Self {
+            entries: Mutex::new(entries),
+            corrupted: AtomicBool::new(corrupted),
+            loaded_mtime: Mutex::new(mtime),
+        }
+    }
 }
 
 /// 便捷查询：装载即查（无进程内状态）。
@@ -164,40 +353,9 @@ pub fn cache_satisfies(dir: &Path, key: &str, tier: PermissionTier) -> bool {
 
 /// 动作类型与目标摘要（audit-action-stream 口径，tools.rs 审计与裁判面共用同一份）。
 pub fn action_audit_fields(action: &ToolAction) -> (&'static str, Option<String>) {
-    match action {
-        ToolAction::ReadFile { path }
-        | ToolAction::WriteFile { path }
-        | ToolAction::EditFile { path } => {
-            let name = match action {
-                ToolAction::ReadFile { .. } => "read_file",
-                ToolAction::WriteFile { .. } => "write_file",
-                _ => "edit_file",
-            };
-            (
-                name,
-                Some(crate::events::digest_prefix(&path.to_string_lossy())),
-            )
-        }
-        ToolAction::RunCommand { command, .. } => {
-            ("run_command", Some(crate::events::digest_prefix(command)))
-        }
-        ToolAction::SearchFiles { query } => {
-            ("search_files", Some(crate::events::digest_prefix(query)))
-        }
-        ToolAction::WebSearch { query } => {
-            ("web_search", Some(crate::events::digest_prefix(query)))
-        }
-        ToolAction::ReadBackgroundTasks => ("read_background_tasks", None),
-        ToolAction::Delegate { prompt, .. } => {
-            ("delegate", Some(crate::events::digest_prefix(prompt)))
-        }
-        ToolAction::ReadContextControl => ("read_context_control", None),
-        ToolAction::ManagePlugins => ("plugin_manager", None),
-        ToolAction::McpCall { server, tool } => (
-            "mcp_call",
-            Some(crate::events::digest_prefix(&format!("{server}.{tool}"))),
-        ),
-    }
+    // 单一口径委托：与 tools.rs 审计字段共用一份映射（recycle-bin-delete 接入时
+    // 不再双写漏改；tools.rs::audit_action_fields 为 pub(crate) 单源）。
+    crate::tools::audit_action_fields(action)
 }
 
 /// 询问摘要文案：只含动作类型与摘要，不含原文。
@@ -274,13 +432,27 @@ impl CachingInterceptor {
         }
     }
 
-    /// 当前生效缓存：优先共享代，否则从盘装载。
+    /// 当前生效缓存：优先共享代（先做热加载检查，外部变更即时生效），否则从盘装载。
     fn cache(&self) -> ApprovalCacheState {
         match self.shared_cache.as_ref() {
-            Some(cache) => ApprovalCacheState {
-                entries: std::sync::Mutex::new(cache.entries()),
-                corrupted: cache.corrupted(),
-            },
+            Some(cache) => {
+                if cache.refresh_from_disk(&self.dir) {
+                    // 外部变更已生效（含损坏失效）：审计留痕（不含命令原文与凭据）。
+                    if let Some(bus) = self.event_bus.as_ref() {
+                        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+                            "approval_cache",
+                            None,
+                            "reloaded",
+                            "approval_cache",
+                        ));
+                    }
+                }
+                ApprovalCacheState {
+                    entries: Mutex::new(cache.entries()),
+                    corrupted: AtomicBool::new(cache.corrupted()),
+                    loaded_mtime: Mutex::new(cache.loaded_mtime()),
+                }
+            }
             None => ApprovalCacheState::load(&self.dir),
         }
     }
@@ -309,7 +481,9 @@ impl ApprovalInterceptor for CachingInterceptor {
     }
 
     /// 宿主网关批准后记账：按批准时档位写缓存并落盘。
-    /// 落盘失败只影响下次命中（会再问一次），方向安全。
+    /// 落盘失败仅丢磁盘持久（重启后需重新批准），内存条目已先写入、命中保留。
+    /// 共享代路径：persist 成功后顺带清 corrupted 位并刷新 mtime——修后「删文件→
+    /// 重新批准」会让 corrupted 残留到下次外部变更，成功落盘即恢复正常状态。
     fn note_approval(&self, action: &ToolAction, tier: PermissionTier) {
         let (kind, digest) = action_audit_fields(action);
         let key = format!("{kind}|{}", digest.as_deref().unwrap_or("none"));
@@ -319,17 +493,28 @@ impl ApprovalInterceptor for CachingInterceptor {
             approved_at: now_epoch_secs(),
         };
         if let Some(cache) = self.shared_cache.as_ref() {
-            let mut entries = cache.entries();
-            entries.push(entry());
-            *cache
+            // 锁内直接 push 单条（guard-approval-integrity D2）：clone 全量再整体
+            // 替换会让并发批准互相覆盖丢条目。
+            cache
                 .entries
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = entries;
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(entry());
         }
         let cache = ApprovalCacheState::load(&self.dir);
         let mut entries = cache.entries();
         entries.push(entry());
-        let _ = persist_cache(&self.dir, &entries);
+        if persist_cache(&self.dir, &entries).is_ok() {
+            // 共享代同步刷新装载 mtime：自身写盘不该触发下次 decide 误重读；
+            // 成功落盘代表文件已恢复正常，corrupted 位一并清除。
+            if let Some(shared) = self.shared_cache.as_ref() {
+                shared.corrupted.store(false, Ordering::Release);
+                *shared
+                    .loaded_mtime
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = file_mtime(&self.dir);
+            }
+        }
     }
 }
 

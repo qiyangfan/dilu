@@ -68,6 +68,88 @@ impl ApprovalGateway for StubGateway {
 }
 
 // ---------------------------------------------------------------------------
+// guard-approval-integrity：并发批准不丢条目 + 持久化原子性
+// ---------------------------------------------------------------------------
+
+/// 红（guard-approval-integrity 1.1）：多线程并发批准共享代，条目一个不丢。
+/// 现状 note_approval 共享代路径「clone 全量→push→整体替换回锁」，并发下互相覆盖。
+#[test]
+fn concurrent_approvals_keep_every_shared_entry() {
+    let dir = scratch_dir("concurrent-approve");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    let interceptor =
+        std::sync::Arc::new(dilu_core::approval::CachingInterceptor::with_shared_cache(
+            dir.clone(),
+            Box::new(dilu_core::approval::AlwaysAskInterceptor),
+            std::sync::Arc::clone(&cache),
+        ));
+    let mut handles = Vec::new();
+    for index in 0..8 {
+        let interceptor = std::sync::Arc::clone(&interceptor);
+        handles.push(std::thread::spawn(move || {
+            interceptor.note_approval(
+                &command_action(&format!("job-{index}")),
+                PermissionTier::CommandExecution,
+            );
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread");
+    }
+    let (kind, _) = dilu_core::approval::action_audit_fields(&command_action("job-0"));
+    let mut expected_keys = std::collections::BTreeSet::new();
+    for index in 0..8 {
+        let digest = dilu_core::events::digest_prefix(&format!("job-{index}"));
+        expected_keys.insert(format!("{kind}|{digest}"));
+    }
+    let kept: usize = cache
+        .entries()
+        .iter()
+        .filter(|entry| expected_keys.contains(entry.key.as_str()))
+        .count();
+    assert_eq!(
+        kept, 8,
+        "every concurrent approval must survive in the shared cache"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 守卫（guard-approval-integrity 1.2）：persist 落点异常时 fail closed 且无副作用——
+/// approvals.json 变成目录后，cache_state_dir 前置检查先行拒绝（到不了临时文件/
+/// rename 分支），目录字节不变、无残留。真实 rename 中断的原子性由 OS 语义保证
+/// （单线程测试无法构造 TOCTOU，见 ADR-0024）。
+#[test]
+fn failed_persist_leaves_previous_cache_file_intact() {
+    let dir = scratch_dir("persist-intact");
+    let entry = dilu_core::approval::CacheEntry {
+        key: "run_command|good0good0good0good0".to_owned(),
+        tier: PermissionTier::CommandExecution,
+        approved_at: "2026-12-24T00:00:00Z".to_owned(),
+    };
+    dilu_core::approval::persist_cache(&dir, std::slice::from_ref(&entry)).expect("first persist");
+    // 制造持久化失败：approvals.json 变成非空目录，cache_state_dir 前置检查即拒绝。
+    std::fs::remove_file(dir.join(".dilu/approvals.json")).expect("drop file");
+    std::fs::create_dir(dir.join(".dilu/approvals.json")).expect("block target");
+    std::fs::write(dir.join(".dilu/approvals.json/occupied"), b"x").expect("occupy");
+    assert!(
+        dilu_core::approval::persist_cache(&dir, &[entry]).is_err(),
+        "persist onto a directory target must fail"
+    );
+    // 失败后无副作用：目录仍在，且 .dilu 内没有多出任何临时文件或缓存文件。
+    let leftovers: Vec<_> = std::fs::read_dir(dir.join(".dilu"))
+        .expect("state dir")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "failed persist must clean up its temporary file, left: {leftovers:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
 // 1. 拦截器缝
 // ---------------------------------------------------------------------------
 
@@ -675,5 +757,340 @@ fn ask_without_gateway_emits_denied_audit() {
         rows.contains(&("denied".to_owned(), "approval_interceptor".to_owned())),
         "gateway-missing denial must be audited, got {rows:?}"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// 配置热加载：外部编辑 approvals.json 后，同会话内立即生效（不重启进程）。
+// ---------------------------------------------------------------------------
+
+fn cache_entry(dir_tag: &str, command: &str) -> dilu_core::approval::CacheEntry {
+    let _ = dir_tag;
+    dilu_core::approval::CacheEntry {
+        key: format!("run_command|{}", dilu_core::events::digest_prefix(command)),
+        tier: PermissionTier::CommandExecution,
+        approved_at: "2026-12-24T00:00:00Z".to_owned(),
+    }
+}
+
+/// 场景 1：外部清空 approvals.json → 同会话后续请求重新询问（不再命中缓存）。
+#[test]
+fn red_external_cache_clear_takes_effect_without_restart() {
+    let dir = scratch_dir("hot-clear");
+    dilu_core::approval::persist_cache(&dir, &[cache_entry("hot-clear", "cargo test")])
+        .expect("persist");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    let gateway = CountingGateway::default();
+    let interceptor = dilu_core::approval::CachingInterceptor::with_shared_cache(
+        dir.clone(),
+        Box::new(AskInterceptor),
+        std::sync::Arc::clone(&cache),
+    );
+    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let context = ToolContext::new(&dir, &authorizer)
+        .expect("context")
+        .with_approval(&interceptor)
+        .with_gateway(&gateway);
+    assert!(
+        context
+            .read_authorized(&command_action("cargo test"))
+            .is_ok()
+    );
+    assert_eq!(gateway.prompts(), 0, "precondition: cache hit");
+
+    // 外部清空（用户手编文件）。
+    std::fs::write(
+        dir.join(".dilu/approvals.json"),
+        r#"{"version":1,"entries":[]}"#,
+    )
+    .expect("external clear");
+
+    assert!(
+        context
+            .read_authorized(&command_action("cargo test"))
+            .is_ok()
+    );
+    assert_eq!(
+        gateway.prompts(),
+        1,
+        "external clear must force a fresh prompt in the same session"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 场景 2：外部损坏（坏 JSON / 未知版本）→ 缓存整体失效 + corrupted 标记（fail closed）。
+#[test]
+fn red_external_corruption_disables_cache() {
+    let dir = scratch_dir("hot-corrupt");
+    dilu_core::approval::persist_cache(&dir, &[cache_entry("hot-corrupt", "cargo test")])
+        .expect("persist");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    assert!(
+        cache.satisfies(
+            &format!(
+                "run_command|{}",
+                dilu_core::events::digest_prefix("cargo test")
+            ),
+            PermissionTier::CommandExecution
+        ),
+        "precondition: loaded entry satisfies"
+    );
+    let gateway = CountingGateway::default();
+    let mut bus = dilu_core::events::EventBus::new();
+    let rows = std::sync::Arc::new(Mutex::new(Vec::new()));
+    struct FieldCapture(std::sync::Arc<Mutex<Vec<(String, String)>>>);
+    impl dilu_core::events::EventSubscriber for FieldCapture {
+        fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
+            self.0.lock().expect("capture lock").push((
+                event.decision.unwrap_or("").to_owned(),
+                event.decision_source.unwrap_or("").to_owned(),
+            ));
+        }
+    }
+    bus.subscribe(Box::new(FieldCapture(rows.clone())));
+    let interceptor = dilu_core::approval::CachingInterceptor::with_shared_cache(
+        dir.clone(),
+        Box::new(AskInterceptor),
+        std::sync::Arc::clone(&cache),
+    )
+    .with_event_bus(std::sync::Arc::new(bus));
+    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let context = ToolContext::new(&dir, &authorizer)
+        .expect("context")
+        .with_approval(&interceptor)
+        .with_gateway(&gateway);
+
+    // 外部写坏文件。
+    std::fs::write(dir.join(".dilu/approvals.json"), "not json at all").expect("corrupt");
+
+    // decide 走 Ask→批准→note_approval 重写合法文件：corrupted 在 decide 内被置位
+    // （denied 审计），批准后文件被记账修复，corrupted 位按设计被清除——
+    // 因此用事件捕获断言 decide 内的失效留痕，不断言事后状态。
+    assert!(
+        context
+            .read_authorized(&command_action("cargo test"))
+            .is_ok()
+    );
+    assert_eq!(
+        gateway.prompts(),
+        1,
+        "corruption must fail closed: re-prompt instead of cache hit"
+    );
+    // spec 该 Scenario 含 "audited"：失效路径必须发 approval_cache 来源 denied 审计。
+    let rows = rows.lock().expect("rows lock").clone();
+    assert!(
+        rows.contains(&("denied".to_owned(), "approval_cache".to_owned())),
+        "corruption must emit approval_cache denied audit, got {rows:?}"
+    );
+    // 批准落盘后文件已修复：corrupted 清除（下一次命中正常）。
+    assert!(
+        !cache.corrupted(),
+        "re-approval must heal the cache file and clear corrupted"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 场景 3：note_approval 记账落盘后不触发误重读（刚批准条目仍在、不再问）。
+#[test]
+fn red_recording_approval_does_not_spuriously_reload() {
+    let dir = scratch_dir("hot-record");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    let gateway = CountingGateway::default();
+    let interceptor = dilu_core::approval::CachingInterceptor::with_shared_cache(
+        dir.clone(),
+        Box::new(AskInterceptor),
+        std::sync::Arc::clone(&cache),
+    );
+    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let context = ToolContext::new(&dir, &authorizer)
+        .expect("context")
+        .with_approval(&interceptor)
+        .with_gateway(&gateway);
+    assert!(
+        context
+            .read_authorized(&command_action("cargo fmt"))
+            .is_ok()
+    );
+    assert_eq!(gateway.prompts(), 1, "first call prompts");
+    // 同键第二次：note_approval 刚写盘，不允许因自身写盘误判外部变更而重读。
+    assert!(
+        context
+            .read_authorized(&command_action("cargo fmt"))
+            .is_ok()
+    );
+    assert_eq!(
+        gateway.prompts(),
+        1,
+        "self-persist must not trigger a spurious reload/re-prompt"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 场景 4：文件被删 → 共享缓存清空，全部重新询问。
+#[test]
+fn red_deleted_cache_file_clears_shared_cache() {
+    let dir = scratch_dir("hot-delete");
+    dilu_core::approval::persist_cache(&dir, &[cache_entry("hot-delete", "cargo build")])
+        .expect("persist");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    let gateway = CountingGateway::default();
+    let interceptor = dilu_core::approval::CachingInterceptor::with_shared_cache(
+        dir.clone(),
+        Box::new(AskInterceptor),
+        std::sync::Arc::clone(&cache),
+    );
+    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let context = ToolContext::new(&dir, &authorizer)
+        .expect("context")
+        .with_approval(&interceptor)
+        .with_gateway(&gateway);
+    assert!(
+        context
+            .read_authorized(&command_action("cargo build"))
+            .is_ok()
+    );
+    assert_eq!(gateway.prompts(), 0, "precondition: cache hit");
+
+    // 外部删除文件。
+    std::fs::remove_file(dir.join(".dilu/approvals.json")).expect("external delete");
+
+    assert!(
+        context
+            .read_authorized(&command_action("cargo build"))
+            .is_ok()
+    );
+    assert_eq!(
+        gateway.prompts(),
+        1,
+        "deleted cache file must clear the shared cache"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 热重读发射 reloaded 审计事件（经 event_bus，来源 approval_cache）。
+#[test]
+fn red_external_change_emits_reloaded_audit_event() {
+    use dilu_core::events::{EventBus, EventSubscriber, LifecycleEvent};
+
+    struct DecisionCapture(std::sync::Arc<Mutex<Vec<(String, String)>>>);
+    impl EventSubscriber for DecisionCapture {
+        fn on_event(&self, event: &LifecycleEvent) {
+            self.0.lock().expect("capture lock").push((
+                event.decision.unwrap_or("").to_owned(),
+                event.decision_source.unwrap_or("").to_owned(),
+            ));
+        }
+    }
+
+    let dir = scratch_dir("hot-audit");
+    dilu_core::approval::persist_cache(&dir, &[cache_entry("hot-audit", "cargo test")])
+        .expect("persist");
+    let cache = std::sync::Arc::new(dilu_core::approval::ApprovalCacheState::load(&dir));
+    let gateway = CountingGateway::default();
+    let mut bus = EventBus::new();
+    let rows = std::sync::Arc::new(Mutex::new(Vec::new()));
+    bus.subscribe(Box::new(DecisionCapture(rows.clone())));
+    let interceptor = dilu_core::approval::CachingInterceptor::with_shared_cache(
+        dir.clone(),
+        Box::new(AskInterceptor),
+        std::sync::Arc::clone(&cache),
+    )
+    .with_event_bus(std::sync::Arc::new(bus));
+    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let context = ToolContext::new(&dir, &authorizer)
+        .expect("context")
+        .with_approval(&interceptor)
+        .with_gateway(&gateway);
+
+    // 外部清空后下一次 decide：既要重问，也要发 reloaded 审计。
+    std::fs::write(
+        dir.join(".dilu/approvals.json"),
+        r#"{"version":1,"entries":[]}"#,
+    )
+    .expect("external clear");
+    assert!(
+        context
+            .read_authorized(&command_action("cargo test"))
+            .is_ok()
+    );
+    assert_eq!(gateway.prompts(), 1);
+    let rows = rows.lock().expect("rows lock").clone();
+    assert!(
+        rows.contains(&("reloaded".to_owned(), "approval_cache".to_owned())),
+        "external change must emit a reloaded audit event, got {rows:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn approval_cache_rejects_symlinked_state_directory() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch_dir("symlink-state");
+    let outside = scratch_dir("symlink-state-outside");
+    let entry = cache_entry("symlink-state", "cargo test");
+    dilu_core::approval::persist_cache(&outside, std::slice::from_ref(&entry)).expect("persist");
+    let outside_cache = outside.join(".dilu/approvals.json");
+    let before = std::fs::read(&outside_cache).expect("read outside cache");
+    symlink(outside.join(".dilu"), dir.join(".dilu")).expect("symlink state dir");
+
+    let cache = dilu_core::approval::ApprovalCacheState::load(&dir);
+    assert!(
+        cache.corrupted(),
+        "symlinked state directory must fail closed"
+    );
+    assert!(!cache.satisfies(&entry.key, PermissionTier::CommandExecution));
+    assert!(
+        dilu_core::approval::persist_cache(&dir, &[entry]).is_err(),
+        "persist must reject a symlinked state directory"
+    );
+    assert_eq!(
+        std::fs::read(outside_cache).expect("read outside cache"),
+        before
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&outside).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn approval_cache_rejects_symlinked_cache_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch_dir("symlink-cache-file");
+    let outside = scratch_dir("symlink-cache-file-outside");
+    std::fs::create_dir_all(dir.join(".dilu")).expect("create state dir");
+    let entry = cache_entry("symlink-cache-file", "cargo test");
+    dilu_core::approval::persist_cache(&outside, std::slice::from_ref(&entry)).expect("persist");
+    let outside_cache = outside.join(".dilu/approvals.json");
+    let before = std::fs::read(&outside_cache).expect("read outside cache");
+    symlink(&outside_cache, dir.join(".dilu/approvals.json")).expect("symlink cache file");
+
+    let cache = dilu_core::approval::ApprovalCacheState::load(&dir);
+    assert!(cache.corrupted(), "symlinked cache file must fail closed");
+    assert!(!cache.satisfies(&entry.key, PermissionTier::CommandExecution));
+    assert!(
+        dilu_core::approval::persist_cache(&dir, &[]).is_err(),
+        "persist must reject a symlinked cache file"
+    );
+    assert_eq!(
+        std::fs::read(outside_cache).expect("read outside cache"),
+        before
+    );
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&outside).ok();
+}
+
+#[test]
+fn approval_cache_rejects_oversized_file() {
+    let dir = scratch_dir("oversized-cache");
+    std::fs::create_dir_all(dir.join(".dilu")).expect("create state dir");
+    let text = format!(r#"{{"version":1,"entries":[]}}{}"#, " ".repeat(1024 * 1024));
+    std::fs::write(dir.join(".dilu/approvals.json"), text).expect("write oversized cache");
+
+    let cache = dilu_core::approval::ApprovalCacheState::load(&dir);
+    assert!(cache.corrupted(), "oversized cache must fail closed");
+    assert!(cache.entries().is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
