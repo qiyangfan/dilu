@@ -354,6 +354,13 @@ impl RuntimeConfig {
         self.session_file.as_deref()
     }
 
+    /// 覆盖会话文件路径（headless-runner 4.2）：`--session-file` 优先于
+    /// DILU_SESSION_FILE，由 CLI 在 from_env_map 之后调用；None 恢复默认规则。
+    pub fn with_session_file(mut self, path: Option<PathBuf>) -> Self {
+        self.session_file = path;
+        self
+    }
+
     pub fn context_token_limit(&self) -> Option<u32> {
         self.context_token_limit
     }
@@ -1435,7 +1442,7 @@ mod approval_config_tests {
             workspace: dir.clone(),
         };
         let result = context
-            .with_approval(interceptor.as_ref())
+            .with_approval(std::sync::Arc::from(interceptor))
             .read_authorized(&action);
         assert!(
             result.is_err(),

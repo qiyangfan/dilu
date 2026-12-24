@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use dilu::config::RuntimeConfig;
@@ -38,6 +39,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     if args.first().map(String::as_str) == Some("update") {
         return update_command();
     }
+    // `dilu run`（headless-runner D0）：显式子命令进入单次运行；无子命令仍进 TUI。
+    if args.first().map(String::as_str) == Some("run") {
+        return run_command(&args[1..]);
+    }
 
     let variables: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -57,6 +62,228 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     run_tui(backend)?;
     Ok(())
+}
+
+/// `dilu run` 的参数（headless-runner 1.3）：标准库手写解析。
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct RunOptions {
+    format: RunFormat,
+    session_file: Option<PathBuf>,
+    prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum RunFormat {
+    Text,
+    Jsonl,
+}
+
+#[derive(Debug)]
+pub(crate) enum RunOptionsError {
+    UnknownOption(String),
+    InvalidFormat(String),
+    UnexpectedPositional(String),
+}
+
+impl std::fmt::Display for RunOptionsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownOption(option) => write!(formatter, "unknown option: {option}"),
+            Self::InvalidFormat(value) => {
+                write!(
+                    formatter,
+                    "invalid --format value: {value} (expected text or jsonl)"
+                )
+            }
+            Self::UnexpectedPositional(value) => {
+                write!(formatter, "unexpected extra positional argument: {value}")
+            }
+        }
+    }
+}
+
+/// 解析 `dilu run` 参数：`--format text|jsonl`、`--session-file PATH` 与可选
+/// 位置提示词（headless-runner 1.3；D0 不引入 CLI 依赖）。
+pub(crate) fn parse_run_options(args: &[String]) -> Result<RunOptions, RunOptionsError> {
+    let mut options = RunOptions {
+        format: RunFormat::Text,
+        session_file: None,
+        prompt: None,
+    };
+    let mut positionals = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        match argument {
+            "--format" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| RunOptionsError::UnknownOption(argument.to_owned()))?;
+                options.format = match value.as_str() {
+                    "text" => RunFormat::Text,
+                    "jsonl" => RunFormat::Jsonl,
+                    other => return Err(RunOptionsError::InvalidFormat(other.to_owned())),
+                };
+                index += 2;
+            }
+            "--session-file" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| RunOptionsError::UnknownOption(argument.to_owned()))?;
+                options.session_file = Some(PathBuf::from(value));
+                index += 2;
+            }
+            _ if argument.starts_with("--") => {
+                return Err(RunOptionsError::UnknownOption(argument.to_owned()));
+            }
+            _ => {
+                positionals.push(argument.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let mut positionals = positionals.into_iter();
+    options.prompt = positionals.next();
+    if let Some(extra) = positionals.next() {
+        return Err(RunOptionsError::UnexpectedPositional(extra));
+    }
+    Ok(options)
+}
+
+/// 读取运行提示词（headless-runner D2）：位置参数优先；否则非终端 stdin 读到
+/// EOF；终端 stdin 缺提示词与空提示词都报用法错误。
+pub(crate) fn read_prompt(options: &RunOptions) -> Result<String, String> {
+    if let Some(prompt) = options.prompt.as_ref() {
+        let prompt = prompt.clone();
+        return if prompt.trim().is_empty() {
+            Err("empty prompt".to_owned())
+        } else {
+            Ok(prompt)
+        };
+    }
+    if std::io::stdin().is_terminal() {
+        return Err("no prompt given; pass PROMPT or pipe text via stdin".to_owned());
+    }
+    let mut prompt = String::new();
+    std::io::stdin()
+        .read_to_string(&mut prompt)
+        .map_err(|error| format!("failed to read stdin: {error}"))?;
+    if prompt.trim().is_empty() {
+        return Err("empty prompt".to_owned());
+    }
+    Ok(prompt)
+}
+
+/// JSONL 事件输出缝（headless-runner D3/3.3）：把 lifecycle 摘要包装成
+/// `{"schema_version":1,"type":"lifecycle","event":...}` 写 stdout。
+struct JsonlEventForwarder;
+
+impl dilu_core::events::EventSubscriber for JsonlEventForwarder {
+    fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
+        write_jsonl_line(&serde_json::json!({
+            "schema_version": 1,
+            "type": "lifecycle",
+            "event": event.to_json(),
+        }));
+    }
+}
+
+fn write_jsonl_line(value: &serde_json::Value) {
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{value}");
+    let _ = stdout.flush();
+}
+
+/// `dilu run`：单次运行入口（headless-runner 2.1–3.3）。与 TUI 完全同一装配
+/// （RuntimeConfig / RuntimeBackend::new_with_mcp）；无审批消费者时 Ask 类动作
+/// 由 AgentLoop fail closed 立即拒绝并记审计。
+fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let options = match parse_run_options(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("dilu run: {error}");
+            eprintln!("usage: dilu run [--format text|jsonl] [--session-file PATH] [PROMPT]");
+            std::process::exit(2);
+        }
+    };
+    let prompt = match read_prompt(&options) {
+        Ok(prompt) => prompt,
+        Err(message) => {
+            eprintln!("dilu run: {message}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut variables: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    // --session-file 覆盖 DILU_SESSION_FILE（headless-runner 4.2/D2）：先删环境
+    // 变量再装配 config，字段保持单一来源。
+    if options.session_file.is_some() {
+        variables.remove("DILU_SESSION_FILE");
+    }
+    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = match options.session_file.as_ref() {
+        Some(path) => config.with_session_file(Some(path.clone())),
+        None => config,
+    };
+    let workspace = std::env::current_dir()?;
+    // 装配失败发生在事件流开始前（D3）：错误走 stderr、非零退出。
+    let (mut backend, mcp_warnings) = match RuntimeBackend::new_with_mcp(
+        &config,
+        workspace,
+        variables
+            .get(dilu::instructions_compat::DILU_COMPAT_CLAUDE_ENV)
+            .map(String::as_str),
+    ) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("dilu run: {error}");
+            std::process::exit(1);
+        }
+    };
+    for warning in &mcp_warnings {
+        eprintln!("dilu: warning: {warning}");
+    }
+
+    match options.format {
+        RunFormat::Text => match backend.respond_headless(prompt) {
+            Ok(answer) => {
+                println!("{answer}");
+                Ok(())
+            }
+            Err(_) => {
+                eprintln!("dilu run: agent run failed");
+                std::process::exit(1);
+            }
+        },
+        RunFormat::Jsonl => {
+            write_jsonl_line(&serde_json::json!({
+                "schema_version": 1,
+                "type": "run.started",
+            }));
+            backend = backend.with_headless_event_sink(std::sync::Arc::new(JsonlEventForwarder));
+            match backend.respond_headless(prompt) {
+                Ok(answer) => {
+                    write_jsonl_line(&serde_json::json!({
+                        "schema_version": 1,
+                        "type": "run.completed",
+                        "response": answer,
+                    }));
+                    Ok(())
+                }
+                Err(_) => {
+                    // run.failed 不复制 provider/工具错误原文（D3）；诊断走 stderr。
+                    write_jsonl_line(&serde_json::json!({
+                        "schema_version": 1,
+                        "type": "run.failed",
+                    }));
+                    eprintln!("dilu run: agent run failed");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
 }
 
 /// `dilu update`：GitHub Releases 最新产物校验后原子替换（release-selfupdate）。
@@ -106,5 +333,127 @@ fn tool_docs_command(action: Option<&str>) -> Result<(), Box<dyn Error>> {
                 .map_err(std::convert::Into::into)
         }
         _ => Err("usage: dilu tool-docs <generate|check>".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    /// 位置参数与开关混排、格式解析（headless-runner 1.1）。
+    #[test]
+    fn parses_positional_format_and_session_file() {
+        let options = match parse_run_options(&args(&[
+            "--session-file",
+            "sessions/x.jsonl",
+            "do the task",
+            "--format",
+            "jsonl",
+        ])) {
+            Ok(options) => options,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(options.format, RunFormat::Jsonl);
+        assert_eq!(
+            options.session_file,
+            Some(PathBuf::from("sessions/x.jsonl"))
+        );
+        assert_eq!(options.prompt.as_deref(), Some("do the task"));
+    }
+
+    /// 缺省格式是 text，无提示词也是合法参数组合（stdin 路径）。
+    #[test]
+    fn defaults_to_text_and_allows_missing_prompt() {
+        let options = match parse_run_options(&args(&[])) {
+            Ok(options) => options,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        assert_eq!(options.format, RunFormat::Text);
+        assert_eq!(options.session_file, None);
+        assert_eq!(options.prompt, None);
+    }
+
+    /// 未知选项与非法格式值拒绝（headless-runner 1.1 格式错误）。
+    #[test]
+    fn rejects_unknown_option_and_bad_format() {
+        let error = match parse_run_options(&args(&["--yolo"])) {
+            Ok(options) => panic!("unexpected ok: {options:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("--yolo"), "got: {error}");
+        let error = match parse_run_options(&args(&["--format", "xml"])) {
+            Ok(options) => panic!("unexpected ok: {options:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("xml"), "got: {error}");
+    }
+
+    /// 多个位置参数拒绝（headless-runner 1.1）。
+    #[test]
+    fn rejects_extra_positionals() {
+        let error = match parse_run_options(&args(&["one", "two"])) {
+            Ok(options) => panic!("unexpected ok: {options:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("two"), "got: {error}");
+    }
+
+    /// 空提示词（纯空白）拒绝（headless-runner 1.1 空提示词）。
+    #[test]
+    fn rejects_empty_positional_prompt() {
+        let options = match parse_run_options(&args(&["   "])) {
+            Ok(options) => options,
+            Err(error) => panic!("parse failed: {error}"),
+        };
+        let error = match read_prompt(&options) {
+            Ok(prompt) => panic!("unexpected prompt: {prompt}"),
+            Err(message) => message,
+        };
+        assert_eq!(error, "empty prompt");
+    }
+
+    /// --session-file 覆盖 DILU_SESSION_FILE（headless-runner 4.2 优先级）。
+    #[test]
+    fn with_session_file_overrides_env_value() -> Result<(), Box<dyn std::error::Error>> {
+        let variables = HashMap::from([
+            ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
+            (
+                "DILU_SESSION_FILE".to_owned(),
+                "env/default.jsonl".to_owned(),
+            ),
+        ]);
+        let config = RuntimeConfig::from_env_map(&variables)?;
+        assert_eq!(
+            config.session_file(),
+            Some(std::path::Path::new("env/default.jsonl"))
+        );
+        let overridden = config.with_session_file(Some(PathBuf::from("cli/explicit.jsonl")));
+        assert_eq!(
+            overridden.session_file(),
+            Some(std::path::Path::new("cli/explicit.jsonl"))
+        );
+        Ok(())
+    }
+
+    /// 未提供 --session-file 时保持 env 值（headless-runner 4.2 缺省路径）。
+    #[test]
+    fn without_session_file_keeps_env_value() -> Result<(), Box<dyn std::error::Error>> {
+        let variables = HashMap::from([
+            ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
+            (
+                "DILU_SESSION_FILE".to_owned(),
+                "env/default.jsonl".to_owned(),
+            ),
+        ]);
+        let config = RuntimeConfig::from_env_map(&variables)?;
+        assert_eq!(
+            config.session_file(),
+            Some(std::path::Path::new("env/default.jsonl"))
+        );
+        Ok(())
     }
 }
