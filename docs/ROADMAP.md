@@ -146,14 +146,50 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
       DILU_APPROVAL_MODE off/ai_review/always_ask 默认 off；fail closed；
       审计来源 approval_cache/user_prompt/approval_interceptor；TUI y/n/Esc 问答；
       独立评审两处 P1 返工后复审 PASS；specs/approval-cache +5）
-- [ ] 配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）；回收站删除
-- [ ] 会话回溯之文件成对回滚：git 锚点优先，非 git 目录用增量快照 / 回收站兜底，
-      回滚走确认（与回收站同批建设；ADR-0017）
-- [ ] 「默认不可读全盘」读权限差异化（单列工期，不并入沙箱任务点）
-- [ ] 每月安全响应带宽固定预留（开工即建，不是 M2 收尾时）
-- [ ] 压缩执行器可插拔（本地摘要器 / Anthropic / OpenAI + 端点抖动回退本地）；
-      长上下文基准三件套（RULER / LongMemEval / ContextBench）+ 无损 vs 有损对照
-      （判尺 3；ADR-0007）
+- [x] 配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）（2026-12-24-config-hot-reload
+      归档：approvals.json 共享代 mtime 检查，外部编辑/损坏/删除同会话即时生效，
+      记账不误重读；删除按 corrupted 口径 fail closed；reloaded 审计；
+      独立评审 P1 契约偏差返工后通过；specs/approval-cache +1）
+- [x] 回收站删除：delete_file/restore_file 原子移动 + 按 id 恢复，拒绝覆盖；
+      守卫链（凭据/保留记忆/.dilu 自身/目录/符号链接）大小写不敏感
+      （2026-12-24-recycle-bin-delete 归档：specs/file-recycle-bin +1，
+      独立评审 BLOCK P1 大小写绕过返工后通过，竞态窄窗口已备案）
+- [x] 会话回溯之文件成对回滚：回溯/撤回/编辑后确认回滚——快照写回 / 新建进
+      回收站 / 删除恢复；覆写但快照缺 = 跳过上报；git sha 仅记录不参与恢复
+      （评审翻转：提交树恢复会冲掉未提交改动；原「git 优先」案移入 D6 翻转条件）
+      （2026-12-24-file-pair-rollback 归档：specs/file-pair-rollback +3，
+      独立评审 BLOCK：P1 规格与实现矛盾改口径、P1 覆写无快照误判修复、
+      P2 回滚动作接审计账面，全项返工后通过）
+- [x] 成对回滚加固：逐触达独立快照（anchor ID + touch index，独占创建）、
+      回滚逆序撤销、快照/目标 I/O 收敛工作区内、旧锚点无存在证据则跳过
+      （2026-12-24-harden-file-pair-rollback 归档：specs/file-pair-rollback
+      MODIFIED 2 + ADDED 2；runtime::tests 49 过、workspace 452 过、
+      clippy -D warnings、strict 过）
+- [x] 「默认不可读全盘」读权限差异化（单列工期，不并入沙箱任务点）
+      （2026-12-24-read-zones 归档：specs/read-zones +3；默认拒 `.dilu/**` ∪
+      凭据清单、`read-policy.json` 追加并集、损坏全拒、伪装路径归一化
+      （评审 P0-1 修复）；audit 复用 authorization_decision source=read_policy；
+      独立评审 P0/P1 全部返工后通过）
+- [x] 每月安全响应带宽固定预留（2026-12-24 起，ADR-0021：每月 2 个工作日，
+      可结转一个月、不可挪用；事件驱动不受额度限制；使用情况记 HANDOFF 验收记录；
+      .github/SECURITY.md 已向报告者披露）
+- [x] 审批缓存加固：`.dilu` 状态目录/`approvals.json` 逐级 symlink 判定，
+      越界读写 fail closed（读按损坏、persist 拒绝且外部字节不变）；
+      缓存文件 1 MiB 限长读，超限按损坏不整份读入内存
+      （2026-12-24-harden-approval-cache 归档：specs/approval-cache +2，
+      approval_engine 26 过、workspace 452 过、clippy -D warnings、strict 过）
+- [x] 审批缓存持久化原子写与锁内记账：persist 改同目录临时文件+rename
+      原子替换，中断不留截断缓存；共享代 note_approval 锁内 push 单条，
+      并发批准不丢条目；跨进程竞态记已知边界（guard-approval-integrity，
+      ADR-0024：specs/approval-cache +2 scenario、workspace 454 过、
+      clippy -D warnings、strict 35/35 过）
+- [x] 压缩执行器可插拔（本地摘要器 / 主 provider + 失败回退本地，
+      2026-12-24-summary-executor-pluggable 归档：specs/context-compression ~1；
+      LocalSummaryExecutor 确定性抽取 + ProviderSummaryExecutor（provider 失败/
+      空回退回退本地）+ DILU_SUMMARY_EXECUTOR 缺省 provider / 非法报错；
+      评审 P1 两项返工后通过）；长上下文基准三件套
+      （RULER / LongMemEval / ContextBench）+ 无损 vs 有损对照
+      （判尺 3；ADR-0007）—— 基准三件套待真实 API 凭据，标待确认
 
 **退出判据**：安全 P0 清单逐条核对 + OWASP Agentic Top 10 走查；
 三层效率框架第一份公开对比报告；安全模型文档发布（判尺 4）。
