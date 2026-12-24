@@ -15,8 +15,9 @@ use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
 use dilu_core::tools::delegate::{DelegateTool, SubagentRunner};
 use dilu_core::tools::{
     ApplicationAuthorizer, BackgroundStatusTool, BashTool, ContextCompressTool,
-    ContextDecompressTool, ContextSearchTool, ContextStatusTool, EditFileTool, PermissionTier,
-    ReadFileTool, SearchFilesTool, WebSearchProvider, WebSearchTool, WriteFileTool,
+    ContextDecompressTool, ContextSearchTool, ContextStatusTool, DeleteFileTool, EditFileTool,
+    PermissionTier, ReadFileTool, RestoreFileTool, SearchFilesTool, WebSearchProvider,
+    WebSearchTool, WriteFileTool,
 };
 use dilu_core::{Provider, ProviderError, ProviderId};
 use dilu_mcp::{McpBridge, McpServerConfig};
@@ -43,6 +44,7 @@ pub enum ConfigError {
     InvalidMcpServers,
     InvalidApprovalMode,
     InvalidApprovalTimeout,
+    InvalidSummaryExecutor,
 }
 
 impl fmt::Display for ConfigError {
@@ -72,6 +74,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidApprovalTimeout => formatter
                 .write_str("DILU_APPROVAL_TIMEOUT_SECS must be a positive integer up to 3600"),
+            Self::InvalidSummaryExecutor => {
+                formatter.write_str("DILU_SUMMARY_EXECUTOR must be provider or local")
+            }
         }
     }
 }
@@ -141,6 +146,15 @@ pub struct RuntimeConfig {
     approval_timeout_secs: u64,
     review_provider: Option<ProviderId>,
     review_model: Option<String>,
+    summary_executor: SummaryExecutorChoice,
+}
+
+/// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
+/// 智能摘要（缺省），local = 纯本地抽取；非法值报错停启（fail closed）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SummaryExecutorChoice {
+    Provider,
+    Local,
 }
 
 /// 审批模式（approval-engine design D4）：off = 现状（不拦截），
@@ -249,6 +263,12 @@ impl RuntimeConfig {
             Some("always_ask") => ApprovalMode::AlwaysAsk,
             Some(_) => return Err(ConfigError::InvalidApprovalMode),
         };
+        // 摘要执行器（summary-executor-pluggable D3）：默认 provider。
+        let summary_executor = match non_empty(variables, "DILU_SUMMARY_EXECUTOR") {
+            None | Some("provider") => SummaryExecutorChoice::Provider,
+            Some("local") => SummaryExecutorChoice::Local,
+            Some(_) => return Err(ConfigError::InvalidSummaryExecutor),
+        };
         // 询问超时：默认 120 秒，上限 3600（design D2）。
         let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -297,6 +317,7 @@ impl RuntimeConfig {
             approval_timeout_secs,
             review_provider,
             review_model,
+            summary_executor,
         })
     }
 
@@ -398,38 +419,90 @@ impl RuntimeConfig {
         McpConnectOutcome { tools, failures }
     }
 
-    /// 在 `build_registry` 结果上叠加已连接的 MCP 桥；调用方先把
-    /// `connect_mcp_servers` 的失败作为警告上报。
+    /// 在 `build_registry` 结果上叠加 MCP 桥，并保留 provider 降级警告。
+    pub fn build_registry_with_mcp_and_warnings(
+        &self,
+        outcome: &McpConnectOutcome,
+        workspace: &std::path::Path,
+    ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
+        let (mut registry, warnings) = self.build_registry_with_warnings(workspace)?;
+        for bridge in &outcome.tools {
+            registry.register(bridge.clone())?;
+        }
+        Ok((registry, warnings))
+    }
+
     pub fn build_registry_with_mcp(
         &self,
         outcome: &McpConnectOutcome,
         workspace: &std::path::Path,
     ) -> Result<PluginRegistry, RegistryBuildError> {
-        let mut registry = self.build_registry(workspace)?;
-        for bridge in &outcome.tools {
-            registry.register(bridge.clone())?;
-        }
-        Ok(registry)
+        self.build_registry_with_mcp_and_warnings(outcome, workspace)
+            .map(|(registry, _)| registry)
     }
 
     pub fn build_registry(
         &self,
         workspace: &std::path::Path,
     ) -> Result<PluginRegistry, RegistryBuildError> {
+        self.build_registry_with_warnings(workspace)
+            .map(|(registry, _)| registry)
+    }
+
+    /// 同 build_registry，另返降级警告文本（供调用方入 TUI 警告通道；
+    /// 评审 P1-2：与 MCP/审批降级同口径，不走 stderr）。
+    pub fn build_registry_with_warnings(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
         let mut registry = PluginRegistry::default();
+        let mut warnings = Vec::new();
         // provider 不产出 ToolDefinition（tool_definitions 只滤 Tool capability），
         // 缺 key 时跳过而非报错——tool-docs 门禁靠这个在无凭据环境跑起来；
         // TUI 路径不受影响：真对话必须有 provider，缺 key 由 build_provider 报错。
-        match self.build_provider() {
-            Ok(provider) => registry.register(provider)?,
+        let provider = match self.build_provider() {
+            Ok(provider) => Some(provider),
             // 仅缺凭据时降级为跳过（tool-docs 门禁在无 key 环境也要能跑）；
             // 其他 provider 构建错误（如 endpoint 非法）照常报错。
-            Err(error) if error.kind == dilu_core::ProviderErrorKind::MissingCredential => {}
+            Err(error) if error.kind == dilu_core::ProviderErrorKind::MissingCredential => None,
             Err(error) => return Err(error.into()),
+        };
+        // 摘要执行器（summary-executor-pluggable）：生产路径必须有可用执行器
+        // （spec：注册表恒有摘要器）。provider 可用且选中 provider → 模型摘要
+        // 执行器；否则本地执行器（显式 local 或 provider 缺 key 降级）。
+        // 注意：若未来同时注册多个 SummaryExecutor 插件，
+        // first_summary_executor 按 ID 字典序取（summary.local < summary.provider），
+        // 互斥注册是当前约定（评审 P2-1）。
+        match (self.summary_executor, provider.as_ref()) {
+            (SummaryExecutorChoice::Provider, Some(provider)) => {
+                registry.register(crate::summary_provider::ProviderSummaryExecutor::new(
+                    Arc::clone(provider),
+                    self.model.clone(),
+                ))?;
+            }
+            (SummaryExecutorChoice::Provider, None) => {
+                // provider 缺 key 降级 + 警告收集（与 mcp 降级同通道，评审 P1-2）。
+                warnings.push(
+                    "provider credentials unavailable; \
+                     falling back to local extractive summarizer"
+                        .to_owned(),
+                );
+                registry.register(dilu_core::compression::LocalSummaryExecutor)?;
+            }
+            (SummaryExecutorChoice::Local, _) => {
+                registry.register(dilu_core::compression::LocalSummaryExecutor)?;
+            }
+        }
+        if let Some(provider) = provider {
+            registry.register(provider)?;
         }
         registry.register(ReadFileTool)?;
         registry.register(WriteFileTool)?;
         registry.register(EditFileTool)?;
+        // 回收站删除（recycle-bin-delete）：删除 = 移进 .dilu/trash，可恢复；
+        // 两个动作均执行类审批。
+        registry.register(DeleteFileTool)?;
+        registry.register(RestoreFileTool)?;
         registry.register(SearchFilesTool)?;
         registry.register(FindDefinitionTool)?;
         registry.register(FindReferencesTool)?;
@@ -471,7 +544,12 @@ impl RuntimeConfig {
             self.provider_plugin_id(),
             self.model.clone(),
         ))?;
-        Ok(registry)
+        Ok((registry, warnings))
+    }
+
+    /// 摘要执行器选择访问器（评审 P2-3，与 approval_mode 同型）。
+    pub fn summary_executor(&self) -> SummaryExecutorChoice {
+        self.summary_executor
     }
 
     pub fn build_authorizer(&self) -> ApplicationAuthorizer {
@@ -697,11 +775,13 @@ mod tests {
 
     use super::{ConfigError, RuntimeConfig};
 
+    static NEXT_CONFIG_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
     fn temp_workspace() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "dilu-config-test-{}-{}",
             std::process::id(),
-            AtomicU64::new(0).fetch_add(1, Ordering::Relaxed)
+            NEXT_CONFIG_TEST_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir)
             .map(|_| dir)
@@ -709,6 +789,73 @@ mod tests {
     }
 
     static NEXT_SESSION_TEST: AtomicU64 = AtomicU64::new(0);
+
+    /// 摘要执行器三态（summary-executor-pluggable，评审 P1-1 补测）：
+    /// 缺省+key → provider 执行器；缺 key → 降级 local + 警告；非法值报错。
+    #[test]
+    fn summary_executor_registry_states() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = temp_workspace();
+        // from_env_map_opt：缺 key 不报错（置 None），降级路径才能走到。
+        let opt = |entries: &[(&str, &str)]| -> Result<RuntimeConfig, ConfigError> {
+            RuntimeConfig::from_env_map_opt(&env(entries), true)
+        };
+        // 1) 缺省 + key：注册 provider 摘要执行器。
+        let config = opt(&[
+            ("DILU_PROVIDER", "gemini"),
+            ("DILU_MODEL", "gemini-test"),
+            ("GEMINI_API_KEY", "k"),
+        ])?;
+        assert_eq!(
+            config.summary_executor(),
+            super::SummaryExecutorChoice::Provider
+        );
+        let (registry, warnings) = config.build_registry_with_warnings(&workspace)?;
+        assert!(warnings.is_empty());
+        assert!(registry.get("summary.provider").is_some());
+        assert!(registry.get("summary.local").is_none());
+
+        // 2) 缺 key：注册 local + 降级警告（fail-open 到本地摘要，不阻断启动）。
+        let config = opt(&[("DILU_PROVIDER", "gemini"), ("DILU_MODEL", "gemini-test")])?;
+        let (registry, warnings) = config.build_registry_with_warnings(&workspace)?;
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("local extractive summarizer"),
+            "{warnings:?}"
+        );
+        assert!(registry.get("summary.local").is_some());
+        assert!(registry.get("summary.provider").is_none());
+
+        // 3) 显式 local：无警告。
+        let config = opt(&[
+            ("DILU_PROVIDER", "gemini"),
+            ("DILU_MODEL", "gemini-test"),
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_SUMMARY_EXECUTOR", "local"),
+        ])?;
+        assert_eq!(
+            config.summary_executor(),
+            super::SummaryExecutorChoice::Local
+        );
+        let (registry, warnings) = config.build_registry_with_warnings(&workspace)?;
+        assert!(warnings.is_empty());
+        assert!(registry.get("summary.local").is_some());
+        assert!(registry.get("summary.provider").is_none());
+
+        // 4) 非法值：报错停启（fail closed）；非法值在凭据解析前即报。
+        let error = match RuntimeConfig::from_env_map_opt(
+            &env(&[
+                ("DILU_PROVIDER", "gemini"),
+                ("DILU_MODEL", "gemini-test"),
+                ("DILU_SUMMARY_EXECUTOR", "wat"),
+            ]),
+            true,
+        ) {
+            Err(error) => error,
+            Ok(_) => return Err("invalid executor must error".into()),
+        };
+        assert!(matches!(error, ConfigError::InvalidSummaryExecutor));
+        Ok(())
+    }
 
     fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
         entries

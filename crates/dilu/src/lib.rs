@@ -6,6 +6,7 @@ pub mod config;
 pub mod instructions_compat;
 pub mod runtime;
 pub mod selfupdate;
+pub mod summary_provider;
 pub mod tui;
 
 /// 返回 Cargo 包版本。

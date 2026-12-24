@@ -5,12 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
 use dilu_core::agent::{AgentError, AgentJournal, InterruptFlag};
 use dilu_core::compression::{ContextSnapshot, SummaryOverlay, apply_summary_overlays};
 use dilu_core::plugins::PluginRegistry;
-use dilu_core::tools::{ApplicationAuthorizer, ContextControl};
+use dilu_core::tools::{
+    ApplicationAuthorizer, AuthorizationDecision, ContextControl, DeleteFileTool, PermissionTier,
+    RestoreFileTool, ToolAction, ToolAuthorizer, ToolContext, ToolError,
+};
 use dilu_core::{Message, ModelRequest, Role, ToolCall};
 use dilu_session::{SessionError, SessionRecord, SessionStore};
 use serde_json::{Value, json};
@@ -27,6 +30,11 @@ const BTW_KIND: &str = "agent.btw";
 const SUMMARY_OVERLAY_KIND: &str = "agent.summary_overlay";
 const SUMMARY_OVERLAY_REMOVE_KIND: &str = "agent.summary_overlay_remove";
 const BRANCH_KIND: &str = "agent.branch";
+/// 文件锚点（file-pair-rollback D2）：回合触达清单 + git sha，回滚决策依据。
+const FILE_ANCHOR_KIND: &str = "agent.file_anchor";
+/// 回滚结局（file-pair-rollback D3）：逐文件结果，append-only。
+const FILE_ROLLBACK_KIND: &str = "agent.file_rollback";
+const FILE_TOUCH_SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 const SESSION_ERROR_TEXT: &str = "Session error; conversation may be incomplete.";
 
 static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(0);
@@ -174,7 +182,7 @@ impl RuntimeBackend {
         compat_env: Option<&str>,
     ) -> Result<(Self, Vec<String>), RuntimeError> {
         let mcp = config.connect_mcp_servers();
-        let warnings = mcp
+        let mut warnings = mcp
             .failures
             .iter()
             .map(|failure| {
@@ -183,13 +191,19 @@ impl RuntimeBackend {
                     failure.server, failure.message
                 )
             })
-            .collect();
-        let backend = Self::build(config, workspace, mcp, compat_env)?;
+            .collect::<Vec<_>>();
+        let (backend, registry_warnings) = Self::build(config, workspace, mcp, compat_env)?;
+        warnings.extend(registry_warnings);
         Ok((backend, warnings))
     }
 
     pub fn new(config: &RuntimeConfig, workspace: impl AsRef<Path>) -> Result<Self, RuntimeError> {
-        Self::build(config, workspace, config.connect_mcp_servers(), None)
+        let (backend, warnings) =
+            Self::build(config, workspace, config.connect_mcp_servers(), None)?;
+        for warning in warnings {
+            eprintln!("warning: {warning}");
+        }
+        Ok(backend)
     }
 
     fn build(
@@ -197,8 +211,9 @@ impl RuntimeBackend {
         workspace: impl AsRef<Path>,
         mcp: McpConnectOutcome,
         compat_env: Option<&str>,
-    ) -> Result<Self, RuntimeError> {
-        let registry = config.build_registry_with_mcp(&mcp, workspace.as_ref())?;
+    ) -> Result<(Self, Vec<String>), RuntimeError> {
+        let (registry, warnings) =
+            config.build_registry_with_mcp_and_warnings(&mcp, workspace.as_ref())?;
         // 冻结前不可 attach；先 Arc 化再回填 delegate runner / code mode 注册表
         // （design D5 循环解法；code mode 存裸指针，必须在 Arc 分配后取址防悬垂）。
         let registry = Arc::new(registry);
@@ -390,39 +405,42 @@ impl RuntimeBackend {
                 None
             }
         };
-        Ok(Self {
-            registry,
-            authorizer,
-            workspace,
-            journal,
-            provider_id: config.provider_plugin_id().to_owned(),
-            model: config.model().to_owned(),
-            context_token_limit: config.context_token_limit(),
-            code_mode_enabled: config.code_mode_enabled(),
-            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
-            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
-            symbol_enhancer: config
-                .lsp_server_path()
-                .and_then(|server| dilu_lsp::LspSymbolBridge::connect(Path::new(server)))
-                .map(|bridge| {
-                    let enhancer: Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer> =
-                        Arc::new(bridge);
-                    enhancer
-                }),
-            sandbox,
-            project_instructions,
-            skill_index,
-            memory_index,
-            hooks,
-            trace,
-            audit,
-            session_error: false,
-            unpersisted_response: None,
-            interrupt_flag: Mutex::new(None),
-            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            approval,
-            approval_cache: Some(approval_cache),
-        })
+        Ok((
+            Self {
+                registry,
+                authorizer,
+                workspace,
+                journal,
+                provider_id: config.provider_plugin_id().to_owned(),
+                model: config.model().to_owned(),
+                context_token_limit: config.context_token_limit(),
+                code_mode_enabled: config.code_mode_enabled(),
+                background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+                syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+                symbol_enhancer: config
+                    .lsp_server_path()
+                    .and_then(|server| dilu_lsp::LspSymbolBridge::connect(Path::new(server)))
+                    .map(|bridge| {
+                        let enhancer: Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer> =
+                            Arc::new(bridge);
+                        enhancer
+                    }),
+                sandbox,
+                project_instructions,
+                skill_index,
+                memory_index,
+                hooks,
+                trace,
+                audit,
+                session_error: false,
+                unpersisted_response: None,
+                interrupt_flag: Mutex::new(None),
+                pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+                approval,
+                approval_cache: Some(approval_cache),
+            },
+            warnings,
+        ))
     }
 
     /// 运行中注入句柄（TUI busy 提交时同步 push；prompt-injection-points 3.1）。
@@ -436,6 +454,235 @@ impl RuntimeBackend {
         self.approval
             .as_ref()
             .map(|gate| Arc::clone(gate).channel())
+    }
+
+    /// 测试注入审批门（file-pair-rollback 3.2）。
+    #[cfg(test)]
+    fn with_approval_gate_for_test(mut self, gate: std::sync::Arc<ApprovalGate>) -> Self {
+        self.approval = Some(gate);
+        self
+    }
+
+    /// 回溯/撤回/编辑成功后的成对回滚入口（file-pair-rollback D3）。
+    /// 追加到既有动作文案之后，不动成败信号。
+    fn pair_rollback(&mut self, dropped_user_ids: &[String]) -> Option<String> {
+        if dropped_user_ids.is_empty() {
+            return None;
+        }
+        // 被回退回合的锚点（按锚点记录 payload.user 匹配）。
+        let anchors: Vec<(String, Value)> = self
+            .journal
+            .snapshot_records()
+            .iter()
+            .filter(|record| record.kind == FILE_ANCHOR_KIND)
+            .filter_map(|record| {
+                let user = record.payload.get("user").and_then(Value::as_str)?;
+                dropped_user_ids
+                    .iter()
+                    .any(|dropped| dropped == user)
+                    .then(|| (record.id.clone(), record.payload.clone()))
+            })
+            .collect();
+        if anchors.is_empty() {
+            return None; // 无文件触达：与旧行为一致，不额外上屏。
+        }
+
+        // 确认问答（D4）：无门/拒绝/超时 = 文件不动（fail closed）。
+        let summary = Self::rollback_confirm_text(&anchors);
+        let approved = match &self.approval {
+            Some(gate) => {
+                let request = dilu_core::approval::PromptRequest {
+                    action_kind: "file_rollback".to_owned(),
+                    target_digest: None,
+                    summary: summary.clone(),
+                    rationale: None,
+                };
+                matches!(
+                    dilu_core::approval::ApprovalGateway::prompt(gate.as_ref(), request),
+                    dilu_core::approval::PromptOutcome::Approved
+                )
+            }
+            None => false,
+        };
+        let mut files: Vec<Value> = Vec::new();
+        if approved {
+            for (anchor_id, payload) in anchors.iter().rev() {
+                let user = payload
+                    .get("user")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                for touch in payload
+                    .get("touches")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&Vec::new())
+                    .iter()
+                    .rev()
+                {
+                    files.push(Self::rollback_one_touch(
+                        &self.workspace,
+                        touch,
+                        user,
+                        anchor_id,
+                        self.audit.as_ref(),
+                    ));
+                }
+            }
+        }
+        // 结局记录（append-only）：成败都记，账面与事实一致。
+        let payload = json!({
+            "for": anchors.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            "approved": approved,
+            "files": files,
+        });
+        let record = SessionRecord::new(
+            next_record_id(),
+            self.journal.last_record_id_for_link(),
+            FILE_ROLLBACK_KIND.to_owned(),
+            payload,
+        );
+        if self.journal.append_record(record).is_err() {
+            self.session_error = self.journal_poisoned();
+        }
+        Some(Self::rollback_notice_text(approved, &summary, &files))
+    }
+
+    /// 确认文案：逐文件清单 + 动作（审批通道展示面）。
+    fn rollback_confirm_text(anchors: &[(String, Value)]) -> String {
+        let mut lines = vec!["Roll back workspace files for the rewound turns?".to_owned()];
+        for (_, payload) in anchors.iter().rev() {
+            for touch in payload
+                .get("touches")
+                .and_then(Value::as_array)
+                .unwrap_or(&Vec::new())
+                .iter()
+                .rev()
+            {
+                let action = touch.get("action").and_then(Value::as_str).unwrap_or("?");
+                let path = touch.get("path").and_then(Value::as_str).unwrap_or("?");
+                let plan = match action {
+                    "write" => "restore previous content",
+                    "edit" => "restore previous content",
+                    "delete" => "restore from recycle bin",
+                    "restore" => "move back to recycle bin",
+                    _ => "inspect",
+                };
+                lines.push(format!("- {path}: {action} -> {plan}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    /// 单文件回滚动作（逐文件独立，失败不牵连其他文件，绝不反向重试）。
+    fn rollback_one_touch(
+        workspace_path: &std::path::Path,
+        touch: &Value,
+        user: &str,
+        anchor_id: &str,
+        audit: Option<&std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
+    ) -> Value {
+        let action = touch.get("action").and_then(Value::as_str).unwrap_or("");
+        let raw_path = touch.get("path").and_then(Value::as_str).unwrap_or("");
+        let snap = touch.get("snap").and_then(Value::as_bool).unwrap_or(false);
+        let oversize = touch
+            .get("oversize")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // 缺失字段来自旧锚点时不能推断为新文件，避免回滚误删。
+        let existed = touch.get("existed").and_then(Value::as_bool);
+        let recycle_entry = touch
+            .get("recycle_entry")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let path = safe_rollback_path(raw_path);
+        let outcome = match (path, action, snap, recycle_entry.as_deref()) {
+            (Err(reason), _, _, _) => Err(reason),
+            (Ok(path), "write" | "edit", true, _) => {
+                let workspace = Dir::open_ambient_dir(workspace_path, cap_std::ambient_authority())
+                    .map_err(|_| "workspace unavailable".to_owned());
+                workspace.and_then(|workspace| {
+                    let snapshot = if touch.get("snapshot_index").is_some() {
+                        safe_record_component(anchor_id)?;
+                        let index = touch
+                            .get("snapshot_index")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| "invalid snapshot index".to_owned())?;
+                        PathBuf::from(".dilu/rollback")
+                            .join(anchor_id)
+                            .join(format!("touch-{index}.bin"))
+                    } else {
+                        safe_record_component(user)?;
+                        PathBuf::from(".dilu/rollback").join(user).join(&path)
+                    };
+                    let file = workspace
+                        .open(&snapshot)
+                        .map_err(|_| "snapshot missing".to_owned())?;
+                    let mut bytes = Vec::new();
+                    use std::io::Read as _;
+                    file.take(FILE_TOUCH_SNAPSHOT_LIMIT + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|_| "snapshot unreadable".to_owned())?;
+                    if bytes.len() as u64 > FILE_TOUCH_SNAPSHOT_LIMIT {
+                        return Err("snapshot exceeds limit".to_owned());
+                    }
+                    write_via_rename(&workspace, &path, &bytes)
+                })
+            }
+            // 覆写但快照缺（existed = true）：旧内容已不可得，不动文件、如实上报。
+            (Ok(_), "write", false, _) if existed != Some(false) || oversize => {
+                Err("snapshot unavailable; skipped".to_owned())
+            }
+            // 真新建（write 无快照、原文件不存在）：删除进回收站。
+            (Ok(path), "write", false, _) => {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| "invalid target path".to_owned());
+                path.and_then(|path| delete_into_trash(workspace_path, audit, path))
+            }
+            // 超限或快照缺失：跳过并如实上报（design D3）。
+            (Ok(_), _, false, _) if oversize => Err("oversize; skipped".to_owned()),
+            // 删除：从回收站恢复（条目 id 复用）。
+            (Ok(_), "delete", _, Some(entry)) => restore_from_trash(workspace_path, audit, entry),
+            (Ok(_), "delete", _, None) => Err("no recycle entry".to_owned()),
+            // 恢复动作的逆：再删一次进回收站。
+            (Ok(path), "restore", _, _) => {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| "invalid target path".to_owned());
+                path.and_then(|path| delete_into_trash(workspace_path, audit, path))
+            }
+            _ => Err("unsupported touch".to_owned()),
+        };
+        json!({
+            "path": raw_path,
+            "outcome": match &outcome {
+                Ok(()) => json!("ok"),
+                Err(reason) => json!({"failed": reason}),
+            },
+        })
+    }
+
+    /// 结局文案：批准带逐文件结果；拒绝明说文件未回滚（design D3）。
+    fn rollback_notice_text(approved: bool, summary: &str, files: &[Value]) -> String {
+        if !approved {
+            return format!("{summary}\nFiles were not rolled back.");
+        }
+        let mut lines = vec!["Rolled back workspace files:".to_owned()];
+        for file in files {
+            let path = file.get("path").and_then(Value::as_str).unwrap_or("?");
+            match file.get("outcome") {
+                Some(Value::String(status)) if status == "ok" => {
+                    lines.push(format!("- {path}: ok"));
+                }
+                other => {
+                    let reason = other
+                        .and_then(|value| value.get("failed"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed");
+                    lines.push(format!("- {path}: {reason}"));
+                }
+            }
+        }
+        lines.join("\n")
     }
 }
 
@@ -452,6 +699,20 @@ pub struct ApprovalGate {
 }
 
 impl ApprovalGate {
+    /// 测试专用门（file-pair-rollback 3.2）：任意拦截器 + 指定超时。
+    #[cfg(test)]
+    fn for_test(
+        interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
+        timeout_secs: u64,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::new(interceptor, timeout_secs))
+    }
+
+    /// 测试专用通道（channel 为私有 swap 接线，同 crate 测试可直接取）。
+    #[cfg(test)]
+    fn test_channel(self: &std::sync::Arc<Self>) -> ApprovalChannel {
+        std::sync::Arc::clone(self).channel()
+    }
     fn new(
         interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
         timeout_secs: u64,
@@ -716,12 +977,21 @@ impl ConversationBackend for RuntimeBackend {
             );
         }
         let agent = agent.with_event_bus(bus);
+        // 文件触达缝（file-pair-rollback D1）：回合内成功动作收集在此，
+        // respond 结束后统一落锚点；缝关闭语义 = 清空集合。
+        let file_touches = Mutex::new(Vec::new());
+        let agent = agent.with_file_touches(Some(&file_touches));
+        // git 锚点（D2）：回合开始时工作区是 git 仓库则记 HEAD sha（失败 = null）。
+        let git_anchor = git_head_snapshot(&self.workspace);
         let result = agent.respond(prompt, &mut self.journal);
         if let Ok(mut slot) = self.interrupt_flag.lock() {
             *slot = None;
         }
         self.session_error = matches!(&result, Err(AgentError::Session));
         self.unpersisted_response = agent.take_unpersisted_response();
+        if result.is_ok() {
+            self.persist_file_anchor(&file_touches, git_anchor);
+        }
         result.map_err(|_| BackendError::Failed)
     }
 
@@ -780,6 +1050,12 @@ impl ConversationBackend for RuntimeBackend {
         if let Some(handle) = self.interrupt_handle() {
             handle.trigger();
         }
+        let before: Vec<String> = self
+            .journal
+            .user_branch_points()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         match self.journal.retract_last_user() {
             Ok(text) => {
                 self.session_error = self.journal_poisoned();
@@ -787,7 +1063,11 @@ impl ConversationBackend for RuntimeBackend {
                     return Err("Session error; conversation may be incomplete.".to_string());
                 }
                 self.unpersisted_response = None;
-                Ok(text)
+                let rollback_notice = self.pair_rollback(&dropped_user_ids(&before, &self.journal));
+                Ok(match rollback_notice {
+                    Some(notice) => format!("{text}\n{notice}"),
+                    None => text,
+                })
             }
             Err(SessionError::StorePoisoned) => {
                 self.session_error = true;
@@ -802,6 +1082,12 @@ impl ConversationBackend for RuntimeBackend {
         if let Some(handle) = self.interrupt_handle() {
             handle.trigger();
         }
+        let before: Vec<String> = self
+            .journal
+            .user_branch_points()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
         match self.journal.edit_last_user(new_content) {
             Ok(()) => {
                 self.session_error = self.journal_poisoned();
@@ -809,7 +1095,13 @@ impl ConversationBackend for RuntimeBackend {
                     return Err("Session error; conversation may be incomplete.".to_string());
                 }
                 self.unpersisted_response = None;
-                Ok("Edited; a new message was appended on a new branch.".to_owned())
+                let rollback_notice = self.pair_rollback(&dropped_user_ids(&before, &self.journal));
+                Ok(match rollback_notice {
+                    Some(notice) => {
+                        format!("Edited; a new message was appended on a new branch.\n{notice}")
+                    }
+                    None => "Edited; a new message was appended on a new branch.".to_owned(),
+                })
             }
             Err(SessionError::StorePoisoned) => {
                 self.session_error = true;
@@ -825,6 +1117,9 @@ impl ConversationBackend for RuntimeBackend {
             return Err("No earlier user message to rewind to.".to_string());
         }
         let latest = points[points.len() - 1].0.clone();
+        // 成对回滚（file-pair-rollback D3）：被裁掉的 user 记录 = 回退前的
+        // 活跃点集减去回退后的活跃点集。
+        let before: Vec<String> = points.iter().map(|(id, _)| id.clone()).collect();
         // rewind_to 内部已落 branch 标记（D3 步骤 3），无需重复。
         match self.journal.rewind_to(&latest) {
             Ok(()) => {
@@ -833,7 +1128,24 @@ impl ConversationBackend for RuntimeBackend {
                     return Err("Session error; conversation may be incomplete.".to_string());
                 }
                 self.unpersisted_response = None;
-                Ok("Rewound; the last exchange stays in the session file.".to_owned())
+                let after: Vec<String> = self
+                    .journal
+                    .user_branch_points()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let dropped: Vec<String> = before
+                    .iter()
+                    .filter(|id| !after.contains(id))
+                    .cloned()
+                    .collect();
+                let rollback_notice = self.pair_rollback(&dropped);
+                Ok(match rollback_notice {
+                    Some(notice) => {
+                        format!("Rewound; the last exchange stays in the session file.\n{notice}")
+                    }
+                    None => "Rewound; the last exchange stays in the session file.".to_owned(),
+                })
             }
             Err(SessionError::StorePoisoned) => {
                 self.session_error = true;
@@ -936,6 +1248,67 @@ impl RuntimeBackend {
     /// journal 只暴露 Result 面，毒化以读探测（写失败后 load 即错）。
     fn journal_poisoned(&self) -> bool {
         self.journal.store_poisoned()
+    }
+
+    /// 锚点落盘（file-pair-rollback D2）：触达非空时追加 agent.file_anchor。
+    /// 每次 prior 单独写入 `.dilu/rollback/<anchor ID>/touch-<index>.bin`；
+    /// 写入失败只标 snap=false，不阻断回合。
+    fn persist_file_anchor(
+        &mut self,
+        touches: &Mutex<Vec<dilu_core::tools::FileTouch>>,
+        git_anchor: Option<String>,
+    ) {
+        let rows = match touches.lock() {
+            Ok(rows) if !rows.is_empty() => rows.clone(),
+            _ => return,
+        };
+        let user = self
+            .journal
+            .last_user_record_id()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let id = next_record_id();
+        let workspace = Dir::open_ambient_dir(&self.workspace, cap_std::ambient_authority()).ok();
+        let snapshot_dir = if rows.iter().any(|touch| touch.prior.is_some()) {
+            workspace
+                .as_ref()
+                .and_then(|workspace| ensure_snapshot_directory(workspace, &id).ok())
+        } else {
+            None
+        };
+        let mut touch_payloads = Vec::with_capacity(rows.len());
+        for (index, touch) in rows.iter().enumerate() {
+            let mut snap = false;
+            if let (Some(bytes), Some(workspace), Some(snapshot_dir)) =
+                (&touch.prior, workspace.as_ref(), snapshot_dir.as_ref())
+            {
+                let snapshot = snapshot_dir.join(format!("touch-{index}.bin"));
+                snap = write_snapshot(workspace, &snapshot, bytes).is_ok();
+            }
+            touch_payloads.push(json!({
+                "action": touch.action,
+                "path": touch.path.to_string_lossy(),
+                "oversize": touch.oversize,
+                "recycle_entry": touch.recycle_entry,
+                "snap": snap,
+                "existed": touch.existed,
+                "snapshot_index": index,
+            }));
+        }
+        let payload = json!({
+            "user": user,
+            "git": git_anchor,
+            "touches": touch_payloads,
+        });
+        let record = SessionRecord::new(
+            id,
+            self.journal.last_record_id_for_link(),
+            FILE_ANCHOR_KIND.to_owned(),
+            payload,
+        );
+        if self.journal.append_record(record).is_err() {
+            self.session_error = self.journal_poisoned();
+        }
     }
 }
 
@@ -1306,6 +1679,26 @@ impl SessionJournal {
         self.store.read_all().is_err()
     }
 
+    /// 全量记录快照（file-pair-rollback：锚点收集与测试用；只读不触字节）。
+    pub fn snapshot_records(&self) -> &[SessionRecord] {
+        self.store.read_all().unwrap_or(&[])
+    }
+
+    /// 附加任意 kind 记录（file-pair-rollback 锚点/回滚结局；接活跃 tip）。
+    pub fn append_record(&mut self, record: SessionRecord) -> Result<(), SessionError> {
+        self.store.append(record)?;
+        // 锚点/回滚记录不进消息面；last_record_id 推进以保持链条连续。
+        if let Some(tip) = self.store.read_all()?.last() {
+            self.last_record_id = Some(tip.id.clone());
+        }
+        Ok(())
+    }
+
+    /// 当前活跃 tip 的记录 ID（附加记录的 parent；None = 空会话）。
+    pub fn last_record_id_for_link(&self) -> Option<String> {
+        self.last_record_id.clone()
+    }
+
     /// 会话文件路径（导出派生文件写在其旁）。
     pub fn path(&self) -> &std::path::Path {
         self.store.path()
@@ -1413,6 +1806,267 @@ fn next_record_id() -> String {
     format!("agent-{}-{timestamp}-{sequence}", std::process::id())
 }
 
+/// git 锚点（file-pair-rollback D2）：回合开始时工作区是 git 仓库则记 HEAD
+/// sha；非仓库或任何失败恒 None，不阻断回合。只读查询，不做任何 git 写操作。
+fn git_head_snapshot(workspace: &std::path::Path) -> Option<String> {
+    if !workspace.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(workspace)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    if sha.is_empty() { None } else { Some(sha) }
+}
+
+/// 撤回/编辑/回溯后活跃点集差（file-pair-rollback D3）：被裁掉的 user 记录 ID。
+fn dropped_user_ids(before: &[String], journal: &SessionJournal) -> Vec<String> {
+    let after: Vec<String> = journal
+        .user_branch_points()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    before
+        .iter()
+        .filter(|id| !after.contains(id))
+        .cloned()
+        .collect()
+}
+
+/// 回滚授权器（file-pair-rollback D3）：用户已在确认问答中批准，工具级
+/// 守卫链（.dilu 自保护、symlink/目录拒删、恢复不覆盖）仍然全部生效，
+/// 只是不再二次走档位/审批。集中一处，不外泄。
+struct RollbackAuthorizer;
+
+impl ToolAuthorizer for RollbackAuthorizer {
+    fn authorize(&self, _action: &ToolAction) -> AuthorizationDecision {
+        AuthorizationDecision::Allowed
+    }
+    fn tier(&self) -> PermissionTier {
+        PermissionTier::CommandExecution
+    }
+}
+
+/// 回滚工具执行缝：复用 DeleteFile/RestoreFile 的守卫链语义（design D3），
+/// 直接内部执行 rename；守卫拒 = 该文件回滚失败并如实上报。
+fn rollback_tool_context<'a>(
+    workspace: &'a std::path::Path,
+    audit: Option<&std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
+) -> Result<ToolContext<'a>, ToolError> {
+    // 审计订阅者在场时挂最小总线：回滚动作的 authorization_decision 照常进
+    // 审计账面（P2-1），不额外接 hooks/trace。
+    let bus = audit.map(|audit| {
+        let mut bus = dilu_core::events::EventBus::new();
+        bus.subscribe(Box::new(std::sync::Arc::clone(audit)));
+        std::sync::Arc::new(bus)
+    });
+    ToolContext::build(workspace, &RollbackAuthorizer)
+        .with_event_bus_opt(bus)
+        .finish()
+}
+
+/// 新建文件回滚 = 删除进回收站（复用 DeleteFileTool，同守卫链）。
+fn delete_into_trash(
+    workspace: &std::path::Path,
+    audit: Option<&std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
+    path: &str,
+) -> Result<(), String> {
+    let context =
+        rollback_tool_context(workspace, audit).map_err(|_| "workspace unavailable".to_owned())?;
+    dilu_core::tools::Tool::execute(&DeleteFileTool, &json!({ "path": path }), &context)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// 删除回滚 = 从回收站恢复（复用 RestoreFileTool；目标被占 = 如实报项）。
+fn restore_from_trash(
+    workspace: &std::path::Path,
+    audit: Option<&std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
+    entry: &str,
+) -> Result<(), String> {
+    let context =
+        rollback_tool_context(workspace, audit).map_err(|_| "workspace unavailable".to_owned())?;
+    dilu_core::tools::Tool::execute(&RestoreFileTool, &json!({ "entry": entry }), &context)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Snapshot and target paths must stay relative and contain no parent traversal.
+fn safe_rollback_path(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    let mut safe = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => safe.push(part),
+            std::path::Component::CurDir => {}
+            _ => return Err("path is outside workspace".to_owned()),
+        }
+    }
+    if safe.as_os_str().is_empty() {
+        return Err("path is outside workspace".to_owned());
+    }
+    Ok(safe)
+}
+
+fn safe_record_component(value: &str) -> Result<(), String> {
+    let mut components = Path::new(value).components();
+    if matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+    {
+        Ok(())
+    } else {
+        Err("invalid snapshot record id".to_owned())
+    }
+}
+
+fn ensure_snapshot_directory(workspace: &Dir, anchor_id: &str) -> io::Result<PathBuf> {
+    safe_record_component(anchor_id)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid snapshot record id"))?;
+    ensure_snapshot_dir(workspace, Path::new(".dilu"), false)?;
+    ensure_snapshot_dir(workspace, Path::new(".dilu/rollback"), true)?;
+    let path = PathBuf::from(".dilu/rollback").join(anchor_id);
+    ensure_snapshot_dir(workspace, &path, true)?;
+    Ok(path)
+}
+
+fn ensure_snapshot_dir(workspace: &Dir, path: &Path, private: bool) -> io::Result<()> {
+    match workspace.symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot path is not a regular directory",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match workspace.create_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let metadata = workspace.symlink_metadata(path)?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "snapshot path is not a regular directory",
+                ));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    if private {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            workspace.set_permissions(
+                path,
+                cap_std::fs::Permissions::from_std(fs::Permissions::from_mode(0o700)),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_snapshot(workspace: &Dir, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "snapshot has no parent"))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "snapshot has no name"))?;
+    let parent = workspace.open_dir(parent_path)?;
+    let mut options = CapOpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = parent.open_with(file_name, &options)?;
+    let result = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(cap_std::fs::Permissions::from_std(
+                fs::Permissions::from_mode(0o600),
+            ))?;
+        }
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = parent.remove_file(file_name);
+    }
+    result
+}
+
+/// Snapshot bytes are restored through an exclusive same-directory temporary file.
+fn write_via_rename(workspace: &Dir, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let target = safe_rollback_path(&target.to_string_lossy())?;
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| "no target name".to_owned())?;
+    let parent_path = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = workspace
+        .open_dir(parent_path)
+        .map_err(|error| error.to_string())?;
+    let existing = match parent.symlink_metadata(file_name) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Err("target is not a regular file".to_owned());
+        }
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut temporary = None;
+    for _ in 0..16 {
+        let name = format!(
+            ".dilu-rollback-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut options = CapOpenOptions::new();
+        options.write(true).create_new(true);
+        match parent.open_with(&name, &options) {
+            Ok(file) => {
+                temporary = Some((name, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let (temporary_name, mut file) =
+        temporary.ok_or_else(|| "temporary file collision".to_owned())?;
+    let write_result = (|| {
+        if let Some(metadata) = existing {
+            file.set_permissions(metadata.permissions())?;
+        }
+        use std::io::Write as _;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = parent.remove_file(&temporary_name);
+        return Err(error.to_string());
+    }
+    if let Err(error) = parent.rename(&temporary_name, &parent, file_name) {
+        let _ = parent.remove_file(&temporary_name);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 fn encode_message(message: &Message) -> Value {
     let role = match message.role {
         Role::System => "system",
@@ -1474,7 +2128,7 @@ fn decode_message(payload: &Value) -> Option<Message> {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1495,10 +2149,11 @@ mod tests {
 
     use crate::config::RuntimeConfig;
     use crate::runtime::{
-        RuntimeBackend, SessionJournal, new_session_path_in, resolve_session_file,
-        sandbox_startup_warnings,
+        FILE_ANCHOR_KIND, FILE_ROLLBACK_KIND, RuntimeBackend, SessionJournal, new_session_path_in,
+        resolve_session_file, sandbox_startup_warnings,
     };
     use crate::tui::ConversationBackend;
+    use dilu_session::SessionRecord;
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -1739,6 +2394,29 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o700);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn summary_fallback_warning_reaches_runtime_startup() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let variables = HashMap::from([(
+            "DILU_SESSION_FILE".to_owned(),
+            directory
+                .0
+                .join("session.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+        )]);
+        let config = RuntimeConfig::from_env_map_opt(&variables, true)?;
+        let (_backend, warnings) = RuntimeBackend::new_with_mcp(&config, &directory.0, None)?;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("local extractive summarizer")),
+            "provider fallback warning must reach startup caller: {warnings:?}"
+        );
         Ok(())
     }
 
@@ -3924,6 +4602,619 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(queued[0].contains("[btw] side question"));
         drop(queued);
+        Ok(())
+    }
+
+    /// 脚本化 provider：按序回预设响应（file-pair-rollback 红绿测试用）。
+    struct RollbackScriptProvider(Arc<Mutex<VecDeque<ModelResponse>>>);
+
+    impl NativePlugin for RollbackScriptProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.mock",
+                permissions: &[],
+            }
+        }
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+
+    impl Provider for RollbackScriptProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::Gemini
+        }
+
+        fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            self.0
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            ModelMetadata::default()
+        }
+    }
+
+    fn rollback_backend(
+        directory: &TempDirectory,
+        responses: VecDeque<ModelResponse>,
+    ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
+        let mut registry = PluginRegistry::default();
+        registry.register(RollbackScriptProvider(Arc::new(Mutex::new(responses))))?;
+        registry.register(WriteFileTool)?;
+        registry.register(dilu_core::tools::EditFileTool)?;
+        registry.register(dilu_core::tools::DeleteFileTool)?;
+        registry.register(dilu_core::tools::RestoreFileTool)?;
+        Ok(RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(
+                directory.0.join("rollback-session.jsonl"),
+                "provider.mock",
+                "mock-model",
+            )?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            sandbox: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval: None,
+            approval_cache: None,
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+            audit: None,
+        })
+    }
+
+    fn scripted_tool_response(id: &str, name: &str, arguments: Value) -> ModelResponse {
+        ModelResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+                provider_metadata: None,
+            }],
+            usage: None,
+        }
+    }
+
+    fn scripted_text_response(text: &str) -> ModelResponse {
+        ModelResponse {
+            text: text.to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+        }
+    }
+
+    /// 锚点落盘（file-pair-rollback 2.2 红→绿）：触达非空回合产生 agent.file_anchor
+    /// 记录 + 快照文件；纯文本回合无锚点。
+    #[test]
+    fn turn_with_file_touches_writes_anchor_and_snapshot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        let mut backend = rollback_backend(
+            &directory,
+            VecDeque::from(vec![
+                scripted_tool_response(
+                    "edit-call",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_text_response("done"),
+                scripted_text_response("plain answer"),
+            ]),
+        )?;
+        backend
+            .respond("change a.txt".to_owned())
+            .map_err(|_| std::io::Error::other("turn failed"))?;
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+
+        // 回合后 journal 里有一条 agent.file_anchor，user 指向本回合 user 记录。
+        let records = backend.journal.snapshot_records().to_vec();
+        let anchors: Vec<&SessionRecord> = records
+            .iter()
+            .filter(|record| record.kind == FILE_ANCHOR_KIND)
+            .collect();
+        assert_eq!(anchors.len(), 1, "exactly one anchor after touched turn");
+        let anchor = anchors[0];
+        let user_id = records
+            .iter()
+            .rev()
+            .find(|record| {
+                record.kind == "agent.message"
+                    && record.payload.get("role").and_then(Value::as_str) == Some("user")
+            })
+            .map(|record| record.id.clone())
+            .ok_or_else(|| std::io::Error::other("no user record"))?;
+        assert_eq!(
+            anchor.payload.get("user").and_then(Value::as_str),
+            Some(user_id.as_str())
+        );
+        assert_eq!(anchor.payload.get("git"), Some(&Value::Null));
+        let touches = anchor
+            .payload
+            .get("touches")
+            .and_then(Value::as_array)
+            .ok_or_else(|| std::io::Error::other("missing touches"))?;
+        assert_eq!(touches.len(), 1);
+        assert_eq!(
+            touches[0].get("action").and_then(Value::as_str),
+            Some("write")
+        );
+        assert_eq!(
+            touches[0].get("path").and_then(Value::as_str),
+            Some("a.txt")
+        );
+        assert_eq!(touches[0].get("snap"), Some(&json!(true)));
+        assert_eq!(touches[0].get("oversize"), Some(&json!(false)));
+
+        // 快照文件按触达序号分开存放，内容是变更前的 v1。
+        let snapshot = directory
+            .0
+            .join(".dilu")
+            .join("rollback")
+            .join(&anchor.id)
+            .join("touch-0.bin");
+        assert_eq!(std::fs::read_to_string(snapshot)?, "v1");
+
+        // 纯文本回合（无触达）不追加锚点。
+        let mut backend = backend;
+        let before = anchors.len();
+        backend
+            .respond("plain answer".to_owned())
+            .map_err(|_| std::io::Error::other("plain turn failed"))?;
+        let records_after = backend.journal.snapshot_records();
+        assert_eq!(
+            records_after
+                .iter()
+                .filter(|record| record.kind == FILE_ANCHOR_KIND)
+                .count(),
+            before,
+            "plain turn must not append an anchor"
+        );
+        Ok(())
+    }
+
+    /// 测试拦截器：工具执行放行（回滚确认问答不经拦截器，走网关直问）。
+    struct AllowAllInterceptor;
+
+    impl dilu_core::approval::ApprovalInterceptor for AllowAllInterceptor {
+        fn decide(
+            &self,
+            _: &dilu_core::tools::ToolAction,
+            _: dilu_core::tools::PermissionTier,
+        ) -> dilu_core::approval::ApprovalDecision {
+            dilu_core::approval::ApprovalDecision::Allow
+        }
+    }
+
+    /// 回滚后端（file-pair-rollback 3.2）：工具放行 + 确认问答短超时。
+    fn rollback_backend_with_gate(
+        directory: &TempDirectory,
+        responses: VecDeque<ModelResponse>,
+        timeout_secs: u64,
+    ) -> Result<(RuntimeBackend, crate::runtime::ApprovalChannel), Box<dyn std::error::Error>> {
+        let backend = rollback_backend(directory, responses)?;
+        let gate =
+            crate::runtime::ApprovalGate::for_test(Box::new(AllowAllInterceptor), timeout_secs);
+        let channel = gate.test_channel();
+        let backend = backend.with_approval_gate_for_test(gate);
+        Ok((backend, channel))
+    }
+
+    /// 两回合场景：回合1 纯文本；回合2 改 a.txt（v1→v2）、新建 b.txt、
+    /// 删 c.txt。回溯裁掉回合2，其触达全部进入成对回滚。
+    fn rollback_fixture() -> Result<
+        (
+            TempDirectory,
+            RuntimeBackend,
+            crate::runtime::ApprovalChannel,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        std::fs::write(directory.0.join("c.txt"), "c-old")?;
+        let (mut backend, channel) = rollback_backend_with_gate(
+            &directory,
+            VecDeque::from(vec![
+                scripted_text_response("turn1 plain"),
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_tool_response(
+                    "c2",
+                    "write_file",
+                    json!({"path": "b.txt", "content": "new"}),
+                ),
+                scripted_tool_response("c3", "delete_file", json!({"path": "c.txt"})),
+                scripted_text_response("turn2 done"),
+            ]),
+            5,
+        )?;
+        backend
+            .respond("turn one".to_owned())
+            .map_err(|_| std::io::Error::other("turn1 failed"))?;
+        backend
+            .respond("turn two".to_owned())
+            .map_err(|_| std::io::Error::other("turn2 failed"))?;
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+        assert_eq!(std::fs::read_to_string(directory.0.join("b.txt"))?, "new");
+        assert!(!directory.0.join("c.txt").exists());
+        Ok((directory, backend, channel))
+    }
+
+    fn rollback_anchors(backend: &RuntimeBackend) -> Vec<Value> {
+        backend
+            .journal
+            .snapshot_records()
+            .iter()
+            .filter(|record| record.kind == FILE_ANCHOR_KIND)
+            .map(|record| record.payload.clone())
+            .collect()
+    }
+
+    fn rollback_records_count(backend: &RuntimeBackend) -> usize {
+        backend
+            .journal
+            .snapshot_records()
+            .iter()
+            .filter(|record| record.kind == FILE_ROLLBACK_KIND)
+            .count()
+    }
+
+    /// 多次触达同一文件时按相反顺序撤销，最终回到回合前版本。
+    #[test]
+    fn rewind_reverses_repeated_touches_within_turn() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        let (mut backend, channel) = rollback_backend_with_gate(
+            &directory,
+            VecDeque::from(vec![
+                scripted_text_response("turn1 plain"),
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_tool_response(
+                    "c2",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v3"}),
+                ),
+                scripted_text_response("turn2 done"),
+            ]),
+            5,
+        )?;
+        backend
+            .respond("turn one".to_owned())
+            .map_err(|_| std::io::Error::other("turn1 failed"))?;
+        backend
+            .respond("turn two".to_owned())
+            .map_err(|_| std::io::Error::other("turn2 failed"))?;
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v3");
+
+        let replier = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if channel.try_recv_request().is_some() {
+                    channel.reply(dilu_core::approval::PromptOutcome::Approved);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no confirm prompt within timeout window");
+        });
+        backend
+            .rewind_conversation()
+            .map_err(|error| std::io::Error::other(error.clone()))?;
+        replier
+            .join()
+            .map_err(|_| std::io::Error::other("replier panicked"))?;
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v1");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_rejects_path_outside_workspace() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let workspace_name = directory
+            .0
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| std::io::Error::other("invalid workspace test path"))?;
+        let outside_name = format!("{workspace_name}-outside.txt");
+        let outside = directory
+            .0
+            .parent()
+            .ok_or_else(|| std::io::Error::other("workspace has no parent"))?
+            .join(&outside_name);
+        std::fs::write(&outside, "keep me")?;
+        let user_snapshots = directory.0.join(".dilu/rollback/user");
+        std::fs::create_dir_all(&user_snapshots)?;
+        std::fs::write(
+            directory.0.join(".dilu/rollback").join(&outside_name),
+            "untrusted snapshot",
+        )?;
+        let touch = json!({
+            "action": "write",
+            "path": format!("../{outside_name}"),
+            "snap": true,
+            "oversize": false,
+            "existed": true,
+        });
+
+        let outcome =
+            RuntimeBackend::rollback_one_touch(&directory.0, &touch, "user", "anchor", None);
+
+        assert_ne!(outcome["outcome"], json!("ok"));
+        assert_eq!(std::fs::read_to_string(&outside)?, "keep me");
+        std::fs::remove_file(outside)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_anchor_snapshot_does_not_follow_symlink_outside_workspace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let directory = TempDirectory::new()?;
+        let outside = directory.0.with_extension("outside-dir");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::create_dir_all(directory.0.join(".dilu"))?;
+        symlink(&outside, directory.0.join(".dilu/rollback"))?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        let mut backend = rollback_backend(
+            &directory,
+            VecDeque::from(vec![
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_text_response("done"),
+            ]),
+        )?;
+
+        backend
+            .respond("change file".to_owned())
+            .map_err(|_| std::io::Error::other("turn failed"))?;
+
+        assert!(std::fs::read_dir(&outside)?.next().is_none());
+        std::fs::remove_dir_all(outside)?;
+        Ok(())
+    }
+
+    /// 3.2 红→绿：批准回滚后 a.txt 恢复 v1、b.txt 进回收站。
+    #[test]
+    fn rewind_approval_restores_and_trashes() -> Result<(), Box<dyn std::error::Error>> {
+        let (directory, mut backend, channel) = rollback_fixture()?;
+        let anchors = rollback_anchors(&backend);
+        assert_eq!(anchors.len(), 1, "one touched turn");
+
+        // 确认问答跨线程：worker 阻塞在 prompt，模拟 UI 循环空闲轮询。
+        let replier = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(request) = channel.try_recv_request() {
+                    assert!(request.contains("a.txt"));
+                    assert!(request.contains("b.txt"));
+                    assert!(request.contains("c.txt"));
+                    channel.reply(dilu_core::approval::PromptOutcome::Approved);
+                    return request;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no confirm prompt within timeout window");
+        });
+        let outcome = backend
+            .rewind_conversation()
+            .map_err(|error| std::io::Error::other(error.clone()))?;
+        replier
+            .join()
+            .map_err(|_| std::io::Error::other("replier panicked"))?;
+        assert!(outcome.contains("Rolled back"), "notice: {outcome}");
+
+        // 改动写回快照：a.txt 回到 v1；新建删除进回收站：b.txt 不在原处；
+        // 删除恢复：c.txt 回到 c-old。
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v1");
+        assert!(!directory.0.join("b.txt").exists());
+        assert_eq!(std::fs::read_to_string(directory.0.join("c.txt"))?, "c-old");
+        let trash = directory.0.join(".dilu").join("trash");
+        assert!(trash.exists(), "trash must hold the rolled-back new file");
+        assert_eq!(rollback_records_count(&backend), 1);
+        Ok(())
+    }
+
+    /// P1-2：覆写已有文件但快照落盘失败（snap=false + existed=true）→ 回滚
+    /// 跳过该文件并如实上报，绝不把当前内容当「新建」扔进回收站。
+    #[test]
+    fn rewind_write_overwrite_without_snapshot_is_skipped() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        // 预先破坏快照落盘：.dilu/rollback 是普通文件，create_dir_all 必失败
+        // → 锚点里 snap=false、existed=true（覆写但快照缺）。
+        std::fs::create_dir_all(directory.0.join(".dilu"))?;
+        std::fs::write(directory.0.join(".dilu").join("rollback"), b"not a dir")?;
+        let (mut backend, channel) = rollback_backend_with_gate(
+            &directory,
+            VecDeque::from(vec![
+                scripted_text_response("plain"),
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_text_response("done"),
+            ]),
+            5,
+        )?;
+        backend
+            .respond("turn one".to_owned())
+            .map_err(|_| std::io::Error::other("turn1 failed"))?;
+        backend
+            .respond("turn two".to_owned())
+            .map_err(|_| std::io::Error::other("turn2 failed"))?;
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+        let records = rollback_anchors(&backend);
+        assert_eq!(records.len(), 1);
+        assert!(records[0]["touches"][0]["existed"].as_bool() == Some(true));
+        assert!(records[0]["touches"][0]["snap"].as_bool() == Some(false));
+        let replier = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if channel.try_recv_request().is_some() {
+                    channel.reply(dilu_core::approval::PromptOutcome::Approved);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no confirm prompt within timeout window");
+        });
+        let outcome = backend
+            .rewind_conversation()
+            .map_err(|error| std::io::Error::other(error.clone()))?;
+        replier
+            .join()
+            .map_err(|_| std::io::Error::other("replier panicked"))?;
+        // 覆写不可恢复：跳过并如实上报，文件保持当前内容，不进回收站。
+        assert!(
+            outcome.contains("snapshot unavailable; skipped"),
+            "notice: {outcome}"
+        );
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewind_skips_existing_file_when_prior_read_fails() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TempDirectory::new()?;
+        let file = directory.0.join("a.txt");
+        std::fs::write(&file, "old")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200))?;
+        if std::fs::read(&file).is_ok() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+            return Ok(()); // root can read mode-0200 files; this case needs an unprivileged user.
+        }
+        let mut backend = rollback_backend(
+            &directory,
+            VecDeque::from(vec![
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "new"}),
+                ),
+                scripted_text_response("done"),
+            ]),
+        )?;
+        backend
+            .respond("change unreadable file".to_owned())
+            .map_err(|_| std::io::Error::other("turn failed"))?;
+        let records = backend.journal.snapshot_records();
+        let anchor = records
+            .iter()
+            .find(|record| record.kind == FILE_ANCHOR_KIND)
+            .ok_or_else(|| std::io::Error::other("missing file anchor"))?;
+        let anchor_id = anchor.id.clone();
+        let anchor_payload = anchor.payload.clone();
+        let touch = &anchor_payload["touches"][0];
+        assert_eq!(touch["existed"], json!(true));
+        assert_eq!(touch["snap"], json!(false));
+
+        let result = RuntimeBackend::rollback_one_touch(
+            &directory.0,
+            touch,
+            anchor_payload["user"].as_str().unwrap_or_default(),
+            &anchor_id,
+            None,
+        );
+
+        assert_ne!(result["outcome"], json!("ok"));
+        assert!(file.exists(), "an existing file must not be treated as new");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(std::fs::read_to_string(file)?, "new");
+        Ok(())
+    }
+
+    /// 3.2：拒绝确认 → 文件保持现状（a.txt 仍是 v2，b.txt 仍在）。
+    #[test]
+    fn rewind_denial_keeps_files() -> Result<(), Box<dyn std::error::Error>> {
+        let (directory, mut backend, channel) = rollback_fixture()?;
+        let replier = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if channel.try_recv_request().is_some() {
+                    channel.reply(dilu_core::approval::PromptOutcome::Declined);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("no confirm prompt within timeout window");
+        });
+        let outcome = backend
+            .rewind_conversation()
+            .map_err(|error| std::io::Error::other(error.clone()))?;
+        replier
+            .join()
+            .map_err(|_| std::io::Error::other("replier panicked"))?;
+        assert!(outcome.contains("not rolled back"), "notice: {outcome}");
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+        assert_eq!(std::fs::read_to_string(directory.0.join("b.txt"))?, "new");
+        assert!(!directory.0.join("c.txt").exists());
+        // 拒绝也落结局记录（append-only 账面）。
+        assert_eq!(rollback_records_count(&backend), 1);
+        Ok(())
+    }
+
+    /// 3.2：无审批门（headless）→ 视为拒绝，文件不动，文案如实说明。
+    #[test]
+    fn rewind_without_gate_keeps_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        std::fs::write(directory.0.join("a.txt"), "v1")?;
+        let mut backend = rollback_backend(
+            &directory,
+            VecDeque::from(vec![
+                scripted_text_response("plain"),
+                scripted_tool_response(
+                    "c1",
+                    "write_file",
+                    json!({"path": "a.txt", "content": "v2"}),
+                ),
+                scripted_text_response("done"),
+            ]),
+        )?;
+        backend
+            .respond("turn one".to_owned())
+            .map_err(|_| std::io::Error::other("turn1 failed"))?;
+        backend
+            .respond("turn two".to_owned())
+            .map_err(|_| std::io::Error::other("turn2 failed"))?;
+        let outcome = backend
+            .rewind_conversation()
+            .map_err(|error| std::io::Error::other(error.clone()))?;
+        assert!(outcome.contains("not rolled back"), "notice: {outcome}");
+        assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
         Ok(())
     }
 }

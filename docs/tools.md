@@ -2,7 +2,7 @@
 
 # Built-in Tool Reference
 
-18 tools registered.
+20 tools registered.
 
 ### background_status
 
@@ -165,6 +165,26 @@ Delegate a self-contained subtask to a sandboxed subagent; returns only the fina
   },
   "required": [
     "prompt"
+  ],
+  "type": "object"
+}
+```
+
+### delete_file
+
+Move a workspace file into the workspace recycle bin (.dilu/trash) so it can be restored; nothing is destroyed.
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "path": {
+      "description": "Workspace-relative file path",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
   ],
   "type": "object"
 }
@@ -336,6 +356,26 @@ Read a UTF-8 file in the selected workspace and return line hashes for safe edit
   },
   "required": [
     "path"
+  ],
+  "type": "object"
+}
+```
+
+### restore_file
+
+Restore a recycle-bin entry back to its original path; refuses to overwrite an existing file.
+
+```json
+{
+  "additionalProperties": false,
+  "properties": {
+    "entry": {
+      "description": "Recycle-bin entry id from delete_file",
+      "type": "string"
+    }
+  },
+  "required": [
+    "entry"
   ],
   "type": "object"
 }

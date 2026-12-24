@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cap_std::fs::OpenOptions;
 use serde_json::{Value, json};
 
-use crate::plugins::NativePlugin;
+use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor};
 use crate::tools::{ToolAction, ToolContext, ToolError, ToolErrorKind};
 use crate::{Message, Role, ToolDefinition};
 
@@ -524,7 +524,64 @@ fn utf8_preview(content: &str, max_bytes: usize) -> &str {
     &content[..end]
 }
 
+/// 本地抽取式摘要执行器（summary-executor-pluggable D2）：确定性抽取，
+/// 无网络无凭据，永不失败——provider 执行器不可用时压缩链路的闭底。
+#[derive(Clone, Default)]
+pub struct LocalSummaryExecutor;
+
+impl NativePlugin for LocalSummaryExecutor {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "summary.local",
+            permissions: &[],
+        }
+    }
+
+    fn capability(&self) -> PluginCapability<'_> {
+        PluginCapability::SummaryExecutor(self)
+    }
+}
+
+impl SummaryExecutor for LocalSummaryExecutor {
+    fn shared_handle(&self) -> Arc<dyn SummaryExecutor> {
+        Arc::new(self.clone())
+    }
+
+    fn summarize(&self, input: &SummaryInput) -> Result<String, SummaryError> {
+        const USER_ASSISTANT_CHARS: usize = 200;
+        const TOOL_CHARS: usize = 120;
+        let mut sections = Vec::with_capacity(input.messages.len() + 1);
+        sections.push(format!(
+            "[local summary] {} messages from {} to {}",
+            input.messages.len(),
+            input.source_start_id,
+            input.source_end_id
+        ));
+        for message in &input.messages {
+            let limit = match message.role {
+                Role::Tool => TOOL_CHARS,
+                _ => USER_ASSISTANT_CHARS,
+            };
+            let body = utf8_preview(&message.content, limit);
+            let marker = if message.content.len() > body.len() {
+                " [truncated]"
+            } else {
+                ""
+            };
+            let label = match message.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            sections.push(format!("- {label}: {body}{marker}"));
+        }
+        Ok(sections.join("\n"))
+    }
+}
+
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
@@ -534,8 +591,9 @@ mod tests {
     use serde_json::json;
 
     use crate::compression::{
-        ContextItem, ContextRestoration, SummaryError, SummaryExecutor, SummaryFallback,
-        SummaryInput, SummaryOverlay, TokenCounter, ToolResultOffloader, prepare_context,
+        ContextItem, ContextRestoration, LocalSummaryExecutor, SummaryError, SummaryExecutor,
+        SummaryFallback, SummaryInput, SummaryOverlay, TokenCounter, ToolResultOffloader,
+        prepare_context,
     };
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry, PluginRegistryError,
@@ -924,5 +982,70 @@ mod tests {
                 AuthorizationDecision::Allowed
             }
         }
+    }
+
+    /// 本地抽取式执行器（summary-executor-pluggable）：确定性，同输入同输出。
+    fn sample_input() -> SummaryInput {
+        SummaryInput {
+            source_start_id: "m1".to_owned(),
+            source_end_id: "m3".to_owned(),
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    content: "please look at the failing build".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: "I inspected logs and found a missing import".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "error[E0432]: unresolved import".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("call_1".to_owned()),
+                },
+                Message {
+                    role: Role::User,
+                    content: "long".repeat(120),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            restoration: ContextRestoration {
+                recent_files: Vec::new(),
+                active_skills: Vec::new(),
+                tool_definitions: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn local_summary_is_deterministic_and_marks_truncation() {
+        let input = sample_input();
+        let first = LocalSummaryExecutor
+            .summarize(&input)
+            .expect("local summary succeeds");
+        let second = LocalSummaryExecutor
+            .summarize(&input)
+            .expect("local summary succeeds");
+        assert_eq!(first, second, "same input must give identical output");
+        assert!(
+            first.contains("4 messages"),
+            "message count header: {first}"
+        );
+        assert!(first.contains("[truncated]"), "truncation marker: {first}");
+        // 空输入也给出可用的头部而不是空串（SummaryOverlay 校验拒绝空摘要）。
+        let empty = SummaryInput {
+            messages: Vec::new(),
+            ..sample_input()
+        };
+        let summary = LocalSummaryExecutor
+            .summarize(&empty)
+            .expect("empty input still yields header");
+        assert!(summary.contains("0 messages"), "{summary}");
     }
 }
