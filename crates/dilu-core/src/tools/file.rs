@@ -10,6 +10,35 @@ use crate::ToolDefinition;
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
+/// 单次文件触达（file-pair-rollback D1）：只在工具成功改变工作区后记录，
+/// 失败/被拒不产生条目。prior 是变更前的完整字节；超过快照上限只置 oversize。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileTouch {
+    /// "write" / "edit" / "delete" / "restore"（与工具名一一对应，小写）。
+    pub action: String,
+    /// workspace 相对路径（正斜杠语义交给上层，这里保留原始 PathBuf）。
+    pub path: PathBuf,
+    /// 变更前字节快照；新建文件为 None；超过上限不快照、置 oversize。
+    pub prior: Option<Vec<u8>>,
+    /// 工具执行前文件是否存在；读取失败时仍为 true，防止回滚误删。
+    pub existed: bool,
+    /// 原文件超过快照上限（快照缺位的原因标记）。
+    pub oversize: bool,
+    /// delete 产生的回收站条目 id（回滚链用）；其余动作 None。
+    pub recycle_entry: Option<String>,
+}
+
+/// 授权后的 prior 读取结果，由 AgentLoop 在成功触达后落入回滚记录。
+pub(crate) struct FileTouchPrior {
+    pub path: PathBuf,
+    pub existed: bool,
+    pub prior: Option<Vec<u8>>,
+    pub oversize: bool,
+}
+
+/// 快照字节上限：超过则只记 oversize，不截断不落大缓冲。
+pub(crate) const FILE_TOUCH_SNAPSHOT_LIMIT: u64 = 1024 * 1024;
+
 pub struct ReadFileTool;
 
 impl NativePlugin for ReadFileTool {
@@ -49,6 +78,28 @@ impl Tool for ReadFileTool {
         let action = ToolAction::ReadFile { path: path.clone() };
 
         context.run_authorized(&action, || {
+            // 读禁区策略（read-zones）：凭据形态 ∪ .dilu/** ∪ 项目追加项；
+            // 损坏全拒（fail closed）。拦截在授权后 operation 内，与凭据拦截同位。
+            match context
+                .read_policy()
+                .is_denied_in_workspace(context.workspace(), &path)
+            {
+                crate::tools::read_policy::DenyDecision::Allowed => {}
+                crate::tools::read_policy::DenyDecision::Denied => {
+                    context.emit_read_policy_denial(&action);
+                    return Err(
+                        ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                            "path is denied by read policy: {}",
+                            path.display()
+                        )),
+                    );
+                }
+                crate::tools::read_policy::DenyDecision::Poisoned => {
+                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                        "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
+                    ));
+                }
+            }
             if is_credential_like_path(&path) {
                 context.emit_credential_denial(&action);
             }
@@ -174,6 +225,28 @@ impl Tool for EditFileTool {
         let action = ToolAction::EditFile { path: path.clone() };
 
         context.run_authorized(&action, || {
+            // 读禁区策略（read-zones）：edit 的读半段同样不得进禁区（禁区
+            // 对通用读路径一致生效，写半段另有 reserved-memory 守护）。
+            match context
+                .read_policy()
+                .is_denied_in_workspace(context.workspace(), &path)
+            {
+                crate::tools::read_policy::DenyDecision::Allowed => {}
+                crate::tools::read_policy::DenyDecision::Denied => {
+                    context.emit_read_policy_denial(&action);
+                    return Err(
+                        ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                            "path is denied by read policy: {}",
+                            path.display()
+                        )),
+                    );
+                }
+                crate::tools::read_policy::DenyDecision::Poisoned => {
+                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                        "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
+                    ));
+                }
+            }
             if is_credential_like_path(&path) {
                 context.emit_credential_denial(&action);
             }
@@ -251,7 +324,10 @@ fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
     let mut components = path.components();
     let is_reserved = match (components.next(), components.next()) {
         (Some(first), Some(second)) => {
-            first.as_os_str() == ".dilu" && second.as_os_str() == "memory"
+            // 大小写不敏感：macOS/Windows 文件系统不区分大小写，
+            // 字节精确比较会被 `.DILU/memory` 绕过（review recycle-bin-delete P1）。
+            first.as_os_str().eq_ignore_ascii_case(".dilu")
+                && second.as_os_str().eq_ignore_ascii_case("memory")
         }
         _ => false,
     };
@@ -392,7 +468,467 @@ fn create_temp_file(parent: &Dir) -> Result<(String, File), ToolError> {
     Err(ToolError::new(ToolErrorKind::Io))
 }
 
+/// 回收站固定位置与条目 id 生成（recycle-bin-delete D2）。
+const TRASH_MANIFEST_VERSION: u64 = 1;
+const MAX_TRASH_MANIFEST_BYTES: u64 = 16 * 1024;
+
+fn open_child_dir(parent: &Dir, name: &std::ffi::OsStr, create: bool) -> Result<Dir, ToolError> {
+    let path = Path::new(name);
+    let metadata = match parent.symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {
+            match parent.create_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
+            }
+            parent
+                .symlink_metadata(path)
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?
+        }
+        Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ToolError::new(ToolErrorKind::InvalidInput));
+    }
+    parent
+        .open_dir(path)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))
+}
+
+fn trash_dir(workspace: &Dir) -> Result<Dir, ToolError> {
+    let dilu = open_child_dir(workspace, std::ffi::OsStr::new(".dilu"), false)?;
+    open_child_dir(&dilu, std::ffi::OsStr::new("trash"), false)
+}
+
+fn ensure_trash_dir(workspace: &Dir) -> Result<Dir, ToolError> {
+    let dilu = open_child_dir(workspace, std::ffi::OsStr::new(".dilu"), true)?;
+    open_child_dir(&dilu, std::ffi::OsStr::new("trash"), true)
+}
+
+fn next_entry_id() -> String {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "trash-{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0),
+        NEXT_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn reserve_entry_dir(trash: &Dir, id: &str) -> Result<bool, ToolError> {
+    match trash.create_dir(id) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                trash
+                    .set_permissions(
+                        id,
+                        cap_std::fs::Permissions::from_std(std::fs::Permissions::from_mode(0o700)),
+                    )
+                    .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => Err(ToolError::new(ToolErrorKind::Io)),
+    }
+}
+
+fn create_entry_dir(trash: &Dir) -> Result<String, ToolError> {
+    for _ in 0..16 {
+        let id = next_entry_id();
+        if reserve_entry_dir(trash, &id)? {
+            return Ok(id);
+        }
+    }
+    Err(ToolError::new(ToolErrorKind::Io))
+}
+
+fn normalize_relative_path(path: &Path) -> Result<PathBuf, ToolError> {
+    let mut components = Vec::<std::ffi::OsString>::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => components.push(part.to_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if components.pop().is_none() {
+                    return Err(ToolError::new(ToolErrorKind::InvalidInput));
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(ToolError::new(ToolErrorKind::InvalidInput));
+    }
+    Ok(components.iter().collect())
+}
+
+fn resolve_workspace_path(
+    workspace: &Dir,
+    path: &Path,
+    allow_missing_tail: bool,
+) -> Result<PathBuf, ToolError> {
+    let normalized = normalize_relative_path(path)?;
+    let mut resolved = PathBuf::new();
+    let mut missing_tail = false;
+    for component in normalized.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(ToolError::new(ToolErrorKind::InvalidInput));
+        };
+        if missing_tail {
+            resolved.push(name);
+            continue;
+        }
+        let candidate = resolved.join(name);
+        match workspace.canonicalize(&candidate) {
+            Ok(canonical) => resolved = canonical,
+            Err(error) if allow_missing_tail && error.kind() == std::io::ErrorKind::NotFound => {
+                resolved = candidate;
+                missing_tail = true;
+            }
+            Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
+        }
+    }
+    Ok(resolved)
+}
+
+fn open_workspace_parent(
+    workspace: &Dir,
+    path: &Path,
+    create: bool,
+) -> Result<(Dir, std::ffi::OsString), ToolError> {
+    let mut parent = workspace
+        .try_clone()
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?
+        .to_owned();
+    if let Some(relative_parent) = path.parent() {
+        for component in relative_parent.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            };
+            parent = open_child_dir(&parent, name, create)?;
+        }
+    }
+    Ok((parent, file_name))
+}
+
+fn read_to_string_cap(dir: &Dir, path: &Path) -> Result<String, ToolError> {
+    let file = dir
+        .open(path)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRASH_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    if bytes.len() as u64 > MAX_TRASH_MANIFEST_BYTES {
+        return Err(ToolError::new(ToolErrorKind::InvalidInput));
+    }
+    String::from_utf8(bytes).map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))
+}
+
+fn write_trash_manifest(trash: &Dir, entry_id: &str, bytes: &[u8]) -> Result<(), ToolError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = trash
+        .open_with(Path::new(entry_id).join("manifest.json"), &options)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(cap_std::fs::Permissions::from_std(
+            std::fs::Permissions::from_mode(0o600),
+        ))
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    }
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))
+}
+
+fn path_starts_with_dilu(path: &Path) -> bool {
+    normalize_relative_path(path)
+        .ok()
+        .and_then(|normalized| {
+            normalized
+                .components()
+                .next()
+                .map(|part| part.as_os_str().to_owned())
+        })
+        .is_some_and(|first| first.eq_ignore_ascii_case(".dilu"))
+}
+
+pub struct DeleteFileTool;
+
+impl NativePlugin for DeleteFileTool {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "delete_file",
+            permissions: &[PluginPermission::CommandExecution],
+        }
+    }
+
+    fn capability(&self) -> PluginCapability<'_> {
+        PluginCapability::Tool(self)
+    }
+}
+
+impl Tool for DeleteFileTool {
+    fn name(&self) -> &'static str {
+        "delete_file"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description:
+                "Move a workspace file into the workspace recycle bin (.dilu/trash) so it can be restored; nothing is destroyed."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Workspace-relative file path"}},
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let path = input_path(input)?;
+        let action = ToolAction::DeleteFile { path: path.clone() };
+
+        context.run_authorized(&action, || {
+            let workspace = context.workspace();
+            let normalized = normalize_relative_path(&path)?;
+            if is_credential_like_path(&normalized) {
+                context.emit_credential_denial(&action);
+                return Err(
+                    ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                        "credential-like file cannot be deleted or trashed: {}",
+                        normalized.display()
+                    )),
+                );
+            }
+            reject_reserved_memory_path(&normalized)?;
+            if path_starts_with_dilu(&normalized) {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                    String::from(
+                        "paths under .dilu/ (safety anchors, recycle bin itself) cannot be deleted",
+                    ),
+                ));
+            }
+            let requested_metadata = workspace
+                .symlink_metadata(&path)
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+            if requested_metadata.file_type().is_symlink() || !requested_metadata.is_file() {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                    .with_message(String::from("only regular files can be recycled")));
+            }
+            let path = resolve_workspace_path(workspace, &path, false)?;
+            if is_credential_like_path(&path) {
+                context.emit_credential_denial(&action);
+                return Err(
+                    ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                        "credential-like file cannot be deleted or trashed: {}",
+                        path.display()
+                    )),
+                );
+            }
+            reject_reserved_memory_path(&path)?;
+            if path_starts_with_dilu(&path) {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                    String::from(
+                        "paths under .dilu/ (safety anchors, recycle bin itself) cannot be deleted",
+                    ),
+                ));
+            }
+            let (source_parent, file_name) = open_workspace_parent(workspace, &path, false)?;
+            let metadata = source_parent
+                .symlink_metadata(&file_name)
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                    .with_message(String::from("only regular files can be recycled")));
+            }
+
+            let trash = ensure_trash_dir(workspace)?;
+            let entry_id = create_entry_dir(&trash)?;
+            let payload_parent = match path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => Path::new(&entry_id).join("payload").join(parent),
+                None => Path::new(&entry_id).join("payload"),
+            };
+            let payload_target = payload_parent.join(&file_name);
+            if trash.create_dir_all(&payload_parent).is_err() {
+                let _ = trash.remove_dir_all(&entry_id);
+                return Err(ToolError::new(ToolErrorKind::Io));
+            }
+
+            let manifest = json!({
+                "version": TRASH_MANIFEST_VERSION,
+                "original_path": path.to_string_lossy(),
+                "deleted_at": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0),
+                "size": metadata.len()
+            });
+            if write_trash_manifest(&trash, &entry_id, manifest.to_string().as_bytes()).is_err() {
+                let _ = trash.remove_dir_all(&entry_id);
+                return Err(ToolError::new(ToolErrorKind::Io));
+            }
+            if source_parent
+                .rename(&file_name, &trash, &payload_target)
+                .is_err()
+            {
+                let _ = trash.remove_dir_all(&entry_id);
+                return Err(ToolError::new(ToolErrorKind::Io));
+            }
+
+            Ok(json!({
+                "entry_id": entry_id,
+                "original_path": path.to_string_lossy(),
+                "restorable": true
+            }))
+        })
+    }
+}
+
+pub struct RestoreFileTool;
+
+impl NativePlugin for RestoreFileTool {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "restore_file",
+            permissions: &[PluginPermission::CommandExecution],
+        }
+    }
+
+    fn capability(&self) -> PluginCapability<'_> {
+        PluginCapability::Tool(self)
+    }
+}
+
+impl Tool for RestoreFileTool {
+    fn name(&self) -> &'static str {
+        "restore_file"
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name().to_owned(),
+            description:
+                "Restore a recycle-bin entry back to its original path; refuses to overwrite an existing file."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"entry": {"type": "string", "description": "Recycle-bin entry id from delete_file"}},
+                "required": ["entry"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let entry = input
+            .get("entry")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?
+            .to_owned();
+        let action = ToolAction::RestoreFile {
+            entry: entry.clone(),
+        };
+
+        context.run_authorized(&action, || {
+            // 条目 id 只允许安全字符：防路径穿越（id 拼 .dilu/trash/<id>）。
+            let id_safe = !entry.is_empty()
+                && entry.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+                });
+            if !id_safe {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+            let workspace = context.workspace();
+            let trash = trash_dir(workspace)?;
+            let manifest_path = Path::new(&entry).join("manifest.json");
+            let raw = read_to_string_cap(&trash, &manifest_path)?;
+            let manifest: Value = serde_json::from_str(&raw)
+                .map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?;
+            if manifest.get("version").and_then(Value::as_u64) != Some(TRASH_MANIFEST_VERSION) {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+            let original = manifest
+                .get("original_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+            let original = resolve_workspace_path(workspace, &original, true)?;
+            if is_credential_like_path(&original) {
+                context.emit_credential_denial(&action);
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+            reject_reserved_memory_path(&original)?;
+            if path_starts_with_dilu(&original) {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+            let (target_parent, file_name) = open_workspace_parent(workspace, &original, true)?;
+            match target_parent.symlink_metadata(&file_name) {
+                Ok(_) => {
+                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                        String::from(
+                            "original path already holds a file; restore refused to overwrite",
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
+            }
+            let payload_parent = match original
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                Some(parent) => Path::new(&entry).join("payload").join(parent),
+                None => Path::new(&entry).join("payload"),
+            };
+            let payload_file = payload_parent.join(&file_name);
+            // hard_link 创建目标名时不覆盖并发出现的新文件，避免检查后 rename 覆盖。
+            match trash.hard_link(&payload_file, &target_parent, &file_name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                        String::from(
+                            "original path already holds a file; restore refused to overwrite",
+                        ),
+                    ));
+                }
+                Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
+            }
+            let _ = trash.remove_file(&payload_file);
+            // 文件已回原位；清理失败只留一份回收站副本，不丢用户数据。
+            let _ = trash.remove_dir_all(&entry);
+
+            Ok(json!({
+                "path": original.to_string_lossy(),
+                "restored": true
+            }))
+        })
+    }
+}
+
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
@@ -407,7 +943,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    struct TempDirectory(PathBuf);
+    pub(super) struct TempDirectory(pub(super) PathBuf);
 
     impl TempDirectory {
         fn new() -> io::Result<Self> {
@@ -440,7 +976,7 @@ mod tests {
         }
     }
 
-    fn setup() -> io::Result<(TempDirectory, PathBuf, PathBuf)> {
+    pub(super) fn setup() -> io::Result<(TempDirectory, PathBuf, PathBuf)> {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         let outside_path = temp.path().join("outside");
@@ -757,6 +1293,182 @@ mod tests {
         Ok(())
     }
 
+    /// 读禁区策略（read-zones 绿）：.dilu 保留区整段默认拒读，记忆照走专用通道。
+    #[test]
+    fn read_policy_denies_dilu_reserved_zone() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("trash"))?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("trust.json"),
+            "{\"baseline\":{}}",
+        )?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let result = ReadFileTool.execute(&json!({"path": ".dilu/trust.json"}), &context);
+        let err = result.expect_err("read policy must deny .dilu reserved zone");
+        assert!(err.to_string().contains("denied by read policy"), "{err}");
+        // 伪装首段的绕过形态同拒（review P0-1）：cap-std 打开时这些
+        // 路径在 workspace 内照常落到保留区，判定必须同口径。
+        for disguise in [
+            "./.dilu/trust.json",
+            "a/../.dilu/trust.json",
+            "x/../../.dilu/trust.json",
+        ] {
+            let result = ReadFileTool.execute(&json!({"path": disguise}), &context);
+            let err = result.expect_err("disguised .dilu path must be denied");
+            assert!(err.to_string().contains("denied by read policy"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_edit_policy_follow_workspace_symlink_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(
+            workspace_path.join(".dilu/read-policy.json"),
+            r#"{"additional_denied": ["vendor-secret/**"]}"#,
+        )?;
+        std::fs::write(workspace_path.join(".dilu/trust.json"), "secret")?;
+        std::fs::create_dir_all(workspace_path.join("vendor-secret"))?;
+        std::fs::write(workspace_path.join("vendor-secret/key.txt"), "secret")?;
+        std::os::unix::fs::symlink(".dilu", workspace_path.join("state-link"))?;
+        std::os::unix::fs::symlink("vendor-secret", workspace_path.join("vendor-link"))?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        let read = ReadFileTool.execute(&json!({"path": "state-link/trust.json"}), &context);
+        assert!(read.is_err(), "symlink alias into .dilu must be denied");
+        let edit = EditFileTool.execute(
+            &json!({
+                "path": "vendor-link/key.txt",
+                "line": 1,
+                "sha256": "unused",
+                "replacement": "changed"
+            }),
+            &context,
+        );
+        assert!(
+            edit.is_err(),
+            "symlink alias into an added zone must be denied"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_policy_additional_denied_is_enforced() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("read-policy.json"),
+            r#"{"additional_denied": ["vendor-secret/**"]}"#,
+        )?;
+        std::fs::create_dir_all(workspace_path.join("vendor-secret"))?;
+        std::fs::write(workspace_path.join("vendor-secret").join("key.txt"), "x")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let result = ReadFileTool.execute(&json!({"path": "vendor-secret/key.txt"}), &context);
+        let err = result.expect_err("additional_denied glob must deny the read");
+        assert!(err.to_string().contains("denied by read policy"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_policy_corrupted_denies_all_generic_reads() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("read-policy.json"),
+            "{oops",
+        )?;
+        std::fs::write(workspace_path.join("a.txt"), "v")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context);
+        let err = result.expect_err("corrupted policy must deny all generic reads");
+        assert!(err.to_string().contains("read-policy.json"), "{err}");
+        Ok(())
+    }
+
+    /// 热生效：修正策略文件后，新构造的上下文（每回合重建）即拿到新清单。
+    #[test]
+    fn read_policy_fix_on_disk_takes_effect_without_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        let policy_path = workspace_path.join(".dilu").join("read-policy.json");
+        std::fs::write(&policy_path, "{oops")?;
+        std::fs::write(workspace_path.join("a.txt"), "v")?;
+        let authorizer = AllowAll;
+        {
+            let context = ToolContext::new(&workspace_path, &authorizer)?;
+            let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context);
+            assert!(result.is_err(), "corrupted policy denies reads");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&policy_path, r#"{"additional_denied": []}"#)?;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context)?;
+        assert_eq!(result["content"], json!("v"));
+        Ok(())
+    }
+
+    /// 读禁区拒读有账可查：source=read_policy 的 denied 决策事件（design D5）。
+    #[test]
+    fn read_policy_denial_emits_denied_decision_with_policy_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(workspace_path.join(".dilu").join("trust.json"), "{}")?;
+        let (context, rows) =
+            crate::tools::file::recycle_bin::bin_context(&workspace_path, &AllowAll)?;
+        let result = ReadFileTool.execute(&json!({"path": ".dilu/trust.json"}), &context);
+        assert!(result.is_err());
+        assert!(
+            rows.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&(
+                    "authorization_decision".to_owned(),
+                    "denied".to_owned(),
+                    "read_policy".to_owned()
+                ))
+        );
+        Ok(())
+    }
+
+    /// 记忆专用通道不受读禁区影响（spec：memory 通道各自有守护）。
+    #[test]
+    fn read_policy_leaves_memory_channel_usable() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("memory").join("topics"))?;
+        std::fs::write(
+            workspace_path
+                .join(".dilu")
+                .join("memory")
+                .join("MEMORY.md"),
+            "- [n](topics/n.md)\n",
+        )?;
+        std::fs::write(
+            workspace_path
+                .join(".dilu")
+                .join("memory")
+                .join("topics")
+                .join("n.md"),
+            "note\n",
+        )?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let index =
+            crate::memory::MemoryReadTool.execute(&json!({"path": "MEMORY.md"}), &context)?;
+        assert_eq!(index["content"], json!("- [n](topics/n.md)\n"));
+        let topic =
+            crate::memory::MemoryReadTool.execute(&json!({"path": "topics/n.md"}), &context)?;
+        assert_eq!(topic["content"], json!("note\n"));
+        Ok(())
+    }
+
     /// 密钥路径默认拒读：.env 读请求类型化拒绝，文件字节不进对话
     /// （secret-path-hygiene，宪法 Article 3）。
     #[test]
@@ -786,6 +1498,461 @@ mod tests {
             ordinary.is_ok(),
             "ordinary file must stay readable: {ordinary:?}"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recycle_bin {
+    use super::tests::setup;
+    use super::*;
+    use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+    use std::sync::{Arc, Mutex};
+
+    struct DecisionRows(Arc<Mutex<Vec<(String, String, String)>>>);
+    impl EventSubscriber for DecisionRows {
+        fn on_event(&self, event: &LifecycleEvent) {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).push((
+                event.kind.as_str().to_owned(),
+                event.decision.unwrap_or("").to_owned(),
+                event.decision_source.unwrap_or("").to_owned(),
+            ));
+        }
+    }
+
+    struct AllowAll;
+
+    impl crate::tools::ToolAuthorizer for AllowAll {
+        fn authorize(&self, _: &ToolAction) -> crate::tools::AuthorizationDecision {
+            crate::tools::AuthorizationDecision::Allowed
+        }
+    }
+
+    type DecisionLog = Vec<(String, String, String)>;
+    type SharedLog = Arc<Mutex<DecisionLog>>;
+
+    pub(super) fn bin_context<'a>(
+        workspace_path: &'a Path,
+        authorizer: &'a dyn crate::tools::ToolAuthorizer,
+    ) -> std::io::Result<(ToolContext<'a>, SharedLog)> {
+        let mut bus = EventBus::new();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        bus.subscribe(Box::new(DecisionRows(rows.clone())));
+        let context = ToolContext::build(workspace_path, authorizer)
+            .with_event_bus_opt(Some(Arc::new(bus)))
+            .finish()
+            .map_err(|_| std::io::Error::other("context build failed"))?;
+        Ok((context, rows))
+    }
+
+    fn trash_root(workspace_path: &Path) -> PathBuf {
+        workspace_path.join(".dilu").join("trash")
+    }
+
+    fn find_single_entry(workspace_path: &Path) -> std::io::Result<PathBuf> {
+        let root = trash_root(workspace_path);
+        let mut entries = std::fs::read_dir(&root)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().is_dir())
+            .collect::<Vec<_>>();
+        if entries.len() != 1 {
+            panic!("exactly one trash entry expected, got {}", entries.len());
+        }
+        Ok(entries.pop().unwrap_or_else(|| panic!("entry")).path())
+    }
+
+    fn manifest_of(entry: &Path) -> std::io::Result<serde_json::Value> {
+        let raw = std::fs::read_to_string(entry.join("manifest.json"))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    #[test]
+    fn entry_id_collision_preserves_existing_recycle_entry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu/trash/collision"))?;
+        let sentinel = workspace_path.join(".dilu/trash/collision/manifest.json");
+        std::fs::write(&sentinel, "original manifest")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let trash = context.workspace().open_dir(".dilu/trash")?;
+
+        assert!(!reserve_entry_dir(&trash, "collision")?);
+        assert_eq!(std::fs::read_to_string(sentinel)?, "original manifest");
+        Ok(())
+    }
+
+    #[test]
+    fn delete_moves_file_into_recycle_bin_with_manifest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join("src"))?;
+        std::fs::write(workspace_path.join("src").join("gone.rs"), "fn old() {}\n")?;
+        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+
+        let result = DeleteFileTool.execute(&json!({"path": "src/gone.rs"}), &context)?;
+        assert!(
+            !result["entry_id"].as_str().unwrap_or("").is_empty(),
+            "entry id must be present"
+        );
+        assert!(!workspace_path.join("src").join("gone.rs").exists());
+
+        let entry = find_single_entry(&workspace_path)?;
+        let restored = std::fs::read_to_string(entry.join("payload").join("src").join("gone.rs"))?;
+        assert_eq!(restored, "fn old() {}\n");
+        let manifest = manifest_of(&entry)?;
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["original_path"], "src/gone.rs");
+        assert!(manifest["deleted_at"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(manifest["size"], 12);
+
+        let rows = rows.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(rows.contains(&(
+            "authorization_decision".to_owned(),
+            "allowed".to_owned(),
+            "application_tier".to_owned(),
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn delete_refuses_protected_targets_and_changes_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join(".env"), "API_KEY=x")?;
+        std::fs::write(workspace_path.join("MEMORY_MARKER"), "x")?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("memory"))?;
+        std::fs::write(
+            workspace_path
+                .join(".dilu")
+                .join("memory")
+                .join("MEMORY.md"),
+            "m",
+        )?;
+        std::fs::write(workspace_path.join(".dilu").join("trust.json"), "{}")?;
+        std::fs::create_dir(workspace_path.join("a"))?;
+        std::fs::create_dir_all(workspace_path.join("adir"))?;
+        std::fs::write(workspace_path.join("adir").join("inner.txt"), "i")?;
+        std::fs::write(workspace_path.join("plain.txt"), "p")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("plain.txt", workspace_path.join("a-link"))?;
+        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+
+        let attempts = [
+            json!({"path": ".env"}),
+            json!({"path": ".dilu/memory/MEMORY.md"}),
+            json!({"path": ".dilu/trash"}),
+            json!({"path": "a/../.dilu/trust.json"}),
+            json!({"path": "adir"}),
+            #[cfg(unix)]
+            json!({"path": "a-link"}),
+            json!({"path": "missing.txt"}),
+        ];
+        for attempt in &attempts {
+            let result = DeleteFileTool.execute(attempt, &context);
+            let path = attempt["path"].as_str().unwrap_or("");
+            if path == "missing.txt" {
+                // 不存在的文件：Io（不存在无东西可删），同样拒绝且不动回收站。
+                assert!(
+                    matches!(&result, Err(error) if error.kind == ToolErrorKind::Io),
+                    "missing file must fail as Io: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(error) if error.kind == ToolErrorKind::InvalidInput),
+                    "deletion of {path} must be refused: {result:?}"
+                );
+            }
+        }
+
+        // 工作区与回收站原样：被拒目标一个都没动。
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join(".env"))?,
+            "API_KEY=x"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join(".dilu/trust.json"))?,
+            "{}"
+        );
+        assert!(workspace_path.join("adir").join("inner.txt").exists());
+        assert!(workspace_path.join("plain.txt").exists());
+        #[cfg(unix)]
+        assert!(workspace_path.join("a-link").symlink_metadata().is_ok());
+        assert!(!trash_root(&workspace_path).exists());
+
+        let rows = rows.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            rows.contains(&(
+                "authorization_decision".to_owned(),
+                "denied".to_owned(),
+                "credential_policy".to_owned()
+            )),
+            "credential-like target must emit credential denial audit: {rows:?}"
+        );
+        Ok(())
+    }
+
+    /// 大小写变体必须同样被拦（review recycle-bin-delete P1）：macOS/Windows
+    /// 文件系统不区分大小写，`.DILU/memory`、`.DILU/trust.json` 若按字节比较
+    /// 会绕过守卫直抵真实 `.dilu` 目录。
+    #[test]
+    fn guards_reject_case_variant_dilu_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("memory"))?;
+        std::fs::write(
+            workspace_path
+                .join(".dilu")
+                .join("memory")
+                .join("MEMORY.md"),
+            "m",
+        )?;
+        std::fs::write(workspace_path.join(".dilu").join("trust.json"), "{}")?;
+        std::fs::write(workspace_path.join("plain.txt"), "p")?;
+        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+
+        let attempts = [
+            json!({"path": ".DILU/memory/MEMORY.md"}),
+            json!({"path": ".Dilu/trust.json"}),
+            json!({"path": ".DILU/trash"}),
+        ];
+        for attempt in &attempts {
+            let result = DeleteFileTool.execute(attempt, &context);
+            assert!(
+                result.is_err(),
+                "case-variant .dilu path must be refused: {attempt:?} -> {result:?}"
+            );
+        }
+
+        // 工作区原样：安全锚一个都没动。
+        assert_eq!(
+            std::fs::read_to_string(
+                workspace_path
+                    .join(".dilu")
+                    .join("memory")
+                    .join("MEMORY.md")
+            )?,
+            "m"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join(".dilu").join("trust.json"))?,
+            "{}"
+        );
+        assert!(workspace_path.join("plain.txt").exists());
+        assert!(!trash_root(&workspace_path).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_refuses_symlink_parent_into_reserved_zone() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(workspace_path.join(".dilu/trust.json"), "{}")?;
+        std::os::unix::fs::symlink(".dilu", workspace_path.join("state-link"))?;
+        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+
+        let result = DeleteFileTool.execute(&json!({"path": "state-link/trust.json"}), &context);
+        assert!(
+            matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+            "symlink alias into .dilu must be refused: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join(".dilu/trust.json"))?,
+            "{}"
+        );
+        assert!(!trash_root(&workspace_path).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_returns_entry_to_original_path() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join("note.txt"), "keep me\n")?;
+        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+        let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
+        let entry_id = deleted["entry_id"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("missing entry id"))?
+            .to_owned();
+        assert!(!workspace_path.join("note.txt").exists());
+
+        let restored = RestoreFileTool.execute(&json!({"entry": entry_id}), &context)?;
+        assert_eq!(restored["path"], "note.txt");
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join("note.txt"))?,
+            "keep me\n"
+        );
+        assert!(
+            !trash_root(&workspace_path).join(&entry_id).exists(),
+            "restored entry must be removed from the recycle bin"
+        );
+
+        let rows = rows.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let restores = rows
+            .iter()
+            .filter(|(kind, _, source)| {
+                kind == "authorization_decision" && source == "application_tier" && {
+                    let _ = kind;
+                    true
+                }
+            })
+            .count();
+        assert!(restores >= 2, "delete and restore both audited: {rows:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_refuses_tampered_manifest_for_protected_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join("note.txt"), "saved")?;
+        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
+        let entry_id = deleted["entry_id"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("missing entry id"))?;
+        let entry = trash_root(&workspace_path).join(entry_id);
+        let manifest_path = entry.join("manifest.json");
+        let payload_path = entry.join("payload/note.txt");
+        let credential_payload = entry.join("payload/.env");
+        std::fs::rename(&payload_path, &credential_payload)?;
+        let mut manifest = manifest_of(&entry)?;
+        manifest["original_path"] = json!(".env");
+        std::fs::write(&manifest_path, manifest.to_string())?;
+
+        let result = RestoreFileTool.execute(&json!({"entry": entry_id}), &context);
+        assert!(
+            matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+            "tampered credential path must be refused: {result:?}"
+        );
+        assert!(!workspace_path.join(".env").exists());
+        assert!(credential_payload.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_refuses_normalized_reserved_manifest_path() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join("a"))?;
+        std::fs::write(workspace_path.join("note.txt"), "saved")?;
+        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
+        let entry_id = deleted["entry_id"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("missing entry id"))?;
+        let entry = trash_root(&workspace_path).join(entry_id);
+        let payload = entry.join("payload/note.txt");
+        let payload_parent = entry.join("payload/.dilu");
+        std::fs::create_dir_all(entry.join("payload/a"))?;
+        std::fs::create_dir_all(&payload_parent)?;
+        std::fs::rename(&payload, payload_parent.join("note.txt"))?;
+        let manifest_path = entry.join("manifest.json");
+        let mut manifest = manifest_of(&entry)?;
+        manifest["original_path"] = json!("a/../.dilu/note.txt");
+        std::fs::write(manifest_path, manifest.to_string())?;
+
+        let result = RestoreFileTool.execute(&json!({"entry": entry_id}), &context);
+        assert!(
+            matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+            "normalized reserved destination must be refused: {result:?}"
+        );
+        assert!(!workspace_path.join(".dilu/note.txt").exists());
+        assert!(payload_parent.join("note.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_refuses_when_original_path_taken() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join("note.txt"), "v1")?;
+        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
+        let entry_id = deleted["entry_id"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("missing entry id"))?
+            .to_owned();
+
+        // 用户手改了同名新文件：恢复不得覆盖。
+        std::fs::write(workspace_path.join("note.txt"), "user edited v2")?;
+        let result = RestoreFileTool.execute(&json!({"entry": entry_id}), &context);
+        assert!(
+            matches!(&result, Err(error) if error.kind == ToolErrorKind::InvalidInput),
+            "restore must refuse to overwrite: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join("note.txt"))?,
+            "user edited v2"
+        );
+        // 回收站条目原样保留。
+        let entry = find_single_entry(&workspace_path)?;
+        assert!(entry.join("payload").join("note.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_manifest_read_has_a_size_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu/trash/entry"))?;
+        std::fs::write(
+            workspace_path.join(".dilu/trash/entry/manifest.json"),
+            vec![b'x'; 64 * 1024],
+        )?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let trash = context.workspace().open_dir(".dilu/trash")?;
+        let result = read_to_string_cap(&trash, Path::new("entry/manifest.json"));
+        assert!(
+            matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+            "oversized manifest must fail closed: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn execution_tier_required_for_delete_and_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join("note.txt"), "v1")?;
+        use crate::tools::{ApplicationAuthorizer, PermissionTier};
+        let read = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
+        let write = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
+        let read_context = ToolContext::new(&workspace_path, &read)?;
+        let write_context = ToolContext::new(&workspace_path, &write)?;
+
+        let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &read_context);
+        assert!(matches!(
+            deleted,
+            Err(ref error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+        let restored = RestoreFileTool.execute(&json!({"entry": "whatever"}), &read_context);
+        assert!(matches!(
+            restored,
+            Err(ref error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+        let write_delete = DeleteFileTool.execute(&json!({"path": "note.txt"}), &write_context);
+        assert!(matches!(
+            write_delete,
+            Err(ref error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+        // 写档也不得恢复（review recycle-bin-delete P2：补齐 spec 的另一半）。
+        let entry = {
+            let full = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+            let full_context = ToolContext::new(&workspace_path, &full)?;
+            let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &full_context)?;
+            deleted["entry_id"]
+                .as_str()
+                .ok_or_else(|| std::io::Error::other("missing entry_id"))?
+                .to_owned()
+        };
+        let write_restore = RestoreFileTool.execute(&json!({"entry": entry}), &write_context);
+        assert!(matches!(
+            write_restore,
+            Err(ref error) if error.kind == ToolErrorKind::AuthorizationDenied
+        ));
+        // 拒绝后条目仍在，文件仍未回原位（恢复未发生）。
+        assert!(!workspace_path.join("note.txt").exists());
+        assert!(trash_root(&workspace_path).join(&entry).exists());
         Ok(())
     }
 }

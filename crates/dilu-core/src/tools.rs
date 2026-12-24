@@ -2,6 +2,7 @@ mod context;
 pub(crate) mod file;
 mod permissions;
 mod process;
+pub(crate) mod read_policy;
 mod search;
 mod web;
 
@@ -26,7 +27,9 @@ pub use context::{
     ContextCompressTool, ContextControl, ContextDecompressTool, ContextSearchTool,
     ContextStatusTool, OverlayUpdate,
 };
-pub use file::{EditFileTool, ReadFileTool, WriteFileTool};
+pub use file::{
+    DeleteFileTool, EditFileTool, FileTouch, ReadFileTool, RestoreFileTool, WriteFileTool,
+};
 pub mod background;
 pub mod codemode;
 pub mod delegate;
@@ -45,6 +48,14 @@ pub enum ToolAction {
     },
     EditFile {
         path: PathBuf,
+    },
+    /// 删文件进回收站（recycle-bin-delete）：workspace 相对路径，删除 = 移动。
+    DeleteFile {
+        path: PathBuf,
+    },
+    /// 从回收站恢复条目到原路径（recycle-bin-delete）；拒绝覆盖已存在文件。
+    RestoreFile {
+        entry: String,
     },
     RunCommand {
         command: String,
@@ -189,6 +200,11 @@ pub struct ToolContext<'a> {
     approval: Option<&'a dyn ApprovalInterceptor>,
     /// Ask 升级的用户询问网关；None 时 Ask 直接拒绝（fail closed，headless 语义）。
     approval_gateway: Option<&'a dyn ApprovalGateway>,
+    /// 读禁区策略（read-zones）：构造期无条件装载（缺省 = 凭据 ∪ .dilu/**）。
+    /// 非 Option：安全默认不依赖接线，任何构造路径行为一致（fail closed）。
+    read_policy: crate::tools::read_policy::ReadPolicy,
+    file_touch_capture: bool,
+    file_touch_prior: std::sync::Mutex<Option<crate::tools::file::FileTouchPrior>>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -211,6 +227,7 @@ impl<'a> ToolContext<'a> {
             event_bus: None,
             approval: None,
             approval_gateway: None,
+            file_touch_capture: false,
         }
     }
 
@@ -223,6 +240,7 @@ impl<'a> ToolContext<'a> {
         let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         Ok(Self {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
             workspace,
             workspace_path,
             authorizer,
@@ -236,6 +254,8 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: false,
+            file_touch_prior: std::sync::Mutex::new(None),
         })
     }
 
@@ -250,6 +270,7 @@ impl<'a> ToolContext<'a> {
         let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         Ok(Self {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
             workspace,
             workspace_path,
             authorizer,
@@ -263,6 +284,8 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: false,
+            file_touch_prior: std::sync::Mutex::new(None),
         })
     }
 
@@ -277,6 +300,7 @@ impl<'a> ToolContext<'a> {
         let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         Ok(Self {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
             workspace,
             workspace_path,
             authorizer,
@@ -290,6 +314,8 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: false,
+            file_touch_prior: std::sync::Mutex::new(None),
         })
     }
 
@@ -304,6 +330,7 @@ impl<'a> ToolContext<'a> {
         let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         Ok(Self {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
             workspace,
             workspace_path,
             authorizer,
@@ -317,6 +344,8 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: false,
+            file_touch_prior: std::sync::Mutex::new(None),
         })
     }
 
@@ -399,6 +428,7 @@ pub struct ToolContextBuilder<'a> {
     /// 审批缝（approval-engine）：None = 关闭。
     approval: Option<&'a dyn ApprovalInterceptor>,
     approval_gateway: Option<&'a dyn ApprovalGateway>,
+    file_touch_capture: bool,
 }
 
 impl<'a> ToolContext<'a> {
@@ -424,7 +454,83 @@ impl<'a> ToolContext<'a> {
         self.emit_decision(action);
         authorize(self.authorizer, action)?;
         self.enforce_approval(action)?;
-        with_authorization(self.authorizer, action, operation)
+        with_authorization(self.authorizer, action, || {
+            self.capture_file_touch_prior(action);
+            operation()
+        })
+    }
+
+    fn capture_file_touch_prior(&self, action: &ToolAction) {
+        if !self.file_touch_capture {
+            return;
+        }
+        let path = match action {
+            ToolAction::WriteFile { path } | ToolAction::EditFile { path } => path,
+            _ => return,
+        };
+
+        let (resolved, existed) = match self.workspace.canonicalize(path) {
+            Ok(resolved) => (resolved, true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(file_name) = path.file_name() else {
+                    return;
+                };
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                let parent = parent.unwrap_or_else(|| Path::new("."));
+                match self.workspace.canonicalize(parent) {
+                    Ok(parent) => (parent.join(file_name), false),
+                    Err(_) => (path.to_path_buf(), true),
+                }
+            }
+            Err(_) => (path.to_path_buf(), true),
+        };
+
+        let mut touch = crate::tools::file::FileTouchPrior {
+            path: resolved.clone(),
+            existed,
+            prior: None,
+            oversize: false,
+        };
+        if existed
+            && self.read_policy.is_denied(&resolved)
+                == crate::tools::read_policy::DenyDecision::Allowed
+        {
+            match self.workspace.metadata(&resolved) {
+                Ok(metadata) if metadata.is_file() => {
+                    if metadata.len() > crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT {
+                        touch.oversize = true;
+                    } else if let Ok(file) = self.workspace.open(&resolved) {
+                        let mut bytes = Vec::new();
+                        use std::io::Read as _;
+                        match file
+                            .take(crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT + 1)
+                            .read_to_end(&mut bytes)
+                        {
+                            Ok(_)
+                                if bytes.len() as u64
+                                    <= crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT =>
+                            {
+                                touch.prior = Some(bytes);
+                            }
+                            Ok(_) => touch.oversize = true,
+                            Err(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut pending = self
+            .file_touch_prior
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(touch);
+    }
+
+    pub(crate) fn take_file_touch_prior(&self) -> Option<crate::tools::file::FileTouchPrior> {
+        self.file_touch_prior.lock().ok()?.take()
     }
 
     /// 只读授权：状态查询类动作走这里。
@@ -548,6 +654,17 @@ impl<'a> ToolContext<'a> {
     /// operation 内，授权层已记 allowed，此处以 source=credential_policy
     /// 补一条 denied，审计叙事才与实际结果一致（宪法 Article 8）。
     pub fn emit_credential_denial(&self, action: &ToolAction) {
+        self.emit_denied_decision(action, "credential_policy");
+    }
+
+    /// 读禁区拒读的审计补记（read-zones）：同 credential 口径，
+    /// source=read_policy（design D5）。
+    pub fn emit_read_policy_denial(&self, action: &ToolAction) {
+        self.emit_denied_decision(action, "read_policy");
+    }
+
+    /// denied 决策补记的公共尾部（credential/read_policy 同型）。
+    fn emit_denied_decision(&self, action: &ToolAction, source: &'static str) {
         let Some(bus) = self.event_bus.as_ref() else {
             return;
         };
@@ -556,8 +673,13 @@ impl<'a> ToolContext<'a> {
             action_name,
             target_digest,
             "denied",
-            "credential_policy",
+            source,
         ));
+    }
+
+    /// 读禁区策略（read-zones）：工具执行点据此拒读/跳过。
+    pub(crate) fn read_policy(&self) -> &crate::tools::read_policy::ReadPolicy {
+        &self.read_policy
     }
 }
 
@@ -591,7 +713,7 @@ fn authorize(authorizer: &dyn ToolAuthorizer, action: &ToolAction) -> Result<(),
 
 /// 审计决策事件的动作类型与目标摘要（audit-event-stream D3）：所有目标
 /// 一律只落摘要（spec 措辞以摘要为准）；决策字段记录判定结果，不含原文。
-fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<String>) {
+pub(crate) fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<String>) {
     match action {
         ToolAction::ReadFile { path }
         | ToolAction::WriteFile { path }
@@ -625,6 +747,18 @@ fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<String>) {
             "mcp_call",
             Some(crate::events::digest_prefix(&format!("{server}.{tool}"))),
         ),
+        ToolAction::DeleteFile { .. } | ToolAction::RestoreFile { .. } => {
+            // 审计目标：删除落原相对路径摘要；恢复以条目 id 摘要落账（id 无敏感原文）。
+            let target = match action {
+                ToolAction::DeleteFile { path } => path.to_string_lossy().into_owned(),
+                ToolAction::RestoreFile { entry } => entry.clone(),
+                _ => String::new(),
+            };
+            (
+                "file_recycle_bin",
+                Some(crate::events::digest_prefix(&target)),
+            )
+        }
     }
 }
 
@@ -701,6 +835,12 @@ impl<'a> ToolContextBuilder<'a> {
         self
     }
 
+    /// Agent 回滚缝：在最终授权检查之后读取 prior；普通调用不启用。
+    pub(crate) fn with_file_touch_capture(mut self, enabled: bool) -> Self {
+        self.file_touch_capture = enabled;
+        self
+    }
+
     pub fn finish(self) -> Result<ToolContext<'a>, ToolError> {
         let workspace_path = (self.workspace_path)();
         let workspace_path = std::fs::canonicalize(&workspace_path)
@@ -708,6 +848,7 @@ impl<'a> ToolContextBuilder<'a> {
         let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         Ok(ToolContext {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
             workspace,
             workspace_path,
             authorizer: self.authorizer,
@@ -721,6 +862,8 @@ impl<'a> ToolContextBuilder<'a> {
             approval: self.approval,
             approval_gateway: self.approval_gateway,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: self.file_touch_capture,
+            file_touch_prior: std::sync::Mutex::new(None),
         })
     }
 }
@@ -729,6 +872,7 @@ impl<'a> ToolContextBuilder<'a> {
 #[cfg_attr(test, allow(clippy::unwrap_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use std::cell::Cell;
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     use super::{
@@ -787,6 +931,63 @@ mod tests {
         let kinds = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
         assert_eq!(kinds, vec!["authorization_decision"]);
         std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn denied_write_does_not_capture_prior_bytes() {
+        static NEXT_WS: AtomicU64 = AtomicU64::new(0);
+        let workspace = std::env::temp_dir().join(format!(
+            "dilu-denied-touch-{}-{}",
+            std::process::id(),
+            NEXT_WS.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("secret.txt"), "secret").unwrap();
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
+        let context = ToolContext::build(&workspace, &authorizer)
+            .with_file_touch_capture(true)
+            .finish()
+            .unwrap();
+        let action = ToolAction::WriteFile {
+            path: PathBuf::from("secret.txt"),
+        };
+
+        assert!(
+            context
+                .run_authorized(&action, || Ok::<(), ToolError>(()))
+                .is_err()
+        );
+        assert!(context.take_file_touch_prior().is_none());
+        std::fs::remove_dir_all(workspace).ok();
+    }
+
+    #[test]
+    fn write_capture_respects_read_policy() {
+        static NEXT_WS: AtomicU64 = AtomicU64::new(0);
+        let workspace = std::env::temp_dir().join(format!(
+            "dilu-policy-touch-{}-{}",
+            std::process::id(),
+            NEXT_WS.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(workspace.join(".dilu")).unwrap();
+        std::fs::write(workspace.join(".dilu/trust.json"), "secret").unwrap();
+        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
+        let context = ToolContext::build(&workspace, &authorizer)
+            .with_file_touch_capture(true)
+            .finish()
+            .unwrap();
+        let action = ToolAction::WriteFile {
+            path: PathBuf::from(".dilu/trust.json"),
+        };
+
+        context
+            .run_authorized(&action, || Ok::<(), ToolError>(()))
+            .unwrap();
+        let prior = context.take_file_touch_prior().unwrap();
+        assert!(prior.existed);
+        assert!(prior.prior.is_none());
+        std::fs::remove_dir_all(workspace).ok();
     }
 
     /// denied 判定同样落行且带 decision=denied（spec Req2：放行/拒绝/存疑都留痕）。

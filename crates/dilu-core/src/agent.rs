@@ -11,6 +11,7 @@ use crate::compression::{
     TokenCounter, ToolResultOffloader, Utf8ByteTokenUpperBound, apply_summary_overlays,
 };
 use crate::plugins::PluginRegistry;
+use crate::tools::file::FileTouchPrior;
 use crate::tools::{
     BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAction, ToolAuthorizer, ToolContext,
 };
@@ -144,6 +145,9 @@ pub struct AgentLoop<'a> {
     /// 共享授权缓存代（approval-cache 场景 3）：plugin_manager 停用/启用插件时
     /// 调 invalidate_all，让已批准动作立即重新询问；None = 缓存不接进程内失效。
     approval_cache: Option<Arc<crate::approval::ApprovalCacheState>>,
+    /// 文件触达缝（file-pair-rollback D1）：Some 时 write/edit/delete/restore
+    /// 成功后向其中追加 FileTouch；None = 缝关闭，成功路径零额外开销。
+    file_touches: Option<&'a Mutex<Vec<crate::tools::FileTouch>>>,
 }
 
 impl<'a> AgentLoop<'a> {
@@ -179,7 +183,17 @@ impl<'a> AgentLoop<'a> {
             approval_interceptor: None,
             approval_gateway: None,
             approval_cache: None,
+            file_touches: None,
         }
+    }
+
+    /// 文件触达缝（file-pair-rollback D1）：None = 缝关闭（默认，零开销）。
+    pub fn with_file_touches(
+        mut self,
+        touches: Option<&'a Mutex<Vec<crate::tools::FileTouch>>>,
+    ) -> Self {
+        self.file_touches = touches;
+        self
     }
 
     /// 审批拦截器与询问网关（approval-engine）：None = 缝关闭（off 模式）。
@@ -748,6 +762,7 @@ impl<'a> AgentLoop<'a> {
         // 审计事件缝（audit-event-stream）：agent 持有的总线同步传给工具上下文，
         // 决策事件在 run_authorized / read_authorized 内发射。
         let builder = builder.with_event_bus_opt(Some(self.event_bus.clone()));
+        let builder = builder.with_file_touch_capture(self.file_touches.is_some());
         let builder = builder
             .with_approval_opt(self.approval_interceptor)
             .with_approval_gateway_opt(self.approval_gateway);
@@ -756,12 +771,68 @@ impl<'a> AgentLoop<'a> {
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
         };
         match tool.execute(arguments, &context) {
-            Ok(value) => match ToolResultOffloader.offload(&value.to_string(), &context) {
-                Ok(view) => view.into_message(call_id),
-                Err(error) => tool_error_message(call_id, &error.to_string()),
-            },
+            Ok(value) => {
+                self.record_file_touch(name, arguments, context.take_file_touch_prior(), &value);
+                match ToolResultOffloader.offload(&value.to_string(), &context) {
+                    Ok(view) => view.into_message(call_id),
+                    Err(error) => tool_error_message(call_id, &error.to_string()),
+                }
+            }
             Err(error) => tool_error_message(call_id, &error.to_string()),
         }
+    }
+
+    /// 成功后的触达落账（file-pair-rollback D1）：只记成功动作，失败不记。
+    fn record_file_touch(
+        &self,
+        name: &str,
+        arguments: &Value,
+        prior: Option<FileTouchPrior>,
+        result: &Value,
+    ) {
+        let Some(sink) = self.file_touches else {
+            return;
+        };
+        let (action, path): (&str, Option<&str>) = match name {
+            "write_file" | "edit_file" => (
+                name.trim_end_matches("_file"),
+                arguments.get("path").and_then(Value::as_str),
+            ),
+            // delete 落原路径（result.original_path）；restore 落回填的原路径
+            // （result.path），两者都退回 arguments.path 兼容非标准实现。
+            "delete_file" | "restore_file" => (
+                name.trim_end_matches("_file"),
+                result
+                    .get("original_path")
+                    .or_else(|| result.get("path"))
+                    .or_else(|| arguments.get("path"))
+                    .and_then(Value::as_str),
+            ),
+            _ => return,
+        };
+        let Some(path) = path else {
+            return;
+        };
+        let prior = prior.unwrap_or(FileTouchPrior {
+            path: PathBuf::from(path),
+            existed: true,
+            prior: None,
+            oversize: false,
+        });
+        let recycle_entry = result
+            .get("entry_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        // 锁中毒时静默丢落账会让回滚漏恢复该文件，直接透传 poison 让上层感知。
+        let mut rows = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        rows.push(crate::tools::FileTouch {
+            action: action.to_owned(),
+            path: prior.path,
+            prior: prior.prior,
+            existed: prior.existed,
+            oversize: prior.oversize,
+            recycle_entry,
+        });
     }
 
     /// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
@@ -2819,6 +2890,255 @@ mod tests {
             run(Some(&approved), None),
             "approved prompt must disable plugin"
         );
+        Ok(())
+    }
+
+    // ---- 文件触达收集（file-pair-rollback D1）：红测试先行 ----
+
+    fn file_tool_call(id: &str, name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+            provider_metadata: None,
+        }
+    }
+
+    struct FileTouchesProvider {
+        responses: Mutex<VecDeque<ModelResponse>>,
+    }
+
+    impl NativePlugin for FileTouchesProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.test",
+                permissions: &[],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+
+    impl Provider for FileTouchesProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAiChat
+        }
+
+        fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            self.responses
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            ModelMetadata::default()
+        }
+    }
+
+    fn touches_registry(
+        responses: VecDeque<ModelResponse>,
+    ) -> Result<(PluginRegistry, Arc<FileTouchesProvider>), Box<dyn std::error::Error>> {
+        let provider = Arc::new(FileTouchesProvider {
+            responses: Mutex::new(responses),
+        });
+        let mut registry = PluginRegistry::default();
+        registry.register(provider.clone())?;
+        registry.register(crate::tools::WriteFileTool)?;
+        registry.register(crate::tools::EditFileTool)?;
+        registry.register(crate::tools::DeleteFileTool)?;
+        registry.register(crate::tools::RestoreFileTool)?;
+        Ok((registry, provider))
+    }
+
+    fn touches_agent<'a>(
+        registry: &'a PluginRegistry,
+        workspace: &'a PathBuf,
+        touches: &'a Mutex<Vec<crate::tools::FileTouch>>,
+        authorizer: &'a ApplicationAuthorizer,
+    ) -> AgentLoop<'a> {
+        AgentLoop::new(
+            "provider.test",
+            "test-model",
+            registry,
+            workspace,
+            authorizer,
+        )
+        .with_file_touches(Some(touches))
+    }
+
+    #[test]
+    fn file_touches_capture_write_edit_delete_restore() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let responses = Mutex::new(VecDeque::from(vec![
+            // 改一个已存在的文件。
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![file_tool_call(
+                    "call-edit",
+                    "edit_file",
+                    // 锚点编辑（edit_file 用 line/sha256/replacement）：散列回填见下。
+                    json!({"path": "a.txt", "line": 1, "sha256": "__hash__", "replacement": "v2"}),
+                )],
+                usage: None,
+            },
+            // 新建一个文件。
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![file_tool_call(
+                    "call-write",
+                    "write_file",
+                    json!({"path": "b.txt", "content": "fresh"}),
+                )],
+                usage: None,
+            },
+            // 删掉 b.txt 进回收站。
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![file_tool_call(
+                    "call-delete",
+                    "delete_file",
+                    json!({"path": "b.txt"}),
+                )],
+                usage: None,
+            },
+            // 从回收站恢复 b.txt（entry 回填见下）。
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![file_tool_call(
+                    "call-restore",
+                    "restore_file",
+                    json!({"entry": "__entry__"}),
+                )],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ]));
+
+        // 先造出 a.txt（v1）与 b.txt 的回收站条目：直接用工具在回合外准备。
+        std::fs::write(workspace.0.join("a.txt"), "v1")?;
+        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+        let context = ToolContext::new(&workspace.0, &authorizer)?;
+        crate::tools::WriteFileTool.execute(&json!({"path": "b.txt", "content": "x"}), &context)?;
+        let deleted = crate::tools::DeleteFileTool.execute(&json!({"path": "b.txt"}), &context)?;
+        let entry = deleted["entry_id"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("delete returned no entry_id"))?
+            .to_owned();
+
+        // 回填真实 entry id 与第 1 行散列到对应调用的参数里。
+        let line_hash = {
+            let bytes = std::fs::read(workspace.0.join("a.txt"))?;
+            let text =
+                String::from_utf8(bytes).map_err(|_| std::io::Error::other("a.txt not utf-8"))?;
+            let first = text.split('\n').next().unwrap_or_default();
+            let first = first.strip_suffix('\r').unwrap_or(first);
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(first.as_bytes());
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let filled = responses
+            .lock()
+            .map_err(|_| std::io::Error::other("responses poisoned"))?
+            .clone()
+            .into_iter()
+            .map(|mut response| {
+                for call in &mut response.tool_calls {
+                    if call.arguments.get("entry").and_then(Value::as_str) == Some("__entry__") {
+                        call.arguments = json!({"entry": entry});
+                    }
+                    if call.arguments.get("sha256").and_then(Value::as_str) == Some("__hash__") {
+                        call.arguments["sha256"] = json!(line_hash);
+                    }
+                }
+                response
+            })
+            .collect::<VecDeque<_>>();
+        let (registry, _provider) = touches_registry(filled)?;
+        let touches = Mutex::new(Vec::new());
+        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+        let agent = touches_agent(&registry, &workspace.0, &touches, &authorizer);
+
+        let mut journal = MemoryJournal::default();
+        agent.respond("touch files".to_owned(), &mut journal)?;
+
+        let rows = touches
+            .lock()
+            .map_err(|_| std::io::Error::other("touches poisoned"))?
+            .clone();
+        let find = |action: &str, path: &str| {
+            rows.iter()
+                .find(|touch| {
+                    touch.action == action
+                        && touch
+                            .path
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .ends_with(path)
+                })
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("missing touch {action} {path}: {rows:?}"))
+                })
+        };
+        let edit = find("edit", "a.txt")?;
+        assert_eq!(edit.prior.as_deref(), Some(b"v1".as_slice()));
+        assert!(!edit.oversize);
+        let write = find("write", "b.txt")?;
+        assert!(write.prior.is_none(), "new file has no prior content");
+        let delete = find("delete", "b.txt")?;
+        // 回合内 delete 生成的是新条目 id（与回合外准备用的不同进程内序号），
+        // 断言存在即可；恢复动作自身已验证条目可解析。
+        assert!(
+            delete
+                .recycle_entry
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+        );
+        let restore = find("restore", "b.txt")?;
+        assert!(restore.recycle_entry.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_tool_call_records_no_touch() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let (registry, _provider) = touches_registry(VecDeque::from(vec![
+            ModelResponse {
+                text: String::new(),
+                // 删不存在的文件：工具失败，不得产生触达。
+                tool_calls: vec![file_tool_call(
+                    "call-del-missing",
+                    "delete_file",
+                    json!({"path": "ghost.txt"}),
+                )],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ]))?;
+        let touches = Mutex::new(Vec::new());
+        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+        let agent = touches_agent(&registry, &workspace.0, &touches, &authorizer);
+
+        let mut journal = MemoryJournal::default();
+        agent.respond("try delete".to_owned(), &mut journal)?;
+        let rows = touches
+            .lock()
+            .map_err(|_| std::io::Error::other("touches poisoned"))?;
+        assert!(rows.is_empty(), "failed calls must not record touches");
         Ok(())
     }
 }

@@ -47,9 +47,9 @@ pub struct LifecycleEvent {
     pub tool_input_digest: Option<String>,
     pub duration_ms: Option<u64>,
     pub attempt: u32,
-    /// 审计域扩展字段：决策（allowed / denied / indeterminate）。None = 非决策事件。
+    /// 审计域扩展字段：决策（allowed / denied / indeterminate / reloaded）。None = 非决策事件。
     pub decision: Option<&'static str>,
-    /// 决策来源（application_tier / hook_veto）。None = 非决策事件。
+    /// 决策来源（application_tier / hook_veto / approval_cache / approval_interceptor）。None = 非决策事件。
     pub decision_source: Option<&'static str>,
     /// 后台任务标识 / provider 回合输出 token 摘要（事件专属载荷）。
     pub detail: Option<AuditDetail>,

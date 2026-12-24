@@ -61,6 +61,9 @@ fn access_class(action: &ToolAction) -> AccessClass {
         | ToolAction::ReadBackgroundTasks
         | ToolAction::ReadContextControl => AccessClass::Read,
         ToolAction::WriteFile { .. } | ToolAction::EditFile { .. } => AccessClass::Write,
+        // 删除改变用户资产、恢复向工作区取回文件：均按执行类审批，只读/写档不得调用
+        // （recycle-bin-delete D3，权限只减不增）。
+        ToolAction::DeleteFile { .. } | ToolAction::RestoreFile { .. } => AccessClass::Execute,
         ToolAction::RunCommand { .. } | ToolAction::WebSearch { .. }
         // MCP 服务器可执行任意操作，按执行类审批，不降级为只读（mcp-client D0）。
         // 委托子代理同型：子代理可携带工具任意执行，按执行类审批（subagent D0）。

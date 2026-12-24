@@ -54,18 +54,36 @@ impl Tool for SearchFilesTool {
         };
 
         context.run_authorized(&action, || {
+            // 读禁区策略（read-zones）：策略损坏时搜索整体拒绝；命中禁区
+            // 目录的文件跳过不报，只回 skipped 计数（不回显禁区内的路径名）。
+            if context.read_policy().is_poisoned() {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                    "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
+                ));
+            }
             let mut matches = Vec::new();
-            search_directory(context.workspace(), Path::new(""), query, &mut matches)?;
-            Ok(json!({"matches": matches}))
+            let mut skipped = 0usize;
+            let policy = context.read_policy();
+            search_directory(
+                policy,
+                context.workspace(),
+                Path::new(""),
+                query,
+                &mut matches,
+                &mut skipped,
+            )?;
+            Ok(json!({"matches": matches, "skipped": skipped}))
         })
     }
 }
 
 fn search_directory(
+    policy: &crate::tools::read_policy::ReadPolicy,
     directory: &Dir,
     prefix: &Path,
     query: &str,
     matches: &mut Vec<Value>,
+    skipped: &mut usize,
 ) -> Result<(), ToolError> {
     let mut entries = directory
         .read_dir(".")
@@ -87,9 +105,25 @@ fn search_directory(
             let child = directory
                 .open_dir(name)
                 .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-            search_directory(&child, &relative_path, query, matches)?;
+            // 读禁区（read-zones）：整目录命中即整目录跳过，不再下钻，
+            // 不回显禁区内的路径名；poison 已在 execute 前置拒绝。
+            if matches!(
+                policy.is_denied(&relative_path),
+                crate::tools::read_policy::DenyDecision::Denied
+            ) {
+                *skipped += 1;
+                continue;
+            }
+            search_directory(policy, &child, &relative_path, query, matches, skipped)?;
         } else if file_type.is_file() {
-            search_file(directory, name, &relative_path, query, matches)?;
+            if matches!(
+                policy.is_denied(&relative_path),
+                crate::tools::read_policy::DenyDecision::Denied
+            ) {
+                *skipped += 1;
+            } else {
+                search_file(directory, name, &relative_path, query, matches)?;
+            }
         }
     }
 
@@ -136,6 +170,7 @@ fn search_file(
 }
 
 #[cfg(test)]
+#[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use super::utf8_entry_name;
     use std::io;
@@ -215,7 +250,7 @@ mod tests {
             json!({"matches": [
                 {"path": "src/main.rs", "line": 2, "excerpt": "    let needle = 1;"},
                 {"path": "src/main.rs", "line": 3, "excerpt": "    let other = needle + 1;"}
-            ]})
+            ], "skipped": 0})
         );
         Ok(())
     }
@@ -232,7 +267,7 @@ mod tests {
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
 
-        assert_eq!(result, json!({"matches": []}));
+        assert_eq!(result, json!({"matches": [], "skipped": 0}));
         Ok(())
     }
 
@@ -281,6 +316,66 @@ mod tests {
             !text.contains(".env") && !text.contains("server.pem") && !text.contains("id_rsa"),
             "credential files must not appear: {text}"
         );
+        Ok(())
+    }
+
+    /// 读禁区（read-zones）：保留区与追加清单命中即跳过，只报 skipped
+    /// 计数，不回显禁区内的路径名（review P1-2 补规格场景测试）。
+    #[test]
+    fn search_skips_read_policy_zones_with_count() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("trash"))?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("trust.json"),
+            "needle-in-reserved",
+        )?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("trash").join("entry.bin"),
+            "needle-in-trash",
+        )?;
+        std::fs::create_dir_all(workspace_path.join("vendor-secret"))?;
+        std::fs::write(
+            workspace_path.join("vendor-secret").join("key.txt"),
+            "needle-in-vendor",
+        )?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("read-policy.json"),
+            r#"{"additional_denied": ["vendor-secret/**"]}"#,
+        )?;
+        std::fs::write(workspace_path.join("notes.md"), "needle here")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
+
+        assert_eq!(result["skipped"], json!(2));
+        let text = result.to_string();
+        assert!(text.contains("notes.md"), "ordinary match missing: {text}");
+        assert!(
+            !text.contains("trust.json")
+                && !text.contains("entry.bin")
+                && !text.contains("vendor-secret"),
+            "denied-zone paths must not appear: {text}"
+        );
+        Ok(())
+    }
+
+    /// 读禁区（read-zones）：策略损坏时搜索整体拒绝（fail closed）。
+    #[test]
+    fn search_rejects_entirely_when_policy_poisoned() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu"))?;
+        std::fs::write(
+            workspace_path.join(".dilu").join("read-policy.json"),
+            "{oops",
+        )?;
+        std::fs::write(workspace_path.join("notes.md"), "needle here")?;
+        let authorizer = AllowAll;
+        let context = ToolContext::new(&workspace_path, &authorizer)?;
+
+        let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context);
+        let err = result.expect_err("poisoned policy must reject the whole search");
+        assert!(err.to_string().contains("read-policy.json"), "{err}");
         Ok(())
     }
 }
