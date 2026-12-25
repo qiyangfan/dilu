@@ -49,5 +49,11 @@ jobs:
           tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
           sudo mv /tmp/actionlint /usr/local/bin/actionlint
           actionlint --version | head -1
+      - name: 安装 openspec（spec-check 门禁工具）
+        uses: actions/setup-node@6044e4b276d0584a9e89cc79d6c2b8d24da28c5e # v4
+        with:
+          node-version: 24
+      - name: 安装 openspec CLI
+        run: npm install -g @fission-ai/openspec@2.4.2
       - name: CI 侧门禁（secrets 由 security.yml 全历史承担）
         run: make fmt lint test deny doclink tool-docs spec-check ci-lint
