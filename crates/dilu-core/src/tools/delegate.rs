@@ -698,6 +698,13 @@ mod tests {
     use super::*;
     use crate::tools::ApplicationAuthorizer;
 
+    /// 环境变量串行锁：DILU_AGENT_PROMPTS_DIR 是进程级全局，四个测试
+    /// （broken_profile_prompt、profile_prompt_resolution、两个 profiled e2e）
+    /// 都在测试体内 set/remove 并在 run() 深处读取。此前靠进场防御性
+    /// remove_var，并发时仍有窗口（CI 高并行实撞：e2e 读到对方
+    /// "override research"）。持锁贯穿整个测试体（含 run 调用）才真正互斥。
+    static PROMPTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct RecordingSandbox {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -754,6 +761,10 @@ mod tests {
     /// 父预算不被预扣（评审回归：指令解析曾晚于 fork，失败路径泄漏父预算）。
     #[test]
     fn broken_profile_prompt_fails_before_budget_fork() -> Result<(), Box<dyn std::error::Error>> {
+        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
+        let _env_guard = PROMPTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::agent::TaskBudget;
         use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry};
 
@@ -909,16 +920,17 @@ mod tests {
     /// 角色提示词装载（2.1/2.2）：默认内嵌、目录覆盖、缺失回落、
     /// 不可读/非 UTF-8/空文件类型化报错（在子代理启动前失败）。
     /// env set/remove 在 edition 2024 下是 unsafe（线程局部安全性）。
-    /// 并发注意：env 是进程级全局，本测试 set_var 后若其他测试线程恰好
-    /// resolve 同名 profile，会读到覆盖目录内容（偶发，见 4.1 端到端测试
-    /// 开头的防御性 remove_var）。彻底修法是给 resolve 加注入式目录参数，
-    /// 但那会改生产签名；shortcut: 先以 remove_var 防御 + 低概率重试容住，
-    /// 下次改 resolve 签名时一并注入化。
-    // SAFETY: cargo test 默认多线程，但本 crate 环境变量测试无其他并发写者；
+    /// 并发：env 是进程级全局，全部 env 测试经 PROMPTS_ENV_LOCK 全程持锁
+    /// 串行，set/remove 与其他线程的 resolve 不再互踩（CI 曾实撞）。
+    // SAFETY: 持 PROMPTS_ENV_LOCK 期间无其他并发写者；
     // set/remove 只影响本测试进程内的 resolve 查表路径。
     #[test]
     fn profile_prompt_resolution_defaults_and_overrides() -> Result<(), Box<dyn std::error::Error>>
     {
+        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
+        let _env_guard = PROMPTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // 默认：三角色都有非空内嵌指令；环境变量未设时不走目录。
         // SAFETY: 单变量、测试内串行，无并发读写（见函数头注释）。
         unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
@@ -1980,12 +1992,13 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
-        // 本测试断言 research 内置角色指令进子系统上下文；目录覆盖测试
-        // （profile_prompt_resolution_defaults_and_overrides）会改写
-        // DILU_AGENT_PROMPTS_DIR。env 是进程级全局，测试线程并发时若本测试
-        // 恰在对方 set_var 之后 resolve，就会读到 "override research"。进入前
-        // 清一次，确保走内置默认（互斥残留窗口仍存在，见 tests 顶注）。
-        // SAFETY: 单变量、仅测试路径，进程内无其他写者时安全。
+        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）：本测试断言
+        // research 内置角色指令进子系统上下文，此前只靠进场防御性 remove_var，
+        // 与目录覆盖测试并发时窗口互踩（CI 实撞：读到 "override research"）。
+        let _env_guard = PROMPTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: 单变量、仅测试路径，持锁期间无其他写者。
         unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
 
         // (请求内容快照, 响应队列)；快照用于断言子代理首轮系统上下文。
@@ -2269,8 +2282,11 @@ mod tests {
         use std::collections::VecDeque;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
-        // 进程级 env 防御（同 4.1 端到端测试）：并发目录覆盖测试的残留窗口。
-        // SAFETY: 单变量、仅测试路径。
+        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
+        let _env_guard = PROMPTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: 单变量、仅测试路径，持锁期间无其他写者。
         unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
 
         struct ScriptState {
