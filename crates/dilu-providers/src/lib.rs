@@ -4,6 +4,7 @@ mod gemini;
 mod gemini_search;
 mod http;
 mod openai_chat;
+mod openai_compat;
 mod openai_responses;
 
 pub use anthropic::AnthropicProvider;

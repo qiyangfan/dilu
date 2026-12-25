@@ -1,0 +1,230 @@
+//! OpenAI chat-completions 线协议共享实现。
+//!
+//! 走同一 wire 协议的 provider（OpenAI、DeepSeek、本地兼容端点）共用这里的
+//! 请求序列化与响应解析；provider 间的真实差异（max-token 参数名、usage
+//! 缓存兜底、凭据可否缺省）以配置表达，新增 provider 沿现有字段接入，
+//! 不再复制解析代码。
+
+use dilu_core::{
+    ModelRequest, ModelResponse, ProviderError, ProviderErrorKind, Role, TokenUsage, ToolCall,
+};
+use serde_json::{Value, json};
+
+use crate::http::ProviderHttpClient;
+
+/// provider 间的线协议差异配置。
+pub(crate) struct OpenAiCompatConfig {
+    /// max 输出 token 的请求字段名（OpenAI 新口径与部分网关的旧口径不同）。
+    pub max_tokens_field: &'static str,
+    /// usage 缺 `prompt_tokens` 时是否回退 `prompt_cache_hit/miss_tokens` 之和（DeepSeek 行为）。
+    pub usage_cache_fallback: bool,
+}
+
+impl OpenAiCompatConfig {
+    pub const OPENAI: Self = Self {
+        max_tokens_field: "max_completion_tokens",
+        usage_cache_fallback: false,
+    };
+
+    pub const DEEPSEEK: Self = Self {
+        max_tokens_field: "max_tokens",
+        usage_cache_fallback: true,
+    };
+}
+
+pub(crate) struct OpenAiCompatClient {
+    client: ProviderHttpClient,
+    endpoint: String,
+    /// None 表示匿名请求（本地兼容端点允许无 key）。
+    api_key: Option<String>,
+    max_tokens_field: &'static str,
+    usage_cache_fallback: bool,
+}
+
+impl OpenAiCompatClient {
+    pub(crate) fn new(
+        endpoint: String,
+        api_key: Option<String>,
+        config: OpenAiCompatConfig,
+    ) -> Result<Self, ProviderError> {
+        Ok(Self {
+            client: ProviderHttpClient::new()?,
+            endpoint,
+            api_key,
+            max_tokens_field: config.max_tokens_field,
+            usage_cache_fallback: config.usage_cache_fallback,
+        })
+    }
+
+    pub(crate) fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+        let mut body = json!({
+            "model": request.model,
+            "messages": serialize_messages(request)?,
+        });
+        if !request.tools.is_empty() {
+            body["tools"] = Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": tool.name,
+                                "description": tool.description,
+                                "parameters": tool.input_schema,
+                            },
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(max_output_tokens) = request.max_output_tokens {
+            body[self.max_tokens_field] = json!(max_output_tokens);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+
+        let headers = self
+            .api_key
+            .as_deref()
+            .map(|key| vec![("Authorization", format!("Bearer {key}"))])
+            .unwrap_or_default();
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let response = self.client.post_json(&self.endpoint, &headers, &body)?;
+        parse_chat_response(response, self.usage_cache_fallback)
+    }
+}
+
+fn serialize_messages(request: &ModelRequest) -> Result<Vec<Value>, ProviderError> {
+    request
+        .messages
+        .iter()
+        .map(|message| {
+            let role = match message.role {
+                Role::System => "system",
+                Role::User => "user",
+                Role::Assistant => "assistant",
+                Role::Tool => "tool",
+            };
+            let mut value = json!({"role": role, "content": message.content});
+            if let Some(tool_call_id) = &message.tool_call_id {
+                value["tool_call_id"] = Value::String(tool_call_id.clone());
+            }
+            if !message.tool_calls.is_empty() {
+                value["tool_calls"] = Value::Array(
+                    message
+                        .tool_calls
+                        .iter()
+                        .map(|tool_call| {
+                            Ok(json!({
+                                "id": tool_call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool_call.name,
+                                    "arguments": serde_json::to_string(&tool_call.arguments)
+                                        .map_err(|_| invalid_response())?,
+                                },
+                            }))
+                        })
+                        .collect::<Result<Vec<_>, ProviderError>>()?,
+                );
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
+fn parse_chat_response(
+    response: Value,
+    usage_cache_fallback: bool,
+) -> Result<ModelResponse, ProviderError> {
+    let message = response
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(invalid_response)?;
+    let text = message
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|calls| calls.iter().map(parse_tool_call).collect())
+        .transpose()?
+        .unwrap_or_default();
+    let usage = response
+        .get("usage")
+        .map(|value| parse_usage(value, usage_cache_fallback))
+        .transpose()?;
+
+    Ok(ModelResponse {
+        text,
+        tool_calls,
+        usage,
+    })
+}
+
+fn parse_tool_call(call: &Value) -> Result<ToolCall, ProviderError> {
+    let function = call.get("function").ok_or_else(invalid_response)?;
+    let arguments = function
+        .get("arguments")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid_response)?;
+    Ok(ToolCall {
+        id: required_string(call, "id")?,
+        name: required_string(function, "name")?,
+        arguments: serde_json::from_str(arguments).map_err(|_| invalid_response())?,
+        provider_metadata: None,
+    })
+}
+
+fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, ProviderError> {
+    let input_tokens = match value.get("prompt_tokens").and_then(Value::as_u64) {
+        Some(tokens) => tokens,
+        None if cache_fallback => {
+            // DeepSeek 会把缓存命中拆到 prompt_cache_hit_tokens / prompt_cache_miss_tokens，
+            // 两者之和等于真实输入量；标准 prompt_tokens 缺失时用这个和兜底。
+            let hit = value
+                .get("prompt_cache_hit_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let miss = value
+                .get("prompt_cache_miss_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            hit + miss
+        }
+        None => return Err(invalid_response()),
+    };
+    Ok(TokenUsage {
+        input_tokens,
+        output_tokens: required_u64(value, "completion_tokens")?,
+    })
+}
+
+fn required_string(value: &Value, key: &str) -> Result<String, ProviderError> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(invalid_response)
+}
+
+fn required_u64(value: &Value, key: &str) -> Result<u64, ProviderError> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_response)
+}
+
+fn invalid_response() -> ProviderError {
+    ProviderError::new(ProviderErrorKind::InvalidResponse, None)
+}
