@@ -177,6 +177,10 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     Ok(())
 }
 
+/// 非回合动作的延迟调用与通知变换：动作体在 match 末尾统一执行。
+type SideEffectCall<B> = Box<dyn FnOnce(&mut B) -> Result<String, String> + Send>;
+type NoticeTransform = Box<dyn FnOnce(&str) -> String + Send>;
+
 fn spawn_backend<B: ConversationBackend>(
     mut backend: B,
     commands: Receiver<BackendCommand>,
@@ -187,106 +191,55 @@ fn spawn_backend<B: ConversationBackend>(
         .spawn(move || {
             for command in commands {
                 let response = match command {
-                    BackendCommand::Prompt(prompt) => BackendResponse {
-                        result: backend.respond(prompt),
-                        notice: None,
-                        turn: true,
-                        session_error: backend.is_session_error(),
-                        unpersisted_response: backend.take_unpersisted_response(),
-                        interrupt_handle: backend.interrupt_handle(),
-                    },
-                    BackendCommand::ForkLastUser => {
-                        let (result, notice) = match backend.fork_last_user_message() {
-                            Ok(text) => (Ok(text.clone()), Some(text)),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
+                    BackendCommand::Prompt(prompt) => {
+                        let result = backend.respond(prompt);
                         BackendResponse {
                             result,
-                            notice,
-                            turn: false,
+                            notice: None,
+                            turn: true,
                             session_error: backend.is_session_error(),
-                            unpersisted_response: None,
+                            unpersisted_response: backend.take_unpersisted_response(),
                             interrupt_handle: backend.interrupt_handle(),
                         }
                     }
-                    BackendCommand::ExportTranscript => {
-                        let (result, notice) = match backend.export_transcript() {
-                            Ok(text) => (Ok(text.clone()), Some(text)),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    BackendCommand::Rewind => {
-                        let (result, notice) = match backend.rewind_conversation() {
-                            Ok(text) => (Ok(text.clone()), Some(text)),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    BackendCommand::RetractLastUser => {
-                        // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
-                        let (result, notice) = match backend.retract_last_message() {
-                            Ok(text) => (Ok(text.clone()), Some(format!("Retracted: {text}"))),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    BackendCommand::EditLastUser(content) => {
-                        // 打断已在键位处即时触发（UI 线程）；这里只执行编辑。
-                        let (result, notice) = match backend.edit_last_message(content) {
-                            Ok(text) => (Ok(text.clone()), Some(text)),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    BackendCommand::AskBtw(question) => {
-                        let (result, notice) = match backend.ask_btw(question) {
+                    // 非回合动作统一形态：执行一次动作得 Result，把 Ok 文本（或
+                    // 变换后的通知）放进 notice 上屏，result 只作成败信号。
+                    other => {
+                        let (call, transform): (SideEffectCall<B>, NoticeTransform) = match other {
+                            BackendCommand::ForkLastUser => (
+                                Box::new(|b| b.fork_last_user_message()),
+                                Box::new(|text| text.to_owned()),
+                            ),
+                            BackendCommand::ExportTranscript => (
+                                Box::new(|b| b.export_transcript()),
+                                Box::new(|text| text.to_owned()),
+                            ),
+                            BackendCommand::Rewind => (
+                                Box::new(|b| b.rewind_conversation()),
+                                Box::new(|text| text.to_owned()),
+                            ),
+                            // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
+                            BackendCommand::RetractLastUser => (
+                                Box::new(|b| b.retract_last_message()),
+                                Box::new(|text| format!("Retracted: {text}")),
+                            ),
+                            BackendCommand::EditLastUser(content) => (
+                                Box::new(move |b| b.edit_last_message(content)),
+                                Box::new(|text| text.to_owned()),
+                            ),
                             // 答案文本直接上屏（notice 模式），result 只作成败信号。
-                            Ok(answer) => {
-                                (Ok(answer.clone()), Some(format!("[btw answer] {answer}")))
-                            }
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
+                            BackendCommand::AskBtw(question) => (
+                                Box::new(|b| b.ask_btw(question)),
+                                Box::new(|answer| format!("[btw answer] {answer}")),
+                            ),
+                            BackendCommand::BringBackBtw => (
+                                Box::new(|b| b.bring_back_btw()),
+                                Box::new(|text| text.to_owned()),
+                            ),
+                            BackendCommand::Prompt(_) => unreachable!("handled above"),
                         };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    BackendCommand::BringBackBtw => {
-                        let (result, notice) = match backend.bring_back_btw() {
-                            Ok(text) => (Ok(text.clone()), Some(text)),
+                        let (result, notice) = match call(&mut backend) {
+                            Ok(text) => (Ok(text.clone()), Some(transform(&text))),
                             Err(text) => (Err(BackendError::Failed), Some(text)),
                         };
                         BackendResponse {
