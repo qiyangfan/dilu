@@ -50,7 +50,7 @@ jobs:
           sudo mv /tmp/actionlint /usr/local/bin/actionlint
           actionlint --version | head -1
       - name: 安装 openspec（spec-check 门禁工具）
-        uses: actions/setup-node@6044e4b276d0584a9e89cc79d6c2b8d24da28c5e # v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: 安装 openspec CLI
