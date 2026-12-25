@@ -235,22 +235,29 @@ pub mod sys {
     }
 
     /// `mount_setattr` + `open_tree`：把已挂载子树设为只读（AT_RECURSIVE）。
-    /// 需要 Linux 5.12+。返回 errno 错误。
+    /// 需要 Linux 5.2+/5.12+（open_tree 5.2，mount_setattr 5.12）。返回 errno 错误。
+    ///
+    /// 注：经 `syscall(SYS_open_tree, ...)` 直呼内核，不用 glibc 封装——
+    /// open_tree/mount_setattr/move_mount 的 libc 封装要 glibc 2.36+（Ubuntu 22.04
+    /// 是 2.35），用封装会把「运行时内核支持」错收窄成「链接期 glibc 版本」，
+    /// CI 与老发行版都会在链接期炸。
     ///
     /// SAFETY: `open_tree` 返回新 fd 或负数；`mount_setattr` 只消费该 fd 与
     /// 栈上结构体；失败路径关闭 fd。
     pub fn mount_readonly_recursive(target: &std::path::Path) -> std::io::Result<()> {
         let target_c = std::ffi::CString::new(target.as_os_str().as_encoded_bytes())
             .map_err(|_| std::io::Error::other("path contains NUL"))?;
-        // SAFETY: open_tree(OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC) 仅读路径；
-        // AT_RECURSIVE 要求 clone 子树。
+        // SAFETY: syscall 变参调用，参数个数/类型与 SYS_open_tree 原型一致
+        // (int, const char*, unsigned int)；open_tree(OPEN_TREE_CLONE|CLOEXEC)
+        // 仅读路径，AT_RECURSIVE 要求 clone 子树。返回 fd 或负数 errno。
         let fd = unsafe {
-            libc::open_tree(
+            libc::syscall(
+                libc::SYS_open_tree,
                 libc::AT_FDCWD,
                 target_c.as_ptr(),
                 libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC | libc::AT_RECURSIVE as u32,
             )
-        };
+        } as std::os::raw::c_int;
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -262,25 +269,38 @@ pub mod sys {
         attr.attr_clr = 0;
         attr.propagation = 0;
         let empty = c"";
-        // SAFETY: fd 有效、attr 为栈上合法结构体、size 匹配。
+        // SAFETY: syscall 变参调用，参数与 SYS_mount_setattr 原型一致
+        // (int, const char*, unsigned int, struct mount_attr*, size_t)；
+        // fd 有效、attr 为栈上合法结构体、size 匹配；失败路径关闭 fd。
         let rc = unsafe {
-            libc::mount_setattr(
+            libc::syscall(
+                libc::SYS_mount_setattr,
                 fd,
                 empty.as_ptr(),
                 libc::AT_RECURSIVE as u32,
                 std::ptr::addr_of_mut!(attr),
                 std::mem::size_of::<libc::mount_attr>(),
             )
-        };
+        } as std::os::raw::c_long;
         if rc != 0 {
             // SAFETY: fd 有效。
             unsafe { libc::close(fd) };
             return Err(std::io::Error::last_os_error());
         }
         // 把 clone 出来的只读子树挂回原位（move_mount）；必须先于 close(fd)。
-        // SAFETY: 两端均以 NUL 结尾路径；move_mount 不触碰其他内核状态。
-        let rc =
-            unsafe { libc::move_mount(fd, empty.as_ptr(), libc::AT_FDCWD, target_c.as_ptr(), 0) };
+        // SAFETY: syscall 变参调用，参数与 SYS_move_mount 原型一致
+        // (int, const char*, int, const char*, unsigned int)；两端均以 NUL 结尾
+        // 路径；move_mount 不触碰其他内核状态。
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_move_mount,
+                fd,
+                empty.as_ptr(),
+                libc::AT_FDCWD,
+                target_c.as_ptr(),
+                0u32,
+            )
+        } as std::os::raw::c_long;
         // SAFETY: fd 有效。
         unsafe { libc::close(fd) };
         if rc != 0 {
