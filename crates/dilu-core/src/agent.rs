@@ -653,17 +653,7 @@ impl AgentLoop {
                 .as_ref()
                 .is_some_and(|budget| budget.exhausted())
             {
-                let final_message = Message {
-                    role: Role::Assistant,
-                    content: BUDGET_EXHAUSTED_MESSAGE.to_owned(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                };
-                if let Err(error) = journal.append_message(&final_message) {
-                    self.preserve_unpersisted_response(&final_message.content);
-                    return Err(error);
-                }
-                return Ok(final_message.content);
+                return self.finish_budget_exhausted(journal);
             }
             // 自然边界注入（ADR-0017）：上一轮工具消息已落盘、下一轮请求未发起。
             // 打断优先于注入：打断触发已在循环顶收尾，到不了这里；首轮请求前
@@ -833,17 +823,7 @@ impl AgentLoop {
                     .as_ref()
                     .is_some_and(|budget| budget.exhausted());
             if budget_gone {
-                let final_message = Message {
-                    role: Role::Assistant,
-                    content: BUDGET_EXHAUSTED_MESSAGE.to_owned(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                };
-                if let Err(error) = journal.append_message(&final_message) {
-                    self.preserve_unpersisted_response(&final_message.content);
-                    return Err(error);
-                }
-                return Ok(final_message.content);
+                return self.finish_budget_exhausted(journal);
             }
         }
     }
@@ -865,9 +845,28 @@ impl AgentLoop {
         _skipped_call_ids: Vec<String>,
         journal: &mut dyn AgentJournal,
     ) -> Result<String, AgentError> {
+        self.finish_with_notice(INTERRUPTED_NOTICE, journal)
+    }
+
+    /// 预算熔断收尾（1.4）：追加预算耗尽通知并以 Ok 结束。两处熔断点
+    /// （循环顶 / 工具执行后）共用同一组装，落账失败保护未持久化响应。
+    fn finish_budget_exhausted(
+        &self,
+        journal: &mut dyn AgentJournal,
+    ) -> Result<String, AgentError> {
+        self.finish_with_notice(BUDGET_EXHAUSTED_MESSAGE, journal)
+    }
+
+    /// 终止性通知的统一收尾：组装 assistant 消息 → 落账 → 失败时保护未
+    /// 持久化响应。打断与预算两条路径仅文案不同。
+    fn finish_with_notice(
+        &self,
+        content: &str,
+        journal: &mut dyn AgentJournal,
+    ) -> Result<String, AgentError> {
         let notice = Message {
             role: Role::Assistant,
-            content: INTERRUPTED_NOTICE.to_owned(),
+            content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         };

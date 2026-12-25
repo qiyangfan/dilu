@@ -905,6 +905,36 @@ impl dilu_core::tools::SandboxSpawn for SandboxSpawnAdapter {
 }
 
 impl RuntimeBackend {
+    /// 会话动作的统一收尾：毒化检查、未持久化响应清理、两类错误分支。
+    /// 动作体由调用方闭包给出（含各自的前置快照与打断），成功文本
+    /// 在闭包里组装，保持各入口对外文案不变。
+    fn settle_session_mutation(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<String, SessionError>,
+        action_label: &str,
+    ) -> Result<String, String> {
+        match action(self) {
+            Ok(text) => {
+                self.session_error = self.journal_poisoned();
+                if self.session_error {
+                    return Err("Session error; conversation may be incomplete.".to_string());
+                }
+                self.unpersisted_response = None;
+                Ok(text)
+            }
+            Err(SessionError::StorePoisoned) => {
+                self.session_error = true;
+                Err("Session error; conversation may be incomplete.".to_string())
+            }
+            Err(error) => Err(format!("{action_label} failed: {error}")),
+        }
+    }
+
+    /// 成对回滚通知的公共拼接：base 文本 + 回滚 notice（若有）。
+    fn rollback_notice(&mut self, dropped: &[String]) -> Option<String> {
+        self.pair_rollback(dropped)
+    }
+
     /// headless 单次运行入口（headless-runner 2.2/2.3）：与 respond 完全同一
     /// 装配与响应路径，仅不接交互审批网关——Ask 类动作 fail closed 立即拒绝
     /// 并记审计，不等待 TUI 消费者；拦截器与已存批准缓存照常生效。
@@ -960,30 +990,25 @@ impl ConversationBackend for RuntimeBackend {
             .last_user_record_id()
             .map(str::to_owned)
             .ok_or_else(|| "No user message to fork from.".to_string())?;
-        match self.journal.fork_from(&fork_point).and_then(|()| {
-            // 活跃分支已变：落标记，重开才能落在新分支（spec「active branch changes」SHALL）。
-            self.journal.mark_branch()
-        }) {
-            Ok(()) => {
-                self.session_error = self.journal_poisoned();
-                if self.session_error {
-                    return Err("Session error; conversation may be incomplete.".to_string());
-                }
-                self.unpersisted_response = None;
-                Ok(format!(
-                    "Forked from message {fork_point}; earlier history kept in the session file."
-                ))
-            }
-            Err(SessionError::StorePoisoned) => {
-                self.session_error = true;
-                Err("Session error; conversation may be incomplete.".to_string())
-            }
-            Err(error) => Err(format!("Fork failed: {error}")),
-        }
+        self.settle_session_mutation(
+            |session| {
+                session
+                    .journal
+                    .fork_from(&fork_point)
+                    .and_then(|()| {
+                        // 活跃分支已变：落标记，重开才能落在新分支（spec「active branch changes」SHALL）。
+                        session.journal.mark_branch()
+                    })
+                    .map(|()| {
+                        format!(
+                            "Forked from message {fork_point}; earlier history kept in the session file."
+                        )
+                    })
+            },
+            "Fork",
+        )
     }
 
-    /// 对话级回溯（conversation-rewind D4）：回退最近一条 user 消息交换，
-    /// busy 路径不会到这里（TUI 已拦）；毒化走既有 session_error 面。
     /// 消息撤回（message-retract-edit D3/D4）：活跃回合先打断再撤回。
     fn retract_last_message(&mut self) -> Result<String, String> {
         if let Some(handle) = self.interrupt_handle() {
@@ -995,25 +1020,17 @@ impl ConversationBackend for RuntimeBackend {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        match self.journal.retract_last_user() {
-            Ok(text) => {
-                self.session_error = self.journal_poisoned();
-                if self.session_error {
-                    return Err("Session error; conversation may be incomplete.".to_string());
-                }
-                self.unpersisted_response = None;
-                let rollback_notice = self.pair_rollback(&dropped_user_ids(&before, &self.journal));
-                Ok(match rollback_notice {
-                    Some(notice) => format!("{text}\n{notice}"),
-                    None => text,
+        self.settle_session_mutation(
+            |session| {
+                session.journal.retract_last_user().map(|text| {
+                    match session.rollback_notice(&dropped_user_ids(&before, &session.journal)) {
+                        Some(notice) => format!("{text}\n{notice}"),
+                        None => text,
+                    }
                 })
-            }
-            Err(SessionError::StorePoisoned) => {
-                self.session_error = true;
-                Err("Session error; conversation may be incomplete.".to_string())
-            }
-            Err(error) => Err(format!("Retract failed: {error}")),
-        }
+            },
+            "Retract",
+        )
     }
 
     /// 消息编辑（message-retract-edit D2/D4）：撤回 + 新 user 记录，先打断。
@@ -1027,27 +1044,18 @@ impl ConversationBackend for RuntimeBackend {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        match self.journal.edit_last_user(new_content) {
-            Ok(()) => {
-                self.session_error = self.journal_poisoned();
-                if self.session_error {
-                    return Err("Session error; conversation may be incomplete.".to_string());
-                }
-                self.unpersisted_response = None;
-                let rollback_notice = self.pair_rollback(&dropped_user_ids(&before, &self.journal));
-                Ok(match rollback_notice {
-                    Some(notice) => {
-                        format!("Edited; a new message was appended on a new branch.\n{notice}")
+        self.settle_session_mutation(
+            |session| {
+                session.journal.edit_last_user(new_content).map(|()| {
+                    const EDIT_NOTICE: &str = "Edited; a new message was appended on a new branch.";
+                    match session.rollback_notice(&dropped_user_ids(&before, &session.journal)) {
+                        Some(notice) => format!("{EDIT_NOTICE}\n{notice}"),
+                        None => EDIT_NOTICE.to_owned(),
                     }
-                    None => "Edited; a new message was appended on a new branch.".to_owned(),
                 })
-            }
-            Err(SessionError::StorePoisoned) => {
-                self.session_error = true;
-                Err("Session error; conversation may be incomplete.".to_string())
-            }
-            Err(error) => Err(format!("Edit failed: {error}")),
-        }
+            },
+            "Edit",
+        )
     }
 
     fn rewind_conversation(&mut self) -> Result<String, String> {
@@ -1060,38 +1068,30 @@ impl ConversationBackend for RuntimeBackend {
         // 活跃点集减去回退后的活跃点集。
         let before: Vec<String> = points.iter().map(|(id, _)| id.clone()).collect();
         // rewind_to 内部已落 branch 标记（D3 步骤 3），无需重复。
-        match self.journal.rewind_to(&latest) {
-            Ok(()) => {
-                self.session_error = self.journal_poisoned();
-                if self.session_error {
-                    return Err("Session error; conversation may be incomplete.".to_string());
-                }
-                self.unpersisted_response = None;
-                let after: Vec<String> = self
-                    .journal
-                    .user_branch_points()
-                    .into_iter()
-                    .map(|(id, _)| id)
-                    .collect();
-                let dropped: Vec<String> = before
-                    .iter()
-                    .filter(|id| !after.contains(id))
-                    .cloned()
-                    .collect();
-                let rollback_notice = self.pair_rollback(&dropped);
-                Ok(match rollback_notice {
-                    Some(notice) => {
-                        format!("Rewound; the last exchange stays in the session file.\n{notice}")
+        self.settle_session_mutation(
+            |session| {
+                session.journal.rewind_to(&latest).map(|()| {
+                    const REWIND_NOTICE: &str =
+                        "Rewound; the last exchange stays in the session file.";
+                    let after: Vec<String> = session
+                        .journal
+                        .user_branch_points()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let dropped: Vec<String> = before
+                        .iter()
+                        .filter(|id| !after.contains(id))
+                        .cloned()
+                        .collect();
+                    match session.rollback_notice(&dropped) {
+                        Some(notice) => format!("{REWIND_NOTICE}\n{notice}"),
+                        None => REWIND_NOTICE.to_owned(),
                     }
-                    None => "Rewound; the last exchange stays in the session file.".to_owned(),
                 })
-            }
-            Err(SessionError::StorePoisoned) => {
-                self.session_error = true;
-                Err("Session error; conversation may be incomplete.".to_string())
-            }
-            Err(error) => Err(format!("Rewind failed: {error}")),
-        }
+            },
+            "Rewind",
+        )
     }
 
     /// 导出活跃分支到 <session>.export.txt（派生文件覆盖写；design D4/D5）。
@@ -1467,39 +1467,12 @@ impl SessionJournal {
             return Err(SessionError::InvalidRecord { line: 1 });
         }
 
-        let mut messages = Vec::new();
-        let mut message_record_ids = Vec::new();
-        let mut overlays = Vec::new();
-        for (index, record) in records.iter().enumerate() {
-            if record.kind == MESSAGE_KIND {
-                messages.push(
-                    decode_message(&record.payload)
-                        .ok_or(SessionError::InvalidRecord { line: index + 1 })?,
-                );
-                message_record_ids.push(record.id.clone());
-            } else if record.kind == SUMMARY_OVERLAY_KIND {
-                let overlay = SummaryOverlay::from_payload(&record.payload)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                let mut candidate = overlays.clone();
-                candidate.push(overlay.clone());
-                apply_summary_overlays(&message_record_ids, &messages, &candidate)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                overlays.push(overlay);
-            } else if record.kind == SUMMARY_OVERLAY_REMOVE_KIND {
-                let index = record
-                    .payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|index| *index < overlays.len())
-                    .ok_or(SessionError::InvalidRecord { line: index + 1 })?;
-                let mut candidate = overlays.clone();
-                candidate.remove(index);
-                apply_summary_overlays(&message_record_ids, &messages, &candidate)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                overlays.remove(index);
-            }
-        }
+        let view = replay_records(&records)?;
+        let ReplayedView {
+            messages,
+            message_record_ids,
+            overlays,
+        } = view;
         let last_record_id = store.read_all()?.last().map(|record| record.id.clone());
         let last_user_record_id = message_record_ids
             .iter()
@@ -1534,40 +1507,12 @@ impl SessionJournal {
     /// 存储不动，只裁剪内存视图；tip 不存在报错。
     fn activate_branch(&mut self, tip: &str) -> Result<(), SessionError> {
         let path = self.store.read_path(tip)?;
-        let mut messages = Vec::new();
-        let mut message_record_ids = Vec::new();
-        let mut overlays = Vec::new();
-        for (index, record) in path.iter().enumerate() {
-            if record.kind == MESSAGE_KIND {
-                messages.push(
-                    decode_message(&record.payload)
-                        .ok_or(SessionError::InvalidRecord { line: index + 1 })?,
-                );
-                message_record_ids.push(record.id.clone());
-            } else if record.kind == SUMMARY_OVERLAY_KIND {
-                let overlay = SummaryOverlay::from_payload(&record.payload)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                let mut candidate = overlays.clone();
-                candidate.push(overlay.clone());
-                apply_summary_overlays(&message_record_ids, &messages, &candidate)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                overlays.push(overlay);
-            } else if record.kind == SUMMARY_OVERLAY_REMOVE_KIND {
-                // 与 open 全量重放同逻辑：分支视图也消费 remove，否则已删 overlay 复活。
-                let remove_index = record
-                    .payload
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|index| *index < overlays.len())
-                    .ok_or(SessionError::InvalidRecord { line: index + 1 })?;
-                let mut candidate = overlays.clone();
-                candidate.remove(remove_index);
-                apply_summary_overlays(&message_record_ids, &messages, &candidate)
-                    .map_err(|_| SessionError::InvalidRecord { line: index + 1 })?;
-                overlays.remove(remove_index);
-            }
-        }
+        let view = replay_records(&path)?;
+        let ReplayedView {
+            messages,
+            message_record_ids,
+            overlays,
+        } = view;
         self.last_record_id = Some(tip.to_owned());
         self.messages = messages;
         self.message_record_ids = message_record_ids;
@@ -2163,6 +2108,51 @@ fn encode_message(message: &Message) -> Value {
     })
 }
 
+/// 一次重放的内存视图产物（消息 + 记录 ID + overlay）。
+#[derive(Default)]
+struct ReplayedView {
+    messages: Vec<Message>,
+    message_record_ids: Vec<String>,
+    overlays: Vec<SummaryOverlay>,
+}
+
+/// 把记录序列重放为内存视图（open 全量重放与 activate_branch 祖先链重放共用）。
+/// 只消费 message / summary_overlay / summary_overlay_remove 三种 kind，其余记录
+/// 对视图不可见；错误行号按记录在传入切片中的序号 +1 计。
+fn replay_records(records: &[SessionRecord]) -> Result<ReplayedView, SessionError> {
+    let mut view = ReplayedView::default();
+    for (index, record) in records.iter().enumerate() {
+        let line = index + 1;
+        if record.kind == MESSAGE_KIND {
+            view.messages
+                .push(decode_message(&record.payload).ok_or(SessionError::InvalidRecord { line })?);
+            view.message_record_ids.push(record.id.clone());
+        } else if record.kind == SUMMARY_OVERLAY_KIND {
+            let overlay = SummaryOverlay::from_payload(&record.payload)
+                .map_err(|_| SessionError::InvalidRecord { line })?;
+            let mut candidate = view.overlays.clone();
+            candidate.push(overlay.clone());
+            apply_summary_overlays(&view.message_record_ids, &view.messages, &candidate)
+                .map_err(|_| SessionError::InvalidRecord { line })?;
+            view.overlays.push(overlay);
+        } else if record.kind == SUMMARY_OVERLAY_REMOVE_KIND {
+            let remove_index = record
+                .payload
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|index| *index < view.overlays.len())
+                .ok_or(SessionError::InvalidRecord { line })?;
+            let mut candidate = view.overlays.clone();
+            candidate.remove(remove_index);
+            apply_summary_overlays(&view.message_record_ids, &view.messages, &candidate)
+                .map_err(|_| SessionError::InvalidRecord { line })?;
+            view.overlays.remove(remove_index);
+        }
+    }
+    Ok(view)
+}
+
 fn decode_message(payload: &Value) -> Option<Message> {
     let role = match payload.get("role")?.as_str()? {
         "system" => Role::System,
@@ -2204,6 +2194,7 @@ fn decode_message(payload: &Value) -> Option<Message> {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
+    use crate::runtime::MESSAGE_KIND;
     use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -4846,7 +4837,7 @@ mod tests {
             .iter()
             .rev()
             .find(|record| {
-                record.kind == "agent.message"
+                record.kind == MESSAGE_KIND
                     && record.payload.get("role").and_then(Value::as_str) == Some("user")
             })
             .map(|record| record.id.clone())
