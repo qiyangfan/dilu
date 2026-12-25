@@ -30,10 +30,22 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: 安装 cargo-deny 与 actionlint
-        # 升级到 2025-12 版：旧钉版不识别 actionlint（Go 工具），回退 cargo-binstall 在 crates.io 找不到而失败
+      - name: 安装 cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-deny,actionlint
+          tool: cargo-deny
+      - name: 安装 actionlint
+        # install-action 不收录 actionlint（Go 工具），官方下载装发布产物并校验 SHA256
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          url="https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          expected=$(curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_checksums.txt" | grep "actionlint_${version}_linux_amd64.tar.gz" | awk '{print $1}')
+          curl -fsSL "$url" -o /tmp/actionlint.tgz
+          actual=$(sha256sum /tmp/actionlint.tgz | awk '{print $1}')
+          if [ "$expected" != "$actual" ]; then echo "checksum mismatch: expected $expected, got $actual" >&2; exit 1; fi
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          sudo mv /tmp/actionlint /usr/local/bin/actionlint
+          actionlint --version | head -1
       - name: CI 侧门禁（secrets 由 security.yml 全历史承担）
         run: make fmt lint test deny doclink tool-docs spec-check ci-lint
