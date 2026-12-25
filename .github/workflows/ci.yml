@@ -21,9 +21,11 @@ env:
 jobs:
   gate:
     name: 门禁（fmt/lint/test/deny/doclink/tool-docs/spec-check）
-    # 钉 22.04：24.04+ 默认开 AppArmor 限制非特权 userns（setgroups: Permission denied），
-    # dilu-sandbox 的 namespace 端到端测试需要无限制的 unprivileged userns（内核 5.15 含 Landlock ABI v1）
-    runs-on: ubuntu-22.04
+    # 24.04（kernel 6.8，Landlock 可用；26.04 镜像 GitHub 尚未开放标签）：
+    # Ubuntu 24.04+ 默认开 AppArmor 限制非特权 userns（setgroups: Permission denied），
+    # dilu-sandbox 的 namespace 端到端测试需要无限制的 unprivileged userns，
+    # 下方 sysctl 步骤关掉该限制（等价 22.04 的默认行为）。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -49,10 +51,12 @@ jobs:
           tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
           sudo mv /tmp/actionlint /usr/local/bin/actionlint
           actionlint --version | head -1
+      - name: 关闭 AppArmor 非特权 userns 限制（沙箱 namespace 测试需要）
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: 安装 openspec（spec-check 门禁工具）
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
-          node-version: 24
+          node-version: 26
       - name: 安装 openspec CLI
         run: npm install -g @fission-ai/openspec@2.4.2
       - name: CI 侧门禁（secrets 由 security.yml 全历史承担）
