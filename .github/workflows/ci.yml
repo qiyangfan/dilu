@@ -21,7 +21,9 @@ env:
 jobs:
   gate:
     name: 门禁（fmt/lint/test/deny/doclink/tool-docs/spec-check）
-    runs-on: ubuntu-latest
+    # 钉 22.04：24.04+ 默认开 AppArmor 限制非特权 userns（setgroups: Permission denied），
+    # dilu-sandbox 的 namespace 端到端测试需要无限制的 unprivileged userns（内核 5.15 含 Landlock ABI v1）
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
