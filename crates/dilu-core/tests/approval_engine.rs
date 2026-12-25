@@ -40,6 +40,28 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// 外部改写 approvals.json 且确保 mtime 前进：热加载靠 mtime 比对，测试里
+/// persist 与外部写入可能落在同一时钟刻度（CI ext4 粒度可达毫秒级），同刻度
+/// 写入会让 refresh_from_disk 误判「无变化」。循环重写直到 mtime 真的不同
+/// （有界重试，防文件系统时钟不前进时死循环）。
+fn write_external_ensuring_mtime_change(dir: &Path, text: &str) {
+    let cache = dir.join(".dilu/approvals.json");
+    let before = std::fs::symlink_metadata(&cache)
+        .and_then(|m| m.modified())
+        .expect("stat cache before external write");
+    for _ in 0..200 {
+        std::fs::write(&cache, text).expect("external write");
+        let now = std::fs::symlink_metadata(&cache)
+            .and_then(|m| m.modified())
+            .expect("stat cache after external write");
+        if now != before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("filesystem mtime did not advance after 200 attempts");
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// 记录调用并返回固定裁决的拦截器（测试替身）。
@@ -810,11 +832,7 @@ fn red_external_cache_clear_takes_effect_without_restart() {
     assert_eq!(gateway.prompts(), 0, "precondition: cache hit");
 
     // 外部清空（用户手编文件）。
-    std::fs::write(
-        dir.join(".dilu/approvals.json"),
-        r#"{"version":1,"entries":[]}"#,
-    )
-    .expect("external clear");
+    write_external_ensuring_mtime_change(&dir, r#"{"version":1,"entries":[]}"#);
 
     assert!(
         context
@@ -1020,11 +1038,7 @@ fn red_external_change_emits_reloaded_audit_event() {
         .with_gateway(gateway.clone());
 
     // 外部清空后下一次 decide：既要重问，也要发 reloaded 审计。
-    std::fs::write(
-        dir.join(".dilu/approvals.json"),
-        r#"{"version":1,"entries":[]}"#,
-    )
-    .expect("external clear");
+    write_external_ensuring_mtime_change(&dir, r#"{"version":1,"entries":[]}"#);
     assert!(
         context
             .read_authorized(&command_action("cargo test"))
