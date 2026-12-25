@@ -357,12 +357,22 @@ Write a memory topic file topics/<name>.md (existing file backed up as <name>.md
 
 ### read_file
 
-Read a UTF-8 file in the selected workspace and return line hashes for safe edits.
+Read a UTF-8 file in the selected workspace and return line hashes for safe edits. Large files are returned as a window of lines; follow next_offset to page through the rest.
 
 ```json
 {
   "additionalProperties": false,
   "properties": {
+    "limit": {
+      "description": "Max lines to return (default 2000)",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "offset": {
+      "description": "1-based start line (default 1)",
+      "minimum": 1,
+      "type": "integer"
+    },
     "path": {
       "description": "Workspace-relative file path",
       "type": "string"

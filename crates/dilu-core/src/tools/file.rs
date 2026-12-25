@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,6 +39,12 @@ pub(crate) struct FileTouchPrior {
 /// 快照字节上限：超过则只记 oversize，不截断不落大缓冲。
 pub(crate) const FILE_TOUCH_SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 
+/// read_file 单次返回的默认窗口行数（paginated-read-file）。
+pub const READ_WINDOW_LINES: u64 = 2_000;
+
+/// read_file 单行字符预算：超长行截断并给 null 锚点，保证调用永不失败。
+pub const READ_LINE_CHAR_BUDGET: usize = 100_000;
+
 pub struct ReadFileTool;
 
 impl NativePlugin for ReadFileTool {
@@ -63,11 +69,15 @@ impl Tool for ReadFileTool {
         ToolDefinition {
             name: self.name().to_owned(),
             description:
-                "Read a UTF-8 file in the selected workspace and return line hashes for safe edits."
+                "Read a UTF-8 file in the selected workspace and return line hashes for safe edits. Large files are returned as a window of lines; follow next_offset to page through the rest."
                     .to_owned(),
             input_schema: json!({
                 "type": "object",
-                "properties": {"path": {"type": "string", "description": "Workspace-relative file path"}},
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative file path"},
+                    "offset": {"type": "integer", "minimum": 1, "description": "1-based start line (default 1)"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Max lines to return (default 2000)"}
+                },
                 "required": ["path"],
                 "additionalProperties": false
             }),
@@ -109,10 +119,13 @@ impl Tool for ReadFileTool {
             if is_credential_like_path(&path) {
                 context.emit_credential_denial(&action);
             }
-            let content = read_file(context.workspace(), &path)?;
+            let window = pagination_window(input)?;
+            let read = read_file_window(context.workspace(), &path, window)?;
             Ok(json!({
-                "content": content,
-                "line_anchors": line_anchors(&content)
+                "content": read.content,
+                "line_anchors": read.anchors,
+                "total_lines": read.total_lines,
+                "next_offset": read.next_offset,
             }))
         })
     }
@@ -377,19 +390,106 @@ fn read_file(workspace: &Dir, path: &Path) -> Result<String, ToolError> {
     Ok(content)
 }
 
-fn line_anchors(content: &str) -> Value {
-    json!(
-        content
-            .split('\n')
-            .enumerate()
-            .map(|(index, line)| {
-                json!({
-                    "line": index + 1,
-                    "sha256": hash_line(line)
-                })
-            })
-            .collect::<Vec<_>>()
-    )
+/// read_file 分页窗口参数（paginated-read-file D4）：fail closed，非法即拒。
+fn pagination_window(input: &Value) -> Result<(u64, u64), ToolError> {
+    let invalid = |detail: String| {
+        ToolError::new(ToolErrorKind::InvalidInput)
+            .with_message(format!("invalid pagination: {detail}"))
+    };
+    let parse = |field: &str| -> Result<u64, ToolError> {
+        match input.get(field) {
+            None | Some(Value::Null) => Ok(if field == "offset" {
+                1
+            } else {
+                READ_WINDOW_LINES
+            }),
+            Some(value) => value
+                .as_u64()
+                .filter(|number| *number >= 1)
+                .ok_or_else(|| invalid(format!("{field} must be an integer >= 1, got {value}"))),
+        }
+    };
+    let offset = parse("offset")?;
+    let limit = parse("limit")?;
+    Ok((offset, limit))
+}
+
+/// 一次分页读取的结果：窗口文本 + 全文件行号锚点 + 游标。
+struct WindowedRead {
+    content: String,
+    anchors: Value,
+    total_lines: u64,
+    /// 已到文件尾时为 None。
+    next_offset: Option<u64>,
+}
+
+/// 逐行流式扫窗口（paginated-read-file D2）：内存 O(窗口)，任意大文件不整体失败。
+/// 超长行截断并给 null 锚点（D3/D4：读取永不失败优先于内容完整）。
+fn read_file_window(
+    workspace: &Dir,
+    path: &Path,
+    (offset, limit): (u64, u64),
+) -> Result<WindowedRead, ToolError> {
+    if is_credential_like_path(path) {
+        return Err(
+            ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                "credential-like file is not readable: {}",
+                path.display()
+            )),
+        );
+    }
+    let file = workspace
+        .open(path)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+    let mut reader = std::io::BufReader::new(file);
+
+    let mut content = String::new();
+    let mut anchors = Vec::new();
+    let mut total_lines: u64 = 0;
+    let mut emitted: u64 = 0;
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        let bytes = reader
+            .read_line(&mut raw)
+            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        if bytes == 0 {
+            break;
+        }
+        let line = raw.strip_suffix('\n').unwrap_or(&raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        total_lines += 1;
+        let number = total_lines;
+        if number < offset || emitted >= limit {
+            continue;
+        }
+        emitted += 1;
+        if line.chars().count() > READ_LINE_CHAR_BUDGET {
+            let truncated: String = line.chars().take(READ_LINE_CHAR_BUDGET).collect();
+            content.push_str(&truncated);
+            content.push_str("… [line truncated]\n");
+            anchors.push(Value::Null);
+        } else {
+            content.push_str(line);
+            content.push('\n');
+            anchors.push(json!({"line": number, "sha256": hash_line(line)}));
+        }
+    }
+    // 去掉末尾多余的换行：窗口为空时 content 保持空串。
+    if content.ends_with('\n') {
+        content.pop();
+    }
+    let next_offset = if offset + emitted <= total_lines && emitted > 0 {
+        Some(offset + emitted)
+    } else {
+        None
+    };
+    Ok(WindowedRead {
+        content,
+        anchors: Value::Array(anchors),
+        total_lines,
+        next_offset,
+    })
 }
 
 fn hash_line(line: &str) -> String {
@@ -1990,5 +2090,233 @@ mod recycle_bin {
         assert!(!workspace_path.join("note.txt").exists());
         assert!(trash_root(&workspace_path).join(&entry).exists());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_pagination {
+    #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))] // 测试代码 crate 内放行（项目规范）
+
+    //! read_file 分页读取红测试（paginated-read-file）：大文件永不因大小直接失败，
+    //! 行窗口 + 游标语义见 change spec。先红（现在无分页实现）后绿。
+
+    use super::tests::{TempDirectory, setup};
+    use super::*;
+    use crate::tools::{AuthorizationDecision, ToolAuthorizer};
+    use std::sync::Arc;
+
+    struct AllowAll;
+    impl ToolAuthorizer for AllowAll {
+        fn authorize(&self, _: &ToolAction) -> AuthorizationDecision {
+            AuthorizationDecision::Allowed
+        }
+        fn tier(&self) -> crate::tools::PermissionTier {
+            crate::tools::PermissionTier::WorkspaceWrite
+        }
+    }
+
+    fn write_lines(path: &Path, count: usize) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for index in 1..=count {
+            let _ = writeln!(body, "line-{index}");
+        }
+        std::fs::write(path, body)
+    }
+
+    /// 1.1 超限文件返回首窗 + 游标而非报错。
+    #[test]
+    fn oversized_file_returns_window_with_cursor() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        write_lines(
+            &workspace_path.join("big.txt"),
+            crate::tools::file::READ_WINDOW_LINES as usize + 50,
+        )?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(&json!({"path": "big.txt"}), &context)?;
+        assert_eq!(
+            result["next_offset"].as_u64(),
+            Some(crate::tools::file::READ_WINDOW_LINES + 1)
+        );
+        let total = result["total_lines"].as_u64().expect("total_lines");
+        assert_eq!(total, crate::tools::file::READ_WINDOW_LINES + 50);
+        let content = result["content"].as_str().expect("content");
+        assert_eq!(
+            content.lines().count(),
+            crate::tools::file::READ_WINDOW_LINES as usize
+        );
+        assert!(
+            content.starts_with("line-1\n"),
+            "first window starts at line 1"
+        );
+        Ok(())
+    }
+
+    /// 1.2 顺序翻页覆盖全文件：拼接结果与原文行序一致、无重无漏。
+    #[test]
+    fn sequential_windows_cover_whole_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        let total = 37;
+        write_lines(&workspace_path.join("mid.txt"), total)?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let mut collected = Vec::new();
+        let mut offset = 1_u64;
+        loop {
+            let result = ReadFileTool.execute(
+                &json!({"path": "mid.txt", "offset": offset, "limit": 10}),
+                &context,
+            )?;
+            let content = result["content"].as_str().expect("content").to_owned();
+            collected.extend(content.lines().map(str::to_owned));
+            match result["next_offset"].as_u64() {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let expected: Vec<String> = (1..=total).map(|index| format!("line-{index}")).collect();
+        assert_eq!(collected, expected);
+        Ok(())
+    }
+
+    /// 1.3 尾窗：offset=total-9 恰好最后 10 行。
+    #[test]
+    fn tail_window_returns_last_lines() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        write_lines(&workspace_path.join("tail.txt"), 1000)?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(
+            &json!({"path": "tail.txt", "offset": 991, "limit": 10}),
+            &context,
+        )?;
+        let content = result["content"].as_str().expect("content");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.first().copied(), Some("line-991"));
+        assert_eq!(lines.last().copied(), Some("line-1000"));
+        assert!(result["next_offset"].is_null());
+        Ok(())
+    }
+
+    /// 1.4 offset 越界自愈：空 content + 真实 total_lines + null 游标。
+    #[test]
+    fn offset_beyond_end_self_heals() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        write_lines(&workspace_path.join("small.txt"), 5)?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(
+            &json!({"path": "small.txt", "offset": 99, "limit": 10}),
+            &context,
+        )?;
+        assert_eq!(result["content"].as_str(), Some(""));
+        assert_eq!(result["total_lines"].as_u64(), Some(5));
+        assert!(result["next_offset"].is_null());
+        Ok(())
+    }
+
+    /// 1.5 非法参数拒绝：0、负数、浮点、字符串。
+    #[test]
+    fn invalid_pagination_input_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        write_lines(&workspace_path.join("x.txt"), 3)?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        for bad in [
+            json!({"path": "x.txt", "offset": 0}),
+            json!({"path": "x.txt", "offset": -1}),
+            json!({"path": "x.txt", "limit": 0}),
+            json!({"path": "x.txt", "limit": 1.5}),
+            json!({"path": "x.txt", "offset": "1"}),
+        ] {
+            let result = ReadFileTool.execute(&bad, &context);
+            assert!(
+                matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+                "must reject {bad}"
+            );
+        }
+        Ok(())
+    }
+
+    /// 1.6 超长单行截断不失败：标记 + null 锚点。
+    #[test]
+    fn overlong_line_truncates_without_failing() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        let long_line = "x".repeat(crate::tools::file::READ_LINE_CHAR_BUDGET + 100);
+        std::fs::write(
+            workspace_path.join("longline.txt"),
+            format!("first\n{long_line}\nthird\n"),
+        )?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(&json!({"path": "longline.txt"}), &context)?;
+        let content = result["content"].as_str().expect("content");
+        assert!(
+            content.contains("[line truncated]"),
+            "marker present: {content}"
+        );
+        let anchors = result["line_anchors"].as_array().expect("anchors");
+        assert!(
+            anchors[1].is_null(),
+            "truncated line anchor must be null: {anchors:?}"
+        );
+        assert!(!anchors[0].is_null());
+        Ok(())
+    }
+
+    /// 1.7 分页不绕过守护：凭据路径带窗口参数仍拒。
+    #[test]
+    fn pagination_does_not_bypass_guards() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join(".env"), "SECRET=1")?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result =
+            ReadFileTool.execute(&json!({"path": ".env", "offset": 1, "limit": 1}), &context);
+        assert!(matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput));
+        Ok(())
+    }
+
+    /// 1.8 锚点对齐全文件行号：读窗后编辑窗内行成功、哈希不匹配报 StaleAnchor。
+    #[test]
+    fn window_anchors_align_with_whole_file_line_numbers() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        write_lines(&workspace_path.join("edit.txt"), 30)?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let read = ReadFileTool.execute(
+            &json!({"path": "edit.txt", "offset": 20, "limit": 5}),
+            &context,
+        )?;
+        let anchors = read["line_anchors"].as_array().expect("anchors");
+        // 窗口第一行是全文件第 20 行，锚点 line 值必须是 20（而非窗口内相对 1）。
+        assert_eq!(anchors[0]["line"].as_u64(), Some(20));
+        let hash = anchors[0]["sha256"].as_str().expect("sha").to_owned();
+
+        let edit = EditFileTool.execute(
+            &json!({"path": "edit.txt", "line": 20, "sha256": hash, "replacement": "line-20-edited"}),
+            &context,
+        )?;
+        assert!(
+            edit.is_object(),
+            "edit with window anchor must succeed: {edit}"
+        );
+
+        // 篡改哈希仍 StaleAnchor。
+        let stale = EditFileTool.execute(
+            &json!({"path": "edit.txt", "line": 21, "sha256": "deadbeef", "replacement": "x"}),
+            &context,
+        );
+        assert!(matches!(stale, Err(ref error) if error.kind == ToolErrorKind::StaleAnchor));
+        Ok(())
+    }
+
+    // 让导入的 TempDirectory 不报未使用（setup 已包含它）。
+    #[allow(dead_code)]
+    fn _keep(temp: &TempDirectory) -> &Path {
+        &temp.0
     }
 }
