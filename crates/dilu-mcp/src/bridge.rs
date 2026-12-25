@@ -120,6 +120,7 @@ impl Tool for McpBridge {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // 测试代码 crate 内放行（项目规范）
 mod tests {
     use serde_json::json;
 

@@ -288,4 +288,5 @@ use rmcp::model::CallToolRequestParams;
 use rmcp::transport::{TokioChildProcess, child_process::process_wrap::tokio::CommandWrap};
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // 测试代码 crate 内放行（项目规范）
 mod tests;
