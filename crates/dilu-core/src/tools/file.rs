@@ -73,7 +73,13 @@ impl Tool for ReadFileTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input_path(input)
+            .ok()
+            .map(|path| ToolAction::ReadFile { path })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
         let action = ToolAction::ReadFile { path: path.clone() };
 
@@ -147,7 +153,13 @@ impl Tool for WriteFileTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input_path(input)
+            .ok()
+            .map(|path| ToolAction::WriteFile { path })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
         reject_reserved_memory_path(&path)?;
         let content = input
@@ -202,7 +214,13 @@ impl Tool for EditFileTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input_path(input)
+            .ok()
+            .map(|path| ToolAction::EditFile { path })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
         reject_reserved_memory_path(&path)?;
         let line = input
@@ -702,7 +720,13 @@ impl Tool for DeleteFileTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input_path(input)
+            .ok()
+            .map(|path| ToolAction::DeleteFile { path })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
         let action = ToolAction::DeleteFile { path: path.clone() };
 
@@ -840,7 +864,17 @@ impl Tool for RestoreFileTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        let entry = input.get("entry").and_then(Value::as_str)?;
+        if entry.is_empty() {
+            return None;
+        }
+        Some(ToolAction::RestoreFile {
+            entry: entry.to_owned(),
+        })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let entry = input
             .get("entry")
             .and_then(Value::as_str)
@@ -932,7 +966,10 @@ impl Tool for RestoreFileTool {
 mod tests {
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use serde_json::json;
 
@@ -941,7 +978,6 @@ mod tests {
         AuthorizationDecision, EditFileTool, ReadFileTool, Tool, ToolAction, ToolAuthorizer,
         ToolContext, ToolError, ToolErrorKind, WriteFileTool,
     };
-    use std::sync::Arc;
 
     pub(super) struct TempDirectory(pub(super) PathBuf);
 
@@ -968,6 +1004,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl ToolAuthorizer for AllowAll {
@@ -991,8 +1028,8 @@ mod tests {
     fn generic_write_and_edit_reject_reserved_memory_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         for path in [
             ".dilu/memory/MEMORY.md",
@@ -1037,20 +1074,18 @@ mod tests {
     fn reads_file_inside_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::write(workspace_path.join("note.txt"), "hello")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = ReadFileTool.execute(&json!({"path": "note.txt"}), &context)?;
 
+        assert_eq!(result["content"], json!("hello"));
         assert_eq!(
-            result,
-            json!({
-                "content": "hello",
-                "line_anchors": [{
-                    "line": 1,
-                    "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-                }]
-            })
+            result["line_anchors"],
+            json!([{
+                "line": 1,
+                "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            }])
         );
         Ok(())
     }
@@ -1061,8 +1096,8 @@ mod tests {
         let (_temp, workspace_path, _) = setup()?;
         let file_path = workspace_path.join("note.txt");
         std::fs::write(&file_path, "alpha\r\nbeta\n")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let read = ReadFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let hash = read["line_anchors"][1]["sha256"]
             .as_str()
@@ -1088,8 +1123,8 @@ mod tests {
         let (_temp, workspace_path, _) = setup()?;
         let file_path = workspace_path.join("note.txt");
         std::fs::write(&file_path, "alpha\nbeta\n")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let read = ReadFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let hash = read["line_anchors"][1]["sha256"]
             .as_str()
@@ -1117,8 +1152,8 @@ mod tests {
     #[test]
     fn writes_file_inside_workspace() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result =
             WriteFileTool.execute(&json!({"path": "note.txt", "content": "updated"}), &context)?;
@@ -1136,8 +1171,8 @@ mod tests {
         let (_temp, workspace_path, outside_path) = setup()?;
         let outside_file = outside_path.join("secret.txt");
         std::fs::write(&outside_file, "secret")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let absolute_path = outside_file.to_string_lossy().into_owned();
 
         for path in ["../outside/secret.txt", absolute_path.as_str()] {
@@ -1157,8 +1192,8 @@ mod tests {
         let (_temp, workspace_path, outside_path) = setup()?;
         let outside_file = outside_path.join("secret.txt");
         std::fs::write(&outside_file, "secret")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let absolute_path = outside_file.to_string_lossy().into_owned();
 
         for path in ["../outside/secret.txt", absolute_path.as_str()] {
@@ -1182,8 +1217,8 @@ mod tests {
         let outside_file = outside_path.join("secret.txt");
         std::fs::write(&outside_file, "secret")?;
         std::os::unix::fs::symlink(&outside_path, workspace_path.join("outside-link"))?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = ReadFileTool.execute(&json!({"path": "outside-link/secret.txt"}), &context);
         assert!(matches!(
@@ -1203,10 +1238,10 @@ mod tests {
         Ok(())
     }
 
-    fn validated_context<'a>(workspace_path: &'a Path) -> Result<ToolContext<'a>, ToolError> {
+    fn validated_context(workspace_path: &Path) -> Result<ToolContext, ToolError> {
         static ALLOW: AllowAll = AllowAll;
         let validator = Arc::new(SyntaxValidator::new());
-        ToolContext::with_syntax_validator(workspace_path, &ALLOW, validator)
+        ToolContext::with_syntax_validator(workspace_path, Arc::new(ALLOW.clone()), validator)
     }
 
     #[test]
@@ -1281,8 +1316,8 @@ mod tests {
     #[test]
     fn write_without_validator_keeps_old_behavior() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = WriteFileTool.execute(
             &json!({"path": "lib.rs", "content": "fn broken() { let x = ; }\n"}),
@@ -1302,8 +1337,8 @@ mod tests {
             workspace_path.join(".dilu").join("trust.json"),
             "{\"baseline\":{}}",
         )?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let result = ReadFileTool.execute(&json!({"path": ".dilu/trust.json"}), &context);
         let err = result.expect_err("read policy must deny .dilu reserved zone");
         assert!(err.to_string().contains("denied by read policy"), "{err}");
@@ -1336,8 +1371,8 @@ mod tests {
         std::fs::write(workspace_path.join("vendor-secret/key.txt"), "secret")?;
         std::os::unix::fs::symlink(".dilu", workspace_path.join("state-link"))?;
         std::os::unix::fs::symlink("vendor-secret", workspace_path.join("vendor-link"))?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let read = ReadFileTool.execute(&json!({"path": "state-link/trust.json"}), &context);
         assert!(read.is_err(), "symlink alias into .dilu must be denied");
@@ -1367,8 +1402,8 @@ mod tests {
         )?;
         std::fs::create_dir_all(workspace_path.join("vendor-secret"))?;
         std::fs::write(workspace_path.join("vendor-secret").join("key.txt"), "x")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let result = ReadFileTool.execute(&json!({"path": "vendor-secret/key.txt"}), &context);
         let err = result.expect_err("additional_denied glob must deny the read");
         assert!(err.to_string().contains("denied by read policy"), "{err}");
@@ -1384,8 +1419,8 @@ mod tests {
             "{oops",
         )?;
         std::fs::write(workspace_path.join("a.txt"), "v")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context);
         let err = result.expect_err("corrupted policy must deny all generic reads");
         assert!(err.to_string().contains("read-policy.json"), "{err}");
@@ -1401,15 +1436,15 @@ mod tests {
         let policy_path = workspace_path.join(".dilu").join("read-policy.json");
         std::fs::write(&policy_path, "{oops")?;
         std::fs::write(workspace_path.join("a.txt"), "v")?;
-        let authorizer = AllowAll;
+        let authorizer = Arc::new(AllowAll);
         {
-            let context = ToolContext::new(&workspace_path, &authorizer)?;
+            let context = ToolContext::new(&workspace_path, authorizer.clone())?;
             let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context);
             assert!(result.is_err(), "corrupted policy denies reads");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&policy_path, r#"{"additional_denied": []}"#)?;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let result = ReadFileTool.execute(&json!({"path": "a.txt"}), &context)?;
         assert_eq!(result["content"], json!("v"));
         Ok(())
@@ -1423,7 +1458,7 @@ mod tests {
         std::fs::create_dir_all(workspace_path.join(".dilu"))?;
         std::fs::write(workspace_path.join(".dilu").join("trust.json"), "{}")?;
         let (context, rows) =
-            crate::tools::file::recycle_bin::bin_context(&workspace_path, &AllowAll)?;
+            crate::tools::file::recycle_bin::bin_context(&workspace_path, Arc::new(AllowAll))?;
         let result = ReadFileTool.execute(&json!({"path": ".dilu/trust.json"}), &context);
         assert!(result.is_err());
         assert!(
@@ -1458,8 +1493,8 @@ mod tests {
                 .join("n.md"),
             "note\n",
         )?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let index =
             crate::memory::MemoryReadTool.execute(&json!({"path": "MEMORY.md"}), &context)?;
         assert_eq!(index["content"], json!("- [n](topics/n.md)\n"));
@@ -1475,8 +1510,8 @@ mod tests {
     fn read_file_rejects_env_file() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::write(workspace_path.join(".env"), "API_KEY=super-secret")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = ReadFileTool.execute(&json!({"path": ".env"}), &context);
         assert!(
@@ -1520,6 +1555,7 @@ mod recycle_bin {
         }
     }
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl crate::tools::ToolAuthorizer for AllowAll {
@@ -1531,10 +1567,10 @@ mod recycle_bin {
     type DecisionLog = Vec<(String, String, String)>;
     type SharedLog = Arc<Mutex<DecisionLog>>;
 
-    pub(super) fn bin_context<'a>(
-        workspace_path: &'a Path,
-        authorizer: &'a dyn crate::tools::ToolAuthorizer,
-    ) -> std::io::Result<(ToolContext<'a>, SharedLog)> {
+    pub(super) fn bin_context(
+        workspace_path: &Path,
+        authorizer: Arc<dyn crate::tools::ToolAuthorizer>,
+    ) -> std::io::Result<(ToolContext, SharedLog)> {
         let mut bus = EventBus::new();
         let rows = Arc::new(Mutex::new(Vec::new()));
         bus.subscribe(Box::new(DecisionRows(rows.clone())));
@@ -1573,8 +1609,8 @@ mod recycle_bin {
         std::fs::create_dir_all(workspace_path.join(".dilu/trash/collision"))?;
         let sentinel = workspace_path.join(".dilu/trash/collision/manifest.json");
         std::fs::write(&sentinel, "original manifest")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let trash = context.workspace().open_dir(".dilu/trash")?;
 
         assert!(!reserve_entry_dir(&trash, "collision")?);
@@ -1588,7 +1624,7 @@ mod recycle_bin {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::create_dir_all(workspace_path.join("src"))?;
         std::fs::write(workspace_path.join("src").join("gone.rs"), "fn old() {}\n")?;
-        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
 
         let result = DeleteFileTool.execute(&json!({"path": "src/gone.rs"}), &context)?;
         assert!(
@@ -1636,7 +1672,7 @@ mod recycle_bin {
         std::fs::write(workspace_path.join("plain.txt"), "p")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink("plain.txt", workspace_path.join("a-link"))?;
-        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
 
         let attempts = [
             json!({"path": ".env"}),
@@ -1708,7 +1744,7 @@ mod recycle_bin {
         )?;
         std::fs::write(workspace_path.join(".dilu").join("trust.json"), "{}")?;
         std::fs::write(workspace_path.join("plain.txt"), "p")?;
-        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, _rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
 
         let attempts = [
             json!({"path": ".DILU/memory/MEMORY.md"}),
@@ -1750,7 +1786,7 @@ mod recycle_bin {
         std::fs::create_dir_all(workspace_path.join(".dilu"))?;
         std::fs::write(workspace_path.join(".dilu/trust.json"), "{}")?;
         std::os::unix::fs::symlink(".dilu", workspace_path.join("state-link"))?;
-        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, _rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
 
         let result = DeleteFileTool.execute(&json!({"path": "state-link/trust.json"}), &context);
         assert!(
@@ -1769,7 +1805,7 @@ mod recycle_bin {
     fn restore_returns_entry_to_original_path() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::write(workspace_path.join("note.txt"), "keep me\n")?;
-        let (context, rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
         let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let entry_id = deleted["entry_id"]
             .as_str()
@@ -1807,7 +1843,7 @@ mod recycle_bin {
     -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::write(workspace_path.join("note.txt"), "saved")?;
-        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, _rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
         let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let entry_id = deleted["entry_id"]
             .as_str()
@@ -1837,7 +1873,7 @@ mod recycle_bin {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::create_dir_all(workspace_path.join("a"))?;
         std::fs::write(workspace_path.join("note.txt"), "saved")?;
-        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, _rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
         let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let entry_id = deleted["entry_id"]
             .as_str()
@@ -1867,7 +1903,7 @@ mod recycle_bin {
     fn restore_refuses_when_original_path_taken() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
         std::fs::write(workspace_path.join("note.txt"), "v1")?;
-        let (context, _rows) = bin_context(&workspace_path, &AllowAll)?;
+        let (context, _rows) = bin_context(&workspace_path, Arc::new(AllowAll))?;
         let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &context)?;
         let entry_id = deleted["entry_id"]
             .as_str()
@@ -1899,8 +1935,8 @@ mod recycle_bin {
             workspace_path.join(".dilu/trash/entry/manifest.json"),
             vec![b'x'; 64 * 1024],
         )?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let trash = context.workspace().open_dir(".dilu/trash")?;
         let result = read_to_string_cap(&trash, Path::new("entry/manifest.json"));
         assert!(
@@ -1917,8 +1953,8 @@ mod recycle_bin {
         use crate::tools::{ApplicationAuthorizer, PermissionTier};
         let read = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
         let write = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let read_context = ToolContext::new(&workspace_path, &read)?;
-        let write_context = ToolContext::new(&workspace_path, &write)?;
+        let read_context = ToolContext::new(&workspace_path, Arc::new(read))?;
+        let write_context = ToolContext::new(&workspace_path, Arc::new(write))?;
 
         let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &read_context);
         assert!(matches!(
@@ -1938,7 +1974,7 @@ mod recycle_bin {
         // 写档也不得恢复（review recycle-bin-delete P2：补齐 spec 的另一半）。
         let entry = {
             let full = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-            let full_context = ToolContext::new(&workspace_path, &full)?;
+            let full_context = ToolContext::new(&workspace_path, Arc::new(full))?;
             let deleted = DeleteFileTool.execute(&json!({"path": "note.txt"}), &full_context)?;
             deleted["entry_id"]
                 .as_str()

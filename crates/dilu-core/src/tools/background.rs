@@ -208,7 +208,7 @@ impl Tool for BackgroundStatusTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let table = context
             .background_tasks()
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;

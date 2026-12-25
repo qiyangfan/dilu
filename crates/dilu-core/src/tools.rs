@@ -185,10 +185,12 @@ pub struct ApprovalSeam {
     pub gateway: Option<Arc<dyn ApprovalGateway>>,
 }
 
-pub struct ToolContext<'a> {
+pub struct ToolContext {
     workspace: Dir,
     workspace_path: PathBuf,
-    authorizer: &'a dyn ToolAuthorizer,
+    /// Arc 而非借用：工具上下文要跨线程重建（后台委托），且测试不再需要
+    /// Box::leak 撑生命周期（评审 P1：进程生命周期内逐次泄漏）。
+    authorizer: Arc<dyn ToolAuthorizer>,
     background_tasks: Option<BackgroundTaskTable>,
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<SyntaxValidator>>,
@@ -225,16 +227,15 @@ pub struct ToolContext<'a> {
     file_touch_prior: std::sync::Mutex<Option<crate::tools::file::FileTouchPrior>>,
 }
 
-impl<'a> ToolContext<'a> {
+impl ToolContext {
     /// 分步构造入口：先 build，再按需 with_*，最后 finish 落地工作区。
     /// 统一三种接入（后台表 / 上下文控制）的构造路径，避免 2^N 个组合构造函数。
     pub fn build(
-        workspace_path: impl AsRef<Path> + 'a,
-        authorizer: &'a dyn ToolAuthorizer,
-    ) -> ToolContextBuilder<'a> {
-        let workspace_path = workspace_path.as_ref().to_path_buf();
+        workspace_path: impl AsRef<Path>,
+        authorizer: Arc<dyn ToolAuthorizer>,
+    ) -> ToolContextBuilder {
         ToolContextBuilder {
-            workspace_path: Box::new(move || workspace_path),
+            workspace_path: workspace_path.as_ref().to_path_buf(),
             authorizer,
             background_tasks: None,
             context_control: None,
@@ -254,7 +255,7 @@ impl<'a> ToolContext<'a> {
 
     pub fn new(
         workspace_path: impl AsRef<Path>,
-        authorizer: &'a dyn ToolAuthorizer,
+        authorizer: Arc<dyn ToolAuthorizer>,
     ) -> Result<Self, ToolError> {
         let workspace_path =
             std::fs::canonicalize(workspace_path).map_err(|_| ToolError::new(ToolErrorKind::Io))?;
@@ -286,7 +287,7 @@ impl<'a> ToolContext<'a> {
     /// 接入后台任务表；未接入时 bash 超时返回类型化错误而非转后台。
     pub fn with_background_tasks(
         workspace_path: impl AsRef<Path>,
-        authorizer: &'a dyn ToolAuthorizer,
+        authorizer: Arc<dyn ToolAuthorizer>,
         background_tasks: BackgroundTaskTable,
     ) -> Result<Self, ToolError> {
         let workspace_path =
@@ -319,7 +320,7 @@ impl<'a> ToolContext<'a> {
     /// 接入上下文控制句柄；未接入时四个 context_* 工具返回类型化错误。
     pub fn with_context_control(
         workspace_path: impl AsRef<Path>,
-        authorizer: &'a dyn ToolAuthorizer,
+        authorizer: Arc<dyn ToolAuthorizer>,
         context_control: Arc<ContextControl>,
     ) -> Result<Self, ToolError> {
         let workspace_path =
@@ -352,7 +353,7 @@ impl<'a> ToolContext<'a> {
     /// 接入语法校验器；未接入时写路径工具跳过校验（旧行为）。
     pub fn with_syntax_validator(
         workspace_path: impl AsRef<Path>,
-        authorizer: &'a dyn ToolAuthorizer,
+        authorizer: Arc<dyn ToolAuthorizer>,
         syntax_validator: Arc<SyntaxValidator>,
     ) -> Result<Self, ToolError> {
         let workspace_path =
@@ -457,9 +458,9 @@ impl<'a> ToolContext<'a> {
 }
 
 /// ToolContext 分步构造器：字段收集完成后由 finish 统一打开工作区。
-pub struct ToolContextBuilder<'a> {
-    workspace_path: Box<dyn std::ops::FnOnce() -> PathBuf + 'a>,
-    authorizer: &'a dyn ToolAuthorizer,
+pub struct ToolContextBuilder {
+    workspace_path: PathBuf,
+    authorizer: Arc<dyn ToolAuthorizer>,
     background_tasks: Option<BackgroundTaskTable>,
     context_control: Option<Arc<ContextControl>>,
     syntax_validator: Option<Arc<SyntaxValidator>>,
@@ -479,11 +480,38 @@ pub struct ToolContextBuilder<'a> {
     project_instructions: Option<String>,
 }
 
-impl<'a> ToolContext<'a> {
-    pub fn workspace(&self) -> &Dir {
-        &self.workspace
+impl ToolContextBuilder {
+    pub fn finish(self) -> Result<ToolContext, ToolError> {
+        let workspace_path = self.workspace_path;
+        let workspace_path = std::fs::canonicalize(&workspace_path)
+            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
+            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        Ok(ToolContext {
+            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
+            workspace,
+            workspace_path,
+            authorizer: self.authorizer,
+            background_tasks: self.background_tasks,
+            context_control: self.context_control,
+            syntax_validator: self.syntax_validator,
+            symbol_enhancer: self.symbol_enhancer,
+            sandbox: self.sandbox,
+            delegation_depth: self.delegation_depth,
+            event_bus: self.event_bus,
+            approval: self.approval,
+            approval_gateway: self.approval_gateway,
+            task_budget: self.task_budget,
+            context_token_limit: self.context_token_limit,
+            project_instructions: self.project_instructions,
+            delegation_notes: std::sync::Mutex::new(Vec::new()),
+            file_touch_capture: self.file_touch_capture,
+            file_touch_prior: std::sync::Mutex::new(None),
+        })
     }
+}
 
+impl ToolContext {
     /// 父任务预算读取（built-in-subagent-roles 1.4）：子代理 fork 用。
     pub fn task_budget(&self) -> Option<Arc<crate::agent::TaskBudget>> {
         self.task_budget.clone()
@@ -504,6 +532,12 @@ impl<'a> ToolContext<'a> {
         self.event_bus = bus;
         self
     }
+}
+
+impl ToolContext {
+    pub fn workspace(&self) -> &Dir {
+        &self.workspace
+    }
 
     pub fn workspace_path(&self) -> &Path {
         &self.workspace_path
@@ -515,9 +549,9 @@ impl<'a> ToolContext<'a> {
         operation: impl FnOnce() -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
         self.emit_decision(action);
-        authorize(self.authorizer, action)?;
+        authorize(self.authorizer.as_ref(), action)?;
         self.enforce_approval(action)?;
-        with_authorization(self.authorizer, action, || {
+        with_authorization(self.authorizer.as_ref(), action, || {
             self.capture_file_touch_prior(action);
             operation()
         })
@@ -593,13 +627,17 @@ impl<'a> ToolContext<'a> {
     }
 
     pub(crate) fn take_file_touch_prior(&self) -> Option<crate::tools::file::FileTouchPrior> {
-        self.file_touch_prior.lock().ok()?.take()
+        // 锁中毒透传而非静默丢：静默 None 会让回滚把中间态当新建误删进回收站。
+        self.file_touch_prior
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// 只读授权：状态查询类动作走这里。
     pub fn read_authorized(&self, action: &ToolAction) -> Result<(), ToolError> {
         self.emit_decision(action);
-        authorize(self.authorizer, action)?;
+        authorize(self.authorizer.as_ref(), action)?;
         self.enforce_approval(action)
     }
 
@@ -751,7 +789,16 @@ pub trait Tool: NativePlugin + Send + Sync {
     fn name(&self) -> &'static str;
     fn definition(&self) -> ToolDefinition;
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError>;
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError>;
+
+    /// 授权动作推导（单一事实源）：工具自己声明本次输入对应的 ToolAction，
+    /// code mode 门面等外部预授权方从这里取，不再维护第二份名字→动作映射。
+    /// None = 无法从输入构造动作，调用方必须 fail closed 拒绝。
+    /// execute 内部仍走 run_authorized（同一引擎），本方法只消除映射漂移。
+    fn action(&self, input: &Value, context: &ToolContext) -> Option<ToolAction> {
+        let _ = (input, context);
+        None
+    }
 
     /// 下转型钩子：宿主组装期需要取回工具内部句柄（如 delegate runner attach）。
     /// 默认 None；需要下转型的工具自行返回 `Some(self)`。
@@ -835,7 +882,7 @@ fn with_authorization<T>(
     operation()
 }
 
-impl<'a> ToolContextBuilder<'a> {
+impl ToolContextBuilder {
     pub fn with_background_tasks(mut self, tasks: BackgroundTaskTable) -> Self {
         self.background_tasks = Some(tasks);
         self
@@ -922,35 +969,6 @@ impl<'a> ToolContextBuilder<'a> {
         self.file_touch_capture = enabled;
         self
     }
-
-    pub fn finish(self) -> Result<ToolContext<'a>, ToolError> {
-        let workspace_path = (self.workspace_path)();
-        let workspace_path = std::fs::canonicalize(&workspace_path)
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        Ok(ToolContext {
-            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
-            workspace,
-            workspace_path,
-            authorizer: self.authorizer,
-            background_tasks: self.background_tasks,
-            context_control: self.context_control,
-            syntax_validator: self.syntax_validator,
-            symbol_enhancer: self.symbol_enhancer,
-            sandbox: self.sandbox,
-            delegation_depth: self.delegation_depth,
-            event_bus: self.event_bus,
-            approval: self.approval,
-            approval_gateway: self.approval_gateway,
-            task_budget: self.task_budget,
-            context_token_limit: self.context_token_limit,
-            project_instructions: self.project_instructions,
-            delegation_notes: std::sync::Mutex::new(Vec::new()),
-            file_touch_capture: self.file_touch_capture,
-            file_touch_prior: std::sync::Mutex::new(None),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -958,6 +976,7 @@ impl<'a> ToolContextBuilder<'a> {
 mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::Mutex;
 
     use super::{
@@ -966,6 +985,7 @@ mod tests {
     };
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+    #[derive(Clone)]
     struct FixedAuthorizer(AuthorizationDecision);
 
     impl ToolAuthorizer for FixedAuthorizer {
@@ -1003,8 +1023,8 @@ mod tests {
         let events = std::sync::Arc::new(Mutex::new(Vec::new()));
         bus.subscribe(Box::new(SharedCapturing(events.clone())));
 
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
-        let context = ToolContext::build(ws.clone(), &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Allowed));
+        let context = ToolContext::build(ws.clone(), authorizer.clone())
             .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
             .finish()
             .unwrap();
@@ -1028,8 +1048,8 @@ mod tests {
         ));
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join("secret.txt"), "secret").unwrap();
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
-        let context = ToolContext::build(&workspace, &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Denied));
+        let context = ToolContext::build(&workspace, authorizer.clone())
             .with_file_touch_capture(true)
             .finish()
             .unwrap();
@@ -1057,8 +1077,8 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         std::fs::create_dir(workspace.join(".dilu")).unwrap();
         std::fs::write(workspace.join(".dilu/trust.json"), "secret").unwrap();
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
-        let context = ToolContext::build(&workspace, &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Allowed));
+        let context = ToolContext::build(&workspace, authorizer.clone())
             .with_file_touch_capture(true)
             .finish()
             .unwrap();
@@ -1104,8 +1124,8 @@ mod tests {
         let decisions = std::sync::Arc::new(Mutex::new(Vec::new()));
         bus.subscribe(Box::new(DecisionCapture(decisions.clone())));
 
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
-        let context = ToolContext::build(ws3.clone(), &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Denied));
+        let context = ToolContext::build(ws3.clone(), authorizer.clone())
             .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
             .finish()
             .unwrap();
@@ -1157,8 +1177,8 @@ mod tests {
         let decisions = std::sync::Arc::new(Mutex::new(Vec::new()));
         bus.subscribe(Box::new(DecisionCapture(decisions.clone())));
 
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
-        let context = ToolContext::build(ws.clone(), &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Allowed));
+        let context = ToolContext::build(ws.clone(), authorizer.clone())
             .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
             .finish()
             .unwrap();
@@ -1190,8 +1210,8 @@ mod tests {
             NEXT_WS2.fetch_add(1, AtomicOrdering::Relaxed)
         ));
         std::fs::create_dir(&ws2).unwrap();
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
-        let context = ToolContext::build(ws2.clone(), &authorizer)
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Denied));
+        let context = ToolContext::build(ws2.clone(), authorizer.clone())
             .finish()
             .unwrap();
         let action = ToolAction::RunCommand {
@@ -1210,13 +1230,13 @@ mod tests {
 
     #[test]
     fn denied_authorization_does_not_run_the_action() {
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Denied);
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Denied));
         let action = ToolAction::SearchFiles {
             query: "needle".to_owned(),
         };
         let executed = Cell::new(false);
 
-        let result = with_authorization(&authorizer, &action, || {
+        let result = with_authorization(authorizer.as_ref(), &action, || {
             executed.set(true);
             Ok(())
         });
@@ -1233,13 +1253,13 @@ mod tests {
 
     #[test]
     fn indeterminate_authorization_does_not_run_the_action() {
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Indeterminate);
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Indeterminate));
         let action = ToolAction::SearchFiles {
             query: "needle".to_owned(),
         };
         let executed = Cell::new(false);
 
-        let result = with_authorization(&authorizer, &action, || {
+        let result = with_authorization(authorizer.as_ref(), &action, || {
             executed.set(true);
             Ok(())
         });
@@ -1256,12 +1276,12 @@ mod tests {
 
     #[test]
     fn authorized_action_runs_and_returns_its_result() {
-        let authorizer = FixedAuthorizer(AuthorizationDecision::Allowed);
+        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Allowed));
         let action = ToolAction::SearchFiles {
             query: "needle".to_owned(),
         };
 
-        let result = with_authorization(&authorizer, &action, || Ok(7));
+        let result = with_authorization(authorizer.as_ref(), &action, || Ok(7));
 
         assert_eq!(result, Ok(7));
     }

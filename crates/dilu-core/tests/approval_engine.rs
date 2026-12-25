@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // 集成测试豁免（GATES 测试口径）
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -179,12 +180,12 @@ fn failed_persist_leaves_previous_cache_file_intact() {
 #[test]
 fn red_interceptor_denies_execution_action_the_tier_would_allow() {
     let dir = scratch_dir("deny");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Deny("policy: no network commands".to_owned()),
         calls: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone());
     let error = context
@@ -204,12 +205,12 @@ fn red_interceptor_denies_execution_action_the_tier_would_allow() {
 #[test]
 fn red_ask_without_gateway_denies() {
     let dir = scratch_dir("ask-no-gw");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Ask(None),
         calls: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone());
     let error = context
@@ -223,7 +224,7 @@ fn red_ask_without_gateway_denies() {
 #[test]
 fn ask_with_gateway_follows_user_choice() {
     let dir = scratch_dir("ask-gw");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
 
     let gateway = std::sync::Arc::new(StubGateway {
         outcome: PromptOutcome::Approved,
@@ -233,7 +234,7 @@ fn ask_with_gateway_follows_user_choice() {
         decision: ApprovalDecision::Ask(None),
         calls: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer.clone())
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -248,7 +249,7 @@ fn ask_with_gateway_follows_user_choice() {
         outcome: PromptOutcome::Declined,
         prompts: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer.clone())
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(deny_gateway.clone());
@@ -263,12 +264,12 @@ fn ask_with_gateway_follows_user_choice() {
 #[test]
 fn interceptor_cannot_escalate_above_tier() {
     let dir = scratch_dir("no-escalate");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Allow,
         calls: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone());
     let error = context
@@ -284,11 +285,14 @@ fn interceptor_cannot_escalate_above_tier() {
 #[test]
 fn no_interceptor_keeps_tier_behavior() {
     let dir = scratch_dir("no-interceptor");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer).expect("context");
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer).expect("context");
     assert!(context.read_authorized(&command_action("ls")).is_ok());
-    let ro = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
-    let context = ToolContext::new(&dir, &ro).expect("context");
+    let context = ToolContext::new(
+        &dir,
+        Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
+    )
+    .expect("context");
     let error = context
         .read_authorized(&command_action("ls"))
         .expect_err("read-only tier denies commands");
@@ -376,13 +380,13 @@ fn cache_hit_skips_the_prompt() {
     };
     dilu_core::approval::persist_cache(&dir, &[entry]).expect("persist");
 
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let gateway = std::sync::Arc::new(CountingGateway::default());
     let interceptor = std::sync::Arc::new(dilu_core::approval::CachingInterceptor::new(
         dir.clone(),
         Box::new(AskInterceptor),
     ));
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -399,13 +403,13 @@ fn cache_hit_skips_the_prompt() {
 #[test]
 fn approval_is_cached_for_next_call() {
     let dir = scratch_dir("cache-write");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let gateway = std::sync::Arc::new(CountingGateway::default());
     let interceptor = std::sync::Arc::new(dilu_core::approval::CachingInterceptor::new(
         dir.clone(),
         Box::new(AskInterceptor),
     ));
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -515,8 +519,8 @@ fn red_reviewer_deny_verdict_still_prompts() {
     let interceptor = std::sync::Arc::new(dilu_core::approval::ReviewingInterceptor::new(
         Box::new(reviewer),
     ));
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -534,7 +538,7 @@ fn red_reviewer_deny_verdict_still_prompts() {
 #[test]
 fn red_reviewer_failure_and_allow_verdict_both_prompt() {
     let dir = scratch_dir("review-fail");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     for transport in [
         ReviewTransport::Failure,
         ReviewTransport::Verdict {
@@ -555,7 +559,7 @@ fn red_reviewer_failure_and_allow_verdict_both_prompt() {
         let interceptor = std::sync::Arc::new(dilu_core::approval::ReviewingInterceptor::new(
             Box::new(reviewer),
         ));
-        let context = ToolContext::new(&dir, &authorizer)
+        let context = ToolContext::new(&dir, authorizer.clone())
             .expect("context")
             .with_approval(interceptor.clone())
             .with_gateway(gateway.clone());
@@ -583,8 +587,8 @@ fn reviewer_sees_digest_not_raw_command() {
     let interceptor = std::sync::Arc::new(dilu_core::approval::ReviewingInterceptor::new(
         Box::new(reviewer),
     ));
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -658,7 +662,7 @@ fn plugin_disable_clears_in_process_cache() {
 #[test]
 fn timed_out_prompt_denies() {
     let dir = scratch_dir("timeout");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Ask(None),
         calls: Mutex::new(0),
@@ -667,7 +671,7 @@ fn timed_out_prompt_denies() {
         outcome: PromptOutcome::TimedOut,
         prompts: Mutex::new(0),
     });
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -695,8 +699,8 @@ fn prompt_request_carries_digest_not_raw_command() {
         decision: ApprovalDecision::Ask(None),
         calls: Mutex::new(0),
     });
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -730,7 +734,7 @@ fn interceptor_denial_emits_denied_audit_with_interceptor_source() {
     }
 
     let dir = scratch_dir("audit-deny");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Deny("policy".to_owned()),
         calls: Mutex::new(0),
@@ -738,7 +742,7 @@ fn interceptor_denial_emits_denied_audit_with_interceptor_source() {
     let mut bus = EventBus::new();
     let rows = std::sync::Arc::new(Mutex::new(Vec::new()));
     bus.subscribe(Box::new(DecisionCapture(rows.clone())));
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
         .with_approval(interceptor.clone());
@@ -770,7 +774,7 @@ fn ask_without_gateway_emits_denied_audit() {
     }
 
     let dir = scratch_dir("audit-no-gw");
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let interceptor = std::sync::Arc::new(StubInterceptor {
         decision: ApprovalDecision::Ask(None),
         calls: Mutex::new(0),
@@ -778,7 +782,7 @@ fn ask_without_gateway_emits_denied_audit() {
     let mut bus = EventBus::new();
     let rows = std::sync::Arc::new(Mutex::new(Vec::new()));
     bus.subscribe(Box::new(DecisionCapture(rows.clone())));
-    let context = ToolContext::new(&dir, &authorizer)
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_event_bus_opt(Some(std::sync::Arc::new(bus)))
         .with_approval(interceptor.clone());
@@ -819,8 +823,8 @@ fn red_external_cache_clear_takes_effect_without_restart() {
             Box::new(AskInterceptor),
             std::sync::Arc::clone(&cache),
         ));
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -885,8 +889,8 @@ fn red_external_corruption_disables_cache() {
         )
         .with_event_bus(std::sync::Arc::new(bus)),
     );
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -933,8 +937,8 @@ fn red_recording_approval_does_not_spuriously_reload() {
             Box::new(AskInterceptor),
             std::sync::Arc::clone(&cache),
         ));
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -972,8 +976,8 @@ fn red_deleted_cache_file_clears_shared_cache() {
             Box::new(AskInterceptor),
             std::sync::Arc::clone(&cache),
         ));
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());
@@ -1031,8 +1035,8 @@ fn red_external_change_emits_reloaded_audit_event() {
         )
         .with_event_bus(std::sync::Arc::new(bus)),
     );
-    let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-    let context = ToolContext::new(&dir, &authorizer)
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = ToolContext::new(&dir, authorizer)
         .expect("context")
         .with_approval(interceptor.clone())
         .with_gateway(gateway.clone());

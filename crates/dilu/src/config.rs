@@ -1436,7 +1436,7 @@ mod approval_config_tests {
         let authorizer = dilu_core::tools::ApplicationAuthorizer::new(
             dilu_core::tools::PermissionTier::CommandExecution,
         );
-        let context = dilu_core::tools::ToolContext::new(&dir, &authorizer)?;
+        let context = dilu_core::tools::ToolContext::new(&dir, Arc::new(authorizer))?;
         let action = dilu_core::tools::ToolAction::RunCommand {
             command: "cargo test".to_owned(),
             workspace: dir.clone(),

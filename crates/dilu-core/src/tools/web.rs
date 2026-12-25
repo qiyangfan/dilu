@@ -64,7 +64,16 @@ impl Tool for WebSearchTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|query| !query.is_empty())
+            .map(|query| ToolAction::WebSearch {
+                query: query.to_owned(),
+            })
+    }
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -138,6 +147,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl ToolAuthorizer for AllowAll {
@@ -166,8 +176,8 @@ mod tests {
             }]),
         });
         let tool = WebSearchTool::new(Some(provider.clone()));
-        let authorizer = AllowAll;
-        let context = ToolContext::new(std::env::temp_dir(), &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(std::env::temp_dir(), authorizer.clone())?;
 
         let result = tool.execute(&json!({"query": "Rust docs"}), &context)?;
 
@@ -192,8 +202,8 @@ mod tests {
     #[test]
     fn missing_provider_returns_unavailable_error() -> Result<(), Box<dyn std::error::Error>> {
         let tool = WebSearchTool::new(None);
-        let authorizer = AllowAll;
-        let context = ToolContext::new(std::env::temp_dir(), &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(std::env::temp_dir(), authorizer.clone())?;
 
         let result = tool.execute(&json!({"query": "Rust docs"}), &context);
 
@@ -211,8 +221,8 @@ mod tests {
             results: Err(WebSearchError::Failed),
         });
         let tool = WebSearchTool::new(Some(provider));
-        let authorizer = AllowAll;
-        let context = ToolContext::new(std::env::temp_dir(), &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(std::env::temp_dir(), authorizer.clone())?;
 
         let result = tool.execute(&json!({"query": "Rust docs"}), &context);
 
@@ -230,8 +240,8 @@ mod tests {
             results: Ok(Vec::new()),
         });
         let tool = WebSearchTool::new(Some(provider.clone()));
-        let authorizer = DenyAll;
-        let context = ToolContext::new(std::env::temp_dir(), &authorizer)?;
+        let authorizer = Arc::new(DenyAll);
+        let context = ToolContext::new(std::env::temp_dir(), authorizer.clone())?;
 
         let result = tool.execute(&json!({"query": "Rust docs"}), &context);
 

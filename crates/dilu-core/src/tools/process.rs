@@ -58,7 +58,19 @@ impl Tool for BashTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, context: &ToolContext) -> Option<ToolAction> {
+        let command = input.get("command").and_then(Value::as_str)?;
+        if command.is_empty() {
+            return None;
+        }
+        Some(ToolAction::RunCommand {
+            command: command.to_owned(),
+            // 与 execute 同源：工作区取 context，不信输入里的 workspace 字段。
+            workspace: context.workspace_path().to_path_buf(),
+        })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
         const POLL_INTERVAL: Duration = Duration::from_millis(100);
         let command_text = input
@@ -176,7 +188,10 @@ mod tests {
     use std::ffi::OsString;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use serde_json::json;
 
@@ -210,6 +225,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct WorkspaceAuthorizer(PathBuf);
 
     impl ToolAuthorizer for WorkspaceAuthorizer {
@@ -223,6 +239,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct DenyAll;
 
     impl ToolAuthorizer for DenyAll {
@@ -284,13 +301,13 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let authorizer = Arc::new(WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?));
         let sandbox = std::sync::Arc::new(RecordingSandbox {
             seen_cwd: std::sync::Mutex::new(None),
             seen_program: std::sync::Mutex::new(None),
             fail: false,
         });
-        let context = ToolContext::build(&workspace_path, &authorizer)
+        let context = ToolContext::build(&workspace_path, authorizer.clone())
             .with_sandbox_opt(Some(
                 sandbox.clone() as std::sync::Arc<dyn super::super::SandboxSpawn>
             ))
@@ -314,7 +331,7 @@ mod tests {
             seen_program: std::sync::Mutex::new(None),
             fail: true,
         });
-        let context = ToolContext::build(&workspace_path, &authorizer)
+        let context = ToolContext::build(&workspace_path, authorizer.clone())
             .with_sandbox_opt(Some(deny as std::sync::Arc<dyn super::super::SandboxSpawn>))
             .finish()?;
         let error = tool
@@ -331,8 +348,8 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?));
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let tool = bash_tool();
 
         let result = tool.execute(
@@ -361,8 +378,8 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = DenyAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(DenyAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let tool = bash_tool();
 
         let result = tool.execute(&json!({"command": "printf started > marker"}), &context);
@@ -382,10 +399,10 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let authorizer = Arc::new(WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?));
         let table = crate::tools::background::BackgroundTaskTable::new();
         let context =
-            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+            ToolContext::with_background_tasks(&workspace_path, authorizer.clone(), table.clone())?;
         let tool = bash_tool();
 
         let result = tool.execute(
@@ -411,10 +428,10 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
+        let authorizer = Arc::new(WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?));
         let table = crate::tools::background::BackgroundTaskTable::new();
         let context =
-            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+            ToolContext::with_background_tasks(&workspace_path, authorizer.clone(), table.clone())?;
         let tool = bash_tool();
 
         let first = tool.execute(
@@ -446,8 +463,8 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer = WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?);
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(WorkspaceAuthorizer(std::fs::canonicalize(&workspace_path)?));
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
         let tool = bash_tool();
 
         let result = tool.execute(
@@ -468,11 +485,12 @@ mod tests {
         let temp = TempDirectory::new()?;
         let workspace_path = temp.path().join("workspace");
         std::fs::create_dir(&workspace_path)?;
-        let authorizer =
-            crate::tools::ApplicationAuthorizer::new(crate::tools::PermissionTier::ReadOnly);
+        let authorizer = Arc::new(crate::tools::ApplicationAuthorizer::new(
+            crate::tools::PermissionTier::ReadOnly,
+        ));
         let table = crate::tools::background::BackgroundTaskTable::new();
         let context =
-            ToolContext::with_background_tasks(&workspace_path, &authorizer, table.clone())?;
+            ToolContext::with_background_tasks(&workspace_path, authorizer.clone(), table.clone())?;
 
         let bash_result = bash_tool().execute(&json!({"command": "echo no"}), &context);
         assert!(matches!(

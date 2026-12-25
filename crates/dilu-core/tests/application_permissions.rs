@@ -127,7 +127,7 @@ fn memory_tools_follow_the_read_write_matrix() -> Result<(), Box<dyn std::error:
     std::fs::create_dir_all(memory_dir.join("topics"))?;
     std::fs::write(memory_dir.join("MEMORY.md"), "idx")?;
     let read_only = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
-    let context = dilu_core::tools::ToolContext::new(&path, &read_only)?;
+    let context = dilu_core::tools::ToolContext::new(&path, std::sync::Arc::new(read_only))?;
     let read = MemoryReadTool.execute(&json!({"path": "MEMORY.md"}), &context);
     assert!(read.is_ok(), "read-only tier can read memory: {read:?}");
     let write = MemoryWriteTool.execute(&json!({"path": "topics/a.md", "content": "x"}), &context);

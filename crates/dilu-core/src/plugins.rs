@@ -295,7 +295,7 @@ mod tests {
             }
         }
 
-        fn execute(&self, _: &Value, _: &ToolContext<'_>) -> Result<Value, ToolError> {
+        fn execute(&self, _: &Value, _: &ToolContext) -> Result<Value, ToolError> {
             Ok(Value::Null)
         }
     }

@@ -111,7 +111,7 @@ pub struct ContextSearchTool;
 pub struct ContextStatusTool;
 
 fn with_state<T>(
-    context: &ToolContext<'_>,
+    context: &ToolContext,
     operation: impl FnOnce(&mut ContextControlState) -> Result<T, ToolError>,
 ) -> Result<T, ToolError> {
     let control = context
@@ -221,7 +221,7 @@ impl Tool for ContextCompressTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let start_id = input
             .get("source_start_id")
             .and_then(Value::as_str)
@@ -293,7 +293,7 @@ impl Tool for ContextDecompressTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let index = input
             .get("overlay_index")
             .and_then(Value::as_u64)
@@ -338,7 +338,7 @@ impl Tool for ContextSearchTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -395,7 +395,7 @@ impl Tool for ContextStatusTool {
         }
     }
 
-    fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         with_state(context, |state| {
             let hidden = hidden_indexes(state);
             let view: Vec<&Message> = state
@@ -439,6 +439,7 @@ mod tests {
 
     use serde_json::json;
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl crate::tools::ToolAuthorizer for AllowAll {
@@ -550,9 +551,8 @@ mod tests {
 
     fn context_with(
         control: &Arc<ContextControl>,
-    ) -> Result<(TempWorkspace, ToolContext<'static>), ToolError> {
-        // ToolContext 借用 authorizer；测试里用泄漏 authorizer 换 'static 生命周期。
-        let authorizer: &'static dyn crate::tools::ToolAuthorizer = Box::leak(Box::new(AllowAll));
+    ) -> Result<(TempWorkspace, ToolContext), ToolError> {
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> = Arc::new(AllowAll);
         let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
         let context =
             ToolContext::with_context_control(&workspace.0, authorizer, Arc::clone(control))?;
@@ -738,7 +738,7 @@ mod tests {
     #[test]
     fn tools_without_control_handle_return_typed_errors() -> Result<(), ToolError> {
         let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let authorizer: &'static dyn crate::tools::ToolAuthorizer = Box::leak(Box::new(AllowAll));
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> = Arc::new(AllowAll);
         let context = ToolContext::new(&workspace.0, authorizer)?;
 
         for error in [

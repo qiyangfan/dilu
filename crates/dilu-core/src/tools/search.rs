@@ -43,7 +43,16 @@ impl Tool for SearchFilesTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        input
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|query| !query.is_empty())
+            .map(|query| ToolAction::SearchFiles {
+                query: query.to_owned(),
+            })
+    }
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -175,7 +184,10 @@ mod tests {
     use super::utf8_entry_name;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
 
     use serde_json::json;
 
@@ -209,6 +221,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl ToolAuthorizer for AllowAll {
@@ -240,8 +253,8 @@ mod tests {
             [0xff, b'n', b'e', b'e', b'd', b'l', b'e'],
         )?;
         std::fs::write(outside_path.join("hidden.txt"), "needle")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
 
@@ -262,8 +275,8 @@ mod tests {
         let (_temp, workspace_path, outside_path) = setup()?;
         std::fs::write(outside_path.join("hidden.txt"), "needle")?;
         std::os::unix::fs::symlink(&outside_path, workspace_path.join("outside-link"))?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
 
@@ -284,8 +297,8 @@ mod tests {
     #[test]
     fn rejects_empty_search_query() -> Result<(), Box<dyn std::error::Error>> {
         let (_temp, workspace_path, _) = setup()?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": ""}), &context);
 
@@ -305,8 +318,8 @@ mod tests {
         std::fs::write(workspace_path.join("server.pem"), "needle-in-pem")?;
         std::fs::write(workspace_path.join("id_rsa"), "needle-in-key")?;
         std::fs::write(workspace_path.join("notes.md"), "needle here")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
 
@@ -343,8 +356,8 @@ mod tests {
             r#"{"additional_denied": ["vendor-secret/**"]}"#,
         )?;
         std::fs::write(workspace_path.join("notes.md"), "needle here")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context)?;
 
@@ -370,8 +383,8 @@ mod tests {
             "{oops",
         )?;
         std::fs::write(workspace_path.join("notes.md"), "needle here")?;
-        let authorizer = AllowAll;
-        let context = ToolContext::new(&workspace_path, &authorizer)?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
 
         let result = SearchFilesTool.execute(&json!({"query": "needle"}), &context);
         let err = result.expect_err("poisoned policy must reject the whole search");

@@ -67,11 +67,8 @@ fn workspace_fixture(tag: &str) -> PathBuf {
 fn context_with(
     root: &Path,
     enhancer: Option<std::sync::Arc<dyn SymbolNavigationEnhancer>>,
-) -> dilu_core::tools::ToolContext<'static> {
-    let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-        ApplicationAuthorizer::new(PermissionTier::ReadOnly),
-    ));
-    let root: &'static Path = Box::leak(root.to_path_buf().into_boxed_path());
+) -> dilu_core::tools::ToolContext {
+    let authorizer = std::sync::Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly));
     let builder = ToolContext::build(root, authorizer);
     let builder = match enhancer {
         Some(enhancer) => builder.with_symbol_enhancer(enhancer),

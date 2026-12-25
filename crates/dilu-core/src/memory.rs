@@ -108,7 +108,7 @@ fn open_or_create_topics_dir(memory: &Dir) -> Result<Dir, ToolError> {
         .map_err(|_| ToolError::new(ToolErrorKind::Io))
 }
 
-fn open_memory_dir(context: &ToolContext<'_>) -> Result<Dir, ToolError> {
+fn open_memory_dir(context: &ToolContext) -> Result<Dir, ToolError> {
     // 只打开不建目录：目录创建只发生在写路径（spec：首次写记忆时创建），
     // 读路径对不存在目录返回 Io，只读档会话不产生建目录副作用（评审 P3）。
     context
@@ -117,7 +117,7 @@ fn open_memory_dir(context: &ToolContext<'_>) -> Result<Dir, ToolError> {
         .map_err(|_| ToolError::new(ToolErrorKind::Io))
 }
 
-fn open_or_create_memory_dir(context: &ToolContext<'_>) -> Result<Dir, ToolError> {
+fn open_or_create_memory_dir(context: &ToolContext) -> Result<Dir, ToolError> {
     let memory_rel = Path::new(".dilu").join("memory");
     context
         .workspace()
@@ -166,7 +166,7 @@ fn count_lines(content: &str) -> usize {
     }
 }
 
-fn memory_read(input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+fn memory_read(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
     let raw = input
         .get("path")
         .and_then(Value::as_str)
@@ -199,7 +199,7 @@ fn read_to_string(dir: &Dir, name: &str) -> Result<String, ToolError> {
 
 use std::io::Read as _;
 
-fn memory_write(input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
     let raw = input
         .get("path")
         .and_then(Value::as_str)
@@ -222,7 +222,7 @@ fn memory_write(input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolE
     })
 }
 
-fn memory_index(input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+fn memory_index(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
     let content = input
         .get("content")
         .and_then(Value::as_str)
@@ -283,11 +283,7 @@ macro_rules! memory_tool_common {
                 }
             }
 
-            fn execute(
-                &self,
-                input: &Value,
-                context: &ToolContext<'_>,
-            ) -> Result<Value, ToolError> {
+            fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 $run(input, context)
             }
         }
@@ -343,6 +339,7 @@ memory_tool_common!(
 mod tests {
     use super::*;
     use crate::tools::{ApplicationAuthorizer, PermissionTier};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempWorkspace(PathBuf);
@@ -370,11 +367,11 @@ mod tests {
         }
     }
 
-    fn context<'a>(
+    fn context(
         root: &TempWorkspace,
-        authorizer: &'a ApplicationAuthorizer,
-    ) -> Result<ToolContext<'a>, crate::tools::ToolError> {
-        ToolContext::new(root.path(), authorizer)
+        authorizer: ApplicationAuthorizer,
+    ) -> Result<ToolContext, crate::tools::ToolError> {
+        ToolContext::new(root.path(), Arc::new(authorizer))
     }
 
     /// 行数守护：写超上限的索引被拒绝，错误文本含当前行数与上限（spec 场景 2）。
@@ -383,7 +380,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let content = (0..MEMORY_INDEX_LINE_LIMIT + 1)
             .map(|index| format!("- line {index}"))
@@ -410,7 +407,7 @@ mod tests {
     fn index_write_within_limit_succeeds() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let content = "- project-layout: 架构笔记\n- api-keys: 密钥轮换记录\n";
         let result = MemoryIndexTool.execute(&json!({"content": content}), &context);
@@ -431,7 +428,7 @@ mod tests {
             "old key notes",
         )?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let result = MemoryWriteTool.execute(
             &json!({"path": "topics/api-keys.md", "content": "new key notes"}),
@@ -453,7 +450,7 @@ mod tests {
     {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         for bad in [
             "../escape.md",
@@ -484,7 +481,7 @@ mod tests {
             "topic body",
         )?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let index = MemoryReadTool.execute(&json!({"path": "MEMORY.md"}), &context)?;
         assert_eq!(index["content"], "index here");
@@ -504,7 +501,7 @@ mod tests {
     fn read_only_tier_rejects_memory_writes() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let write =
             MemoryWriteTool.execute(&json!({"path": "topics/a.md", "content": "x"}), &context);
@@ -546,7 +543,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let missing = MemoryReadTool.execute(&json!({"path": "MEMORY.md"}), &context);
         assert!(
@@ -575,7 +572,7 @@ mod tests {
     fn index_overwrite_leaves_backup_copy() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempWorkspace::new()?;
         let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
-        let context = context(&root, &authorizer)?;
+        let context = context(&root, authorizer)?;
 
         let first = MemoryIndexTool.execute(&json!({"content": "v1\n"}), &context);
         assert!(first.is_ok(), "first index write: {first:?}");

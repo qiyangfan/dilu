@@ -191,7 +191,7 @@ pub struct SubagentRunSpec<'a> {
     pub parent_tier: PermissionTier,
     pub parent_depth: usize,
     pub prompt: &'a str,
-    pub context: &'a ToolContext<'a>,
+    pub context: &'a ToolContext,
     pub profile: Option<&'static SubagentProfile>,
     /// 继承的上下文压缩阈值（1.6）：Some 时子代理同口径压缩自己的模型视图。
     pub context_token_limit: Option<u32>,
@@ -221,8 +221,8 @@ impl SubagentRunner {
         self.registry.set(registry).is_ok()
     }
 
-    fn registry(&self) -> Option<&crate::plugins::PluginRegistry> {
-        self.registry.get().map(|arc| arc.as_ref())
+    fn registry(&self) -> Option<Arc<crate::plugins::PluginRegistry>> {
+        self.registry.get().map(Arc::clone)
     }
 
     /// 同步执行一次子代理回合，返回最终摘要文本。
@@ -253,9 +253,8 @@ impl SubagentRunner {
         };
 
         let subagent_depth = parent_depth + 1;
-        let authorizer: &'static dyn crate::tools::ToolAuthorizer = Box::leak(Box::new(
-            crate::tools::ApplicationAuthorizer::new(parent_tier),
-        ));
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> =
+            Arc::new(crate::tools::ApplicationAuthorizer::new(parent_tier));
         // 角色指令解析先于预算 fork（评审回归）：解析失败提前返回时，fork 的
         // 预扣必须还没发生，否则父预算被失败路径泄漏。
         let profile_instruction = match profile {
@@ -282,12 +281,18 @@ impl SubagentRunner {
                 crate::agent::TaskBudget::new(token_budget, Some(SUBAGENT_TOOL_CALL_LIMIT as u64))
             }
         };
-        let agent = AgentLoop::new(provider_id, model, registry, &self.workspace, authorizer)
-            .with_task_budget(Arc::clone(&budget))
-            .with_delegation_depth(subagent_depth)
-            .with_sandbox_opt(context.sandbox.clone())
-            // 语义缝随链继承（父开 LSP，子代理同源，行为不随深度漂移）。
-            .with_symbol_enhancer_opt(context.symbol_enhancer().cloned());
+        let agent = AgentLoop::new(
+            provider_id,
+            model,
+            Arc::clone(&registry),
+            &self.workspace,
+            authorizer,
+        )
+        .with_task_budget(Arc::clone(&budget))
+        .with_delegation_depth(subagent_depth)
+        .with_sandbox_opt(context.sandbox.clone())
+        // 语义缝随链继承（父开 LSP，子代理同源，行为不随深度漂移）。
+        .with_symbol_enhancer_opt(context.symbol_enhancer().cloned());
         // 审批缝随链继承（built-in-subagent-roles 1.5）：拦截器收紧 + 网关问答
         // 与父代理同一套，委托不构成审批旁路。
         let seam = context.approval();
@@ -466,7 +471,39 @@ impl Tool for DelegateTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    /// 轻量解析：与 execute 同口径但只到能构造动作为止；非法输入返回 None
+    /// fail closed（门面预授权拒），execute 内再做完整校验并返回类型化错误。
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        let prompt = input.get("prompt").and_then(Value::as_str)?;
+        if prompt.is_empty() {
+            return None;
+        }
+        let tier = match input.get("tier").and_then(Value::as_str) {
+            None => None,
+            Some("read_only") => Some(PermissionTier::ReadOnly),
+            Some("workspace_write") => Some(PermissionTier::WorkspaceWrite),
+            Some("command_execution") => Some(PermissionTier::CommandExecution),
+            Some(_) => return None,
+        };
+        let profile = match input.get("profile").and_then(Value::as_str) {
+            None => None,
+            Some(raw) => match SubagentProfile::resolve(raw) {
+                Ok(profile) => Some(profile.id),
+                Err(_) => return None,
+            },
+        };
+        Some(ToolAction::Delegate {
+            prompt: prompt.to_owned(),
+            tier,
+            background: input
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            profile,
+        })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let prompt = input
             .get("prompt")
             .and_then(Value::as_str)
@@ -587,9 +624,8 @@ impl Tool for DelegateTool {
                 ),
             };
             std::thread::spawn(move || {
-                let authorizer: &'static dyn crate::tools::ToolAuthorizer = Box::leak(Box::new(
-                    crate::tools::ApplicationAuthorizer::new(inherited_tier),
-                ));
+                let authorizer: Arc<dyn crate::tools::ToolAuthorizer> =
+                    Arc::new(crate::tools::ApplicationAuthorizer::new(inherited_tier));
                 let agent_context = ToolContext::build(workspace, authorizer)
                     .with_delegation_depth(parent_depth)
                     .with_sandbox_opt(inherited_sandbox)
@@ -727,12 +763,10 @@ mod tests {
         SubagentRunner::new(std::env::temp_dir())
     }
 
-    fn context(tier: PermissionTier) -> ToolContext<'static> {
-        let authorizer: &'static ApplicationAuthorizer =
-            Box::leak(Box::new(ApplicationAuthorizer::new(tier)));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
+    fn context(tier: PermissionTier) -> ToolContext {
+        let authorizer = Arc::new(ApplicationAuthorizer::new(tier));
         // 测试工作区固定为 temp_dir，打开失败属环境性故障，panic 是正确行为。
-        match ToolContext::build(path, authorizer).finish() {
+        match ToolContext::build(std::env::temp_dir(), authorizer).finish() {
             Ok(context) => context,
             Err(_) => unreachable!(),
         }
@@ -806,11 +840,8 @@ mod tests {
         unsafe { std::env::set_var(AGENT_PROMPTS_DIR_ENV, &dir) };
 
         let parent = TaskBudget::new(Some(1_000), Some(20));
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
-        let context = ToolContext::build(path, authorizer)
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let context = ToolContext::build(std::env::temp_dir(), authorizer)
             .with_task_budget_opt(Some(std::sync::Arc::clone(&parent)))
             .finish()
             .unwrap();
@@ -854,11 +885,8 @@ mod tests {
     fn subagent_consumption_charges_parent_task_budget() {
         use crate::agent::TaskBudget;
         let parent = TaskBudget::new(Some(1_000), Some(20));
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
-        let context = ToolContext::build(path, authorizer)
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let context = ToolContext::build(std::env::temp_dir(), authorizer)
             .with_task_budget_opt(Some(std::sync::Arc::clone(&parent)))
             .finish()
             .unwrap();
@@ -895,11 +923,8 @@ mod tests {
             }
         }
 
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
-        let context = ToolContext::build(path, authorizer)
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let context = ToolContext::build(std::env::temp_dir(), authorizer)
             .with_approval_opt(Some(Arc::new(DenyAll)))
             .finish()
             .unwrap();
@@ -1027,11 +1052,8 @@ mod tests {
     #[test]
     fn delegate_tool_at_depth_cap_rejects_with_visible_note() {
         let tool = DelegateTool::new(Arc::new(runner()), "provider.none", "model");
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
-        let context = match ToolContext::build(path, authorizer)
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let context = match ToolContext::build(std::env::temp_dir(), authorizer)
             .with_delegation_depth(MAX_DELEGATION_DEPTH)
             .finish()
         {
@@ -1160,11 +1182,7 @@ mod tests {
                     }),
                 }
             }
-            fn execute(
-                &self,
-                input: &Value,
-                context: &ToolContext<'_>,
-            ) -> Result<Value, ToolError> {
+            fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 let action = ToolAction::WebSearch {
                     query: input
                         .get("query")
@@ -1223,13 +1241,10 @@ mod tests {
         )
         .with_background_sender(sender);
 
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let path: &'static std::path::Path = Box::leak(std::env::temp_dir().into_boxed_path());
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let interceptor: StdArc<dyn crate::approval::ApprovalInterceptor> =
             StdArc::new(DenyWebSearchInterceptor);
-        let context = match ToolContext::build(path, authorizer)
+        let context = match ToolContext::build(std::env::temp_dir(), authorizer)
             .with_approval_opt(Some(interceptor))
             .with_approval_gateway_opt(None)
             .finish()
@@ -1338,7 +1353,7 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                 }
             }
-            fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+            fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 if let Some(sandbox) = context.sandbox.as_ref() {
                     let _ = sandbox.spawn_sandboxed(
                         std::path::Path::new("probe"),
@@ -1376,9 +1391,7 @@ mod tests {
         let registry = StdArc::new(registry);
         assert!(runner.attach(StdArc::clone(&registry)));
 
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let workspace = std::env::temp_dir();
         let context = match ToolContext::build(&workspace, authorizer)
             .with_sandbox_opt(Some(sandbox))
@@ -1517,11 +1530,7 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                 }
             }
-            fn execute(
-                &self,
-                input: &Value,
-                context: &ToolContext<'_>,
-            ) -> Result<Value, ToolError> {
+            fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 let action = ToolAction::ReadFile {
                     path: std::path::PathBuf::from("probe.txt"),
                 };
@@ -1568,13 +1577,11 @@ mod tests {
 
         // 父会话：真实 AgentLoop + 内存 journal；执行档位允许 delegate。
         let workspace = std::env::temp_dir();
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let agent = AgentLoop::new(
             "provider.script",
             "model",
-            &registry,
+            StdArc::clone(&registry),
             &workspace,
             authorizer,
         )
@@ -1669,7 +1676,7 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                 }
             }
-            fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+            fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 let action = ToolAction::ReadFile {
                     path: std::path::PathBuf::from("probe.txt"),
                 };
@@ -1740,12 +1747,16 @@ mod tests {
         let registry = StdArc::new(registry);
         assert!(runner.attach(StdArc::clone(&registry)));
 
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let agent = AgentLoop::new("provider.script-audit", "model", &registry, &ws, authorizer)
-            .with_delegation_depth(0)
-            .with_event_bus(StdArc::clone(&bus));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let agent = AgentLoop::new(
+            "provider.script-audit",
+            "model",
+            StdArc::clone(&registry),
+            &ws,
+            authorizer,
+        )
+        .with_delegation_depth(0)
+        .with_event_bus(StdArc::clone(&bus));
         let mut journal = MemoryJournal::default();
         let answer = agent
             .respond("delegate something".to_owned(), &mut journal)
@@ -1869,11 +1880,15 @@ mod tests {
         assert!(runner.attach(StdArc::clone(&registry)), "attach once");
 
         let workspace = std::env::temp_dir();
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
-        let agent = AgentLoop::new("provider.depth", "model", &registry, &workspace, authorizer)
-            .with_delegation_depth(0);
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let agent = AgentLoop::new(
+            "provider.depth",
+            "model",
+            StdArc::clone(&registry),
+            &workspace,
+            authorizer,
+        )
+        .with_delegation_depth(0);
         let mut journal = MemoryJournal::default();
         let answer = match agent.respond("delegate twice".to_owned(), &mut journal) {
             Ok(answer) => answer,
@@ -2071,7 +2086,7 @@ mod tests {
                     input_schema: json!({"type": "object", "properties": {}}),
                 }
             }
-            fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+            fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 let action = ToolAction::WriteFile {
                     path: std::path::PathBuf::from("probe.txt"),
                 };
@@ -2115,11 +2130,7 @@ mod tests {
                     }),
                 }
             }
-            fn execute(
-                &self,
-                input: &Value,
-                context: &ToolContext<'_>,
-            ) -> Result<Value, ToolError> {
+            fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 let action = ToolAction::WebSearch {
                     query: input
                         .get("query")
@@ -2214,13 +2225,11 @@ mod tests {
         assert!(runner.attach(StdArc::clone(&registry)), "attach once");
 
         let workspace = std::env::temp_dir();
-        let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-            ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-        ));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let agent = AgentLoop::new(
             "provider.script-profiled",
             "model",
-            &registry,
+            StdArc::clone(&registry),
             &workspace,
             authorizer,
         )
@@ -2407,13 +2416,11 @@ mod tests {
             let registry = StdArc::new(registry);
             assert!(runner.attach(StdArc::clone(&registry)), "attach once");
 
-            let authorizer: &'static ApplicationAuthorizer = Box::leak(Box::new(
-                ApplicationAuthorizer::new(PermissionTier::CommandExecution),
-            ));
+            let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
             let agent = AgentLoop::new(
                 "provider.script-roles",
                 "model",
-                &registry,
+                StdArc::clone(&registry),
                 &workspace,
                 authorizer,
             )

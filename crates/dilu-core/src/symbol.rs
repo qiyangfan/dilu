@@ -383,7 +383,7 @@ impl Tool for FindDefinitionTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let symbol = input_symbol(input)?;
         let hint = input_hint(input);
         let action = ToolAction::ReadFile {
@@ -478,7 +478,7 @@ impl Tool for FindReferencesTool {
             }),
         }
     }
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let symbol = input_symbol(input)?;
         let hint = input_hint(input);
         let action = ToolAction::ReadFile {

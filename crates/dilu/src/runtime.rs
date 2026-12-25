@@ -132,7 +132,7 @@ impl dilu_core::events::EventSubscriber for ForwardEventSubscriber {
 
 pub struct RuntimeBackend {
     registry: Arc<PluginRegistry>,
-    authorizer: ApplicationAuthorizer,
+    authorizer: Arc<ApplicationAuthorizer>,
     workspace: PathBuf,
     journal: SessionJournal,
     provider_id: String,
@@ -424,7 +424,7 @@ impl RuntimeBackend {
         Ok((
             Self {
                 registry,
-                authorizer,
+                authorizer: Arc::new(authorizer),
                 workspace,
                 journal,
                 provider_id: config.provider_plugin_id().to_owned(),
@@ -1201,9 +1201,9 @@ impl RuntimeBackend {
         let agent = dilu_core::agent::AgentLoop::new(
             self.provider_id.clone(),
             self.model.clone(),
-            &self.registry,
+            Arc::clone(&self.registry),
             &self.workspace,
-            &self.authorizer,
+            Arc::clone(&self.authorizer) as Arc<dyn dilu_core::tools::ToolAuthorizer>,
         )
         .with_task_budget(Arc::clone(&round_budget));
         let agent = match self.context_token_limit {
@@ -1299,8 +1299,8 @@ impl RuntimeBackend {
         let agent = agent.with_event_bus(bus);
         // 文件触达缝（file-pair-rollback D1）：回合内成功动作收集在此，
         // respond 结束后统一落锚点；缝关闭语义 = 清空集合。
-        let file_touches = Mutex::new(Vec::new());
-        let agent = agent.with_file_touches(Some(&file_touches));
+        let file_touches = Arc::new(Mutex::new(Vec::new()));
+        let agent = agent.with_file_touches(Some(Arc::clone(&file_touches)));
         // git 锚点（D2）：回合开始时工作区是 git 仓库则记 HEAD sha（失败 = null）。
         let git_anchor = git_head_snapshot(&self.workspace);
         let result = agent.respond(prompt, &mut self.journal);
@@ -1928,10 +1928,10 @@ impl ToolAuthorizer for RollbackAuthorizer {
 
 /// 回滚工具执行缝：复用 DeleteFile/RestoreFile 的守卫链语义（design D3），
 /// 直接内部执行 rename；守卫拒 = 该文件回滚失败并如实上报。
-fn rollback_tool_context<'a>(
-    workspace: &'a std::path::Path,
+fn rollback_tool_context(
+    workspace: &std::path::Path,
     audit: Option<&std::sync::Arc<dilu_core::audit::AuditSubscriber>>,
-) -> Result<ToolContext<'a>, ToolError> {
+) -> Result<ToolContext, ToolError> {
     // 审计订阅者在场时挂最小总线：回滚动作的 authorization_decision 照常进
     // 审计账面（P2-1），不额外接 hooks/trace。
     let bus = audit.map(|audit| {
@@ -1939,9 +1939,12 @@ fn rollback_tool_context<'a>(
         bus.subscribe(Box::new(std::sync::Arc::clone(audit)));
         std::sync::Arc::new(bus)
     });
-    ToolContext::build(workspace, &RollbackAuthorizer)
-        .with_event_bus_opt(bus)
-        .finish()
+    ToolContext::build(
+        workspace,
+        Arc::new(RollbackAuthorizer) as Arc<dyn ToolAuthorizer>,
+    )
+    .with_event_bus_opt(bus)
+    .finish()
 }
 
 /// 新建文件回滚 = 删除进回收站（复用 DeleteFileTool，同守卫链）。
@@ -2732,7 +2735,7 @@ mod tests {
 
         // 第一层：写入工具产生的超大文件内容经 read_file 读回时超阈值被外存，
         // 模型消息只留预览和路径，原文件可读回。
-        let context = ToolContext::new(&directory.0, &authorizer)?;
+        let context = ToolContext::new(&directory.0, Arc::new(authorizer))?;
         let oversized = Value::String("x".repeat(50_001)).to_string();
         WriteFileTool.execute(
             &json!({"path": "artifact.txt", "content": oversized}),
@@ -2883,7 +2886,7 @@ mod tests {
 
         // 生产 Arc 化后回填已由 RuntimeBackend::build 完成：沙箱内 call_tool 查
         // 注册表应能找到 read_file 定义（未 attach 时门面返回 registry not attached）。
-        let context = ToolContext::new(backend.workspace.as_path(), &backend.authorizer)
+        let context = ToolContext::new(backend.workspace.as_path(), backend.authorizer.clone())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let result = code_mode.execute(
             &json!({"code": "JSON.stringify(Object.keys(JSON.parse(call_tool('tool_catalog_probe', 'null'))).length)"}),
@@ -2917,7 +2920,7 @@ mod tests {
         registry.register(WriteFileTool)?;
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -2971,7 +2974,7 @@ mod tests {
         let subscriber = dilu_core::trace::TraceSubscriber::open(&trace_path)?;
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3050,7 +3053,7 @@ mod tests {
         let subscriber = dilu_core::audit::AuditSubscriber::open(&audit_path)?;
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3176,7 +3179,7 @@ mod tests {
         registry.register(PlainProvider(AtomicUsize::new(0)))?;
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3309,7 +3312,7 @@ mod tests {
         registry.register(WriteFileTool)?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3442,7 +3445,7 @@ mod tests {
 
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3500,7 +3503,7 @@ mod tests {
         registry.register(MockProvider(AtomicUsize::new(0)))?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3559,7 +3562,7 @@ mod tests {
         registry.register(MockProvider(AtomicUsize::new(0)))?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3616,7 +3619,7 @@ mod tests {
         registry.register(MockProvider(AtomicUsize::new(0)))?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3673,7 +3676,7 @@ mod tests {
         registry.register(MemoryIndexTool)?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3780,7 +3783,7 @@ mod tests {
         registry.register(BashTool::new("bash", Vec::new()))?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -3862,7 +3865,7 @@ mod tests {
         registry.register(ContextStatusTool)?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -4090,7 +4093,7 @@ mod tests {
 
         let mut backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -4425,7 +4428,7 @@ mod tests {
         registry.register(Arc::clone(&provider))?;
         let backend = RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(&session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -4670,7 +4673,7 @@ mod tests {
                 registry.register(Arc::clone(&fixture.provider))?;
                 Arc::new(registry)
             },
-            authorizer: ApplicationAuthorizer::new(PermissionTier::ReadOnly),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
             workspace: directory.clone(),
             journal: SessionJournal::open(&fixture.session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),
@@ -4754,7 +4757,7 @@ mod tests {
         registry.register(dilu_core::tools::RestoreFileTool)?;
         Ok(RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::CommandExecution),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(
                 directory.0.join("rollback-session.jsonl"),
@@ -5374,7 +5377,7 @@ mod tests {
         }
         Ok(RuntimeBackend {
             registry: Arc::new(registry),
-            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            authorizer: Arc::new(ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite)),
             workspace: directory.0.clone(),
             journal: SessionJournal::open(session_path, "provider.mock", "mock-model")?,
             provider_id: "provider.mock".to_owned(),

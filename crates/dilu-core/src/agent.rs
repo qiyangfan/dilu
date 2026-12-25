@@ -269,12 +269,12 @@ pub enum VisibleTools {
     CatalogWithSearch,
 }
 
-pub struct AgentLoop<'a> {
+pub struct AgentLoop {
     provider_id: String,
     model: String,
-    registry: &'a PluginRegistry,
+    registry: Arc<PluginRegistry>,
     workspace: PathBuf,
-    authorizer: &'a dyn ToolAuthorizer,
+    authorizer: Arc<dyn ToolAuthorizer>,
     /// 工具白名单（built-in-subagent-roles 1.3）：Some 时 provider 可见面与
     /// 实际执行都只允许名单内工具；None = 不限（父会话默认）。只能收紧。
     tool_allowlist: Option<Vec<String>>,
@@ -313,16 +313,16 @@ pub struct AgentLoop<'a> {
     approval_cache: Option<Arc<crate::approval::ApprovalCacheState>>,
     /// 文件触达缝（file-pair-rollback D1）：Some 时 write/edit/delete/restore
     /// 成功后向其中追加 FileTouch；None = 缝关闭，成功路径零额外开销。
-    file_touches: Option<&'a Mutex<Vec<crate::tools::FileTouch>>>,
+    file_touches: Option<Arc<Mutex<Vec<crate::tools::FileTouch>>>>,
 }
 
-impl<'a> AgentLoop<'a> {
+impl AgentLoop {
     pub fn new(
         provider_id: impl Into<String>,
         model: impl Into<String>,
-        registry: &'a PluginRegistry,
+        registry: Arc<PluginRegistry>,
         workspace: impl AsRef<Path>,
-        authorizer: &'a dyn ToolAuthorizer,
+        authorizer: Arc<dyn ToolAuthorizer>,
     ) -> Self {
         Self {
             provider_id: provider_id.into(),
@@ -358,7 +358,7 @@ impl<'a> AgentLoop<'a> {
     /// 文件触达缝（file-pair-rollback D1）：None = 缝关闭（默认，零开销）。
     pub fn with_file_touches(
         mut self,
-        touches: Option<&'a Mutex<Vec<crate::tools::FileTouch>>>,
+        touches: Option<Arc<Mutex<Vec<crate::tools::FileTouch>>>>,
     ) -> Self {
         self.file_touches = touches;
         self
@@ -961,7 +961,7 @@ impl<'a> AgentLoop<'a> {
         {
             return tool_error_message(call_id, "Tool is outside the delegated tool scope.");
         }
-        let builder = ToolContext::build(&self.workspace, self.authorizer)
+        let builder = ToolContext::build(&self.workspace, Arc::clone(&self.authorizer))
             // 红线：委托深度必须随 ToolContext 传入，否则子代理内恒视为第 0 层，
             // 封顶判定被构造性绕过（评审 P1）。
             .with_delegation_depth(self.delegation_depth);
@@ -1024,7 +1024,7 @@ impl<'a> AgentLoop<'a> {
         prior: Option<FileTouchPrior>,
         result: &Value,
     ) {
-        let Some(sink) = self.file_touches else {
+        let Some(sink) = self.file_touches.clone() else {
             return;
         };
         let (action, path): (&str, Option<&str>) = match name {
@@ -1301,6 +1301,12 @@ mod tests {
 
     struct AllowAll;
 
+    impl Clone for AllowAll {
+        fn clone(&self) -> Self {
+            AllowAll
+        }
+    }
+
     impl ToolAuthorizer for AllowAll {
         fn authorize(&self, _: &ToolAction) -> AuthorizationDecision {
             AuthorizationDecision::Allowed
@@ -1338,7 +1344,7 @@ mod tests {
             }
         }
 
-        fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
             let action = ToolAction::ReadFile {
                 path: PathBuf::from("probe.txt"),
             };
@@ -1377,7 +1383,7 @@ mod tests {
             }
         }
 
-        fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
             context.run_authorized(
                 &ToolAction::ReadFile {
                     path: PathBuf::from("large.txt"),
@@ -1497,7 +1503,7 @@ mod tests {
 
     fn injection_agent_fixture(
         requests: Arc<Mutex<Vec<ModelRequest>>>,
-    ) -> (PluginRegistry, AllowAll) {
+    ) -> (Arc<PluginRegistry>, AllowAll) {
         let provider = MockProvider {
             responses: Mutex::new(VecDeque::from([
                 ModelResponse {
@@ -1523,6 +1529,7 @@ mod tests {
         registry
             .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
             .expect("registry ok");
+        let registry = Arc::new(registry);
         (registry, AllowAll)
     }
 
@@ -1534,7 +1541,7 @@ mod tests {
 
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let (registry, _authorizer) = injection_agent_fixture(requests.clone());
 
         // deny hook：对 probe_tool 退出码 2。
         let script = workspace.0.join("deny.sh");
@@ -1564,9 +1571,9 @@ mod tests {
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_event_bus(Arc::new(bus));
         let mut journal = MemoryJournal::default();
@@ -1596,16 +1603,16 @@ mod tests {
     fn queued_prompt_is_injected_at_tool_boundary() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
             "focus on file A".to_owned(),
         ])));
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_pending_injection(queue);
         let mut journal = MemoryJournal::default();
@@ -1651,7 +1658,7 @@ mod tests {
     {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
             "second thought A".to_owned(),
             "second thought B".to_owned(),
@@ -1659,9 +1666,9 @@ mod tests {
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_pending_injection(queue);
         let mut journal = MemoryJournal::default();
@@ -1697,7 +1704,7 @@ mod tests {
     fn interrupted_turn_leaves_queued_prompts_queued() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
             "too late".to_owned()
         ])));
@@ -1706,9 +1713,9 @@ mod tests {
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_pending_injection(queue.clone())
         .with_interrupt_flag(flag);
@@ -1758,16 +1765,16 @@ mod tests {
             interrupting_calls.clone(),
             interrupt.clone(),
         ))?;
-        let authorizer = AllowAll;
+
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
             "mid-turn nudge".to_owned(),
         ])));
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_pending_injection(queue.clone())
         .with_interrupt_flag(interrupt.clone());
@@ -1803,14 +1810,14 @@ mod tests {
     {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = injection_agent_fixture(requests.clone());
+        let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         // 不挂注入句柄（None 短路）。
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -1860,13 +1867,12 @@ mod tests {
         let mut registry = PluginRegistry::default();
         registry.register(provider)?;
         registry.register(ProbeTool(tool_calls.clone()))?;
-        let authorizer = AllowAll;
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -1930,13 +1936,13 @@ mod tests {
         registry.register(provider)?;
         registry.register(LargeTool)?;
         registry.register(ReadFileTool)?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -1954,7 +1960,7 @@ mod tests {
             .split("Full output is saved at: ")
             .nth(1)
             .ok_or_else(|| std::io::Error::other("tool result was not offloaded"))?;
-        let context = ToolContext::new(&workspace.0, &authorizer)?;
+        let context = ToolContext::new(&workspace.0, Arc::new(AllowAll))?;
         let recovered = ReadFileTool.execute(&json!({"path": path}), &context)?;
         let expected = Value::String("é".repeat(50_001)).to_string();
         assert_eq!(recovered["content"].as_str(), Some(expected.as_str()));
@@ -2002,7 +2008,7 @@ mod tests {
         responses: Vec<ModelResponse>,
         tool_calls: Arc<AtomicUsize>,
         requests: Arc<Mutex<Vec<ModelRequest>>>,
-    ) -> Result<PluginRegistry, crate::plugins::PluginRegistryError> {
+    ) -> Result<Arc<PluginRegistry>, crate::plugins::PluginRegistryError> {
         let provider = MockProvider {
             responses: Mutex::new(responses.into()),
             requests,
@@ -2010,7 +2016,7 @@ mod tests {
         let mut registry = PluginRegistry::default();
         registry.register(provider)?;
         registry.register(ProbeTool(tool_calls))?;
-        Ok(registry)
+        Ok(Arc::new(registry))
     }
 
     fn tool_call(id: &str, name: &str) -> ToolCall {
@@ -2064,15 +2070,15 @@ mod tests {
             tool_calls,
             requests.clone(),
         )?;
-        let mut registry = registry;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
         registry.register(SummarizingExecutor)?;
-        let authorizer = AllowAll;
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_context_token_limit(1);
         // 两条超阈值历史消息 + 一条新提问；触发时前两条被摘要覆盖。
@@ -2126,7 +2132,8 @@ mod tests {
             tool_calls,
             requests.clone(),
         )?;
-        let mut registry = registry;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
         // 失败替身：本地定义，三次失败即熔断回原视图。
         #[derive(Clone)]
         struct FailingExecutor;
@@ -2153,13 +2160,13 @@ mod tests {
             }
         }
         registry.register(FailingExecutor)?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_context_token_limit(1);
         let mut journal = MemoryJournal::default();
@@ -2204,13 +2211,13 @@ mod tests {
             tool_calls,
             requests.clone(),
         )?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = OverlayJournal {
             messages: vec![
@@ -2284,13 +2291,12 @@ mod tests {
             tool_calls.clone(),
             requests.clone(),
         )?;
-        let authorizer = DenyAll;
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(DenyAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -2338,7 +2344,7 @@ mod tests {
             }
         }
 
-        fn execute(&self, _: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
             let action = ToolAction::ReadFile {
                 path: PathBuf::from("probe.txt"),
             };
@@ -2365,14 +2371,14 @@ mod tests {
             tool_calls.clone(),
             requests.clone(),
         )?;
-        let authorizer = AllowAll;
+
         let interrupt = InterruptFlag::new();
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_interrupt_flag(interrupt.clone());
         // 回合开始前已触发：直接收尾，不发模型请求、不执行任何工具。
@@ -2429,13 +2435,13 @@ mod tests {
             interrupt.clone(),
         ))?;
         registry.register(ProbeTool(probe_calls.clone()))?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_interrupt_flag(interrupt);
         let mut journal = MemoryJournal::default();
@@ -2480,13 +2486,13 @@ mod tests {
             tool_calls,
             requests,
         )?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = FailingJournal {
             messages: Vec::new(),
@@ -2520,13 +2526,13 @@ mod tests {
             tool_calls.clone(),
             requests.clone(),
         )?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = FailingJournal {
             messages: Vec::new(),
@@ -2574,13 +2580,13 @@ mod tests {
             })
             .collect();
         let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -2608,14 +2614,14 @@ mod tests {
             })
             .collect();
         let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
-        let authorizer = AllowAll;
+
         let budget = TaskBudget::new(None, Some(rounds as u64));
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_task_budget(budget);
         let mut journal = MemoryJournal::default();
@@ -2665,14 +2671,14 @@ mod tests {
             })
             .collect();
         let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
-        let authorizer = AllowAll;
+
         let budget = TaskBudget::new(None, Some(rounds as u64));
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_task_budget(budget);
         let mut journal = MemoryJournal::default();
@@ -2706,15 +2712,15 @@ mod tests {
             })
             .collect();
         let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
-        let authorizer = AllowAll;
+
         // 预算 2000 token：两次回合耗 2200，第三次请求前即被拦住。
         let budget = TaskBudget::new(Some(2_000), None);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_task_budget(budget);
         let mut journal = MemoryJournal::default();
@@ -2780,7 +2786,7 @@ mod tests {
         requests: Arc<Mutex<Vec<ModelRequest>>>,
         tool_name: &'static str,
         extra_tools: usize,
-    ) -> (PluginRegistry, AllowAll) {
+    ) -> (Arc<PluginRegistry>, AllowAll) {
         let responses = vec![
             ModelResponse {
                 text: String::new(),
@@ -2802,6 +2808,7 @@ mod tests {
         registry
             .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
             .expect("registry ok");
+        let mut registry = registry;
         for index in 0..extra_tools {
             registry
                 .register(ProbeToolNamed {
@@ -2809,6 +2816,7 @@ mod tests {
                 })
                 .expect("registry ok");
         }
+        let registry = Arc::new(registry);
         (registry, AllowAll)
     }
 
@@ -2843,7 +2851,7 @@ mod tests {
             }
         }
 
-        fn execute(&self, _: &Value, _: &ToolContext<'_>) -> Result<Value, ToolError> {
+        fn execute(&self, _: &Value, _: &ToolContext) -> Result<Value, ToolError> {
             Ok(json!({"ok": true}))
         }
     }
@@ -2852,13 +2860,13 @@ mod tests {
     fn below_threshold_sends_full_definitions() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 3);
+        let (registry, _authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 3);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_visible_tools(super::VisibleTools::CatalogWithSearch);
         let mut journal = MemoryJournal::default();
@@ -2881,16 +2889,19 @@ mod tests {
     fn at_threshold_narrows_to_catalog_with_entries() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (mut registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
+        let (registry_arc, _authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
+        let mut registry =
+            Arc::try_unwrap(registry_arc).map_err(|_| std::io::Error::other("registry shared"))?;
         registry.register(crate::tools::codemode::CodeModeTool::new(
             crate::tools::codemode::CodeModeLimits::default(),
         ))?;
+        let registry = Arc::new(registry);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_visible_tools(super::VisibleTools::CatalogWithSearch);
         let mut journal = MemoryJournal::default();
@@ -2921,13 +2932,13 @@ mod tests {
     fn all_mode_always_sends_full_definitions() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
+        let (registry, _authorizer) = catalog_agent_fixture(requests.clone(), "probe_tool", 11);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -2951,13 +2962,13 @@ mod tests {
     fn tool_search_returns_matching_definition() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "tool_search", 11);
+        let (registry, _authorizer) = catalog_agent_fixture(requests.clone(), "tool_search", 11);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_visible_tools(super::VisibleTools::CatalogWithSearch);
         let mut journal = MemoryJournal::default();
@@ -2985,13 +2996,13 @@ mod tests {
     fn tool_catalog_call_returns_catalog_json() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (registry, authorizer) = catalog_agent_fixture(requests.clone(), "tool_catalog", 11);
+        let (registry, _authorizer) = catalog_agent_fixture(requests.clone(), "tool_catalog", 11);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            registry,
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         )
         .with_visible_tools(super::VisibleTools::CatalogWithSearch);
         let mut journal = MemoryJournal::default();
@@ -3066,13 +3077,14 @@ mod tests {
         registry
             .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
             .expect("registry ok");
-        let authorizer = AllowAll;
+        let registry = Arc::new(registry);
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::clone(&registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -3133,13 +3145,13 @@ mod tests {
         };
         let mut registry = PluginRegistry::default();
         registry.register(provider).expect("registry ok");
-        let authorizer = AllowAll;
+
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::new(registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(AllowAll),
         );
         let mut journal = MemoryJournal::default();
 
@@ -3180,13 +3192,13 @@ mod tests {
         registry
             .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
             .expect("registry ok");
-        let authorizer = ApplicationAuthorizer::new(PermissionTier::ReadOnly);
+        let registry = Arc::new(registry);
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
-            &registry,
+            Arc::clone(&registry),
             &workspace.0,
-            &authorizer,
+            Arc::new(ApplicationAuthorizer::new(PermissionTier::ReadOnly)),
         );
         let mut journal = MemoryJournal::default();
 
@@ -3256,14 +3268,14 @@ mod tests {
             registry
                 .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
                 .expect("registry ok");
-            let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+            let registry = Arc::new(registry);
             let interceptor: Arc<dyn ApprovalInterceptor> = Arc::new(AskOnce);
             let builder = AgentLoop::new(
                 "provider.test",
                 "test-model",
-                &registry,
+                Arc::clone(&registry),
                 &workspace.0,
-                &authorizer,
+                Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution)),
             )
             .with_approval_opt(Some(interceptor), gateway)
             .with_event_bus(match bus {
@@ -3366,7 +3378,7 @@ mod tests {
 
     fn touches_registry(
         responses: VecDeque<ModelResponse>,
-    ) -> Result<(PluginRegistry, Arc<FileTouchesProvider>), Box<dyn std::error::Error>> {
+    ) -> Result<(Arc<PluginRegistry>, Arc<FileTouchesProvider>), Box<dyn std::error::Error>> {
         let provider = Arc::new(FileTouchesProvider {
             responses: Mutex::new(responses),
         });
@@ -3376,15 +3388,15 @@ mod tests {
         registry.register(crate::tools::EditFileTool)?;
         registry.register(crate::tools::DeleteFileTool)?;
         registry.register(crate::tools::RestoreFileTool)?;
-        Ok((registry, provider))
+        Ok((Arc::new(registry), provider))
     }
 
-    fn touches_agent<'a>(
-        registry: &'a PluginRegistry,
-        workspace: &'a PathBuf,
-        touches: &'a Mutex<Vec<crate::tools::FileTouch>>,
-        authorizer: &'a ApplicationAuthorizer,
-    ) -> AgentLoop<'a> {
+    fn touches_agent(
+        registry: Arc<PluginRegistry>,
+        workspace: &std::path::Path,
+        touches: Arc<Mutex<Vec<crate::tools::FileTouch>>>,
+        authorizer: Arc<ApplicationAuthorizer>,
+    ) -> AgentLoop {
         AgentLoop::new(
             "provider.test",
             "test-model",
@@ -3449,8 +3461,8 @@ mod tests {
 
         // 先造出 a.txt（v1）与 b.txt 的回收站条目：直接用工具在回合外准备。
         std::fs::write(workspace.0.join("a.txt"), "v1")?;
-        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-        let context = ToolContext::new(&workspace.0, &authorizer)?;
+        let _authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
+        let context = ToolContext::new(&workspace.0, Arc::new(AllowAll))?;
         crate::tools::WriteFileTool.execute(&json!({"path": "b.txt", "content": "x"}), &context)?;
         let deleted = crate::tools::DeleteFileTool.execute(&json!({"path": "b.txt"}), &context)?;
         let entry = deleted["entry_id"]
@@ -3490,9 +3502,9 @@ mod tests {
             })
             .collect::<VecDeque<_>>();
         let (registry, _provider) = touches_registry(filled)?;
-        let touches = Mutex::new(Vec::new());
-        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-        let agent = touches_agent(&registry, &workspace.0, &touches, &authorizer);
+        let touches = Arc::new(Mutex::new(Vec::new()));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let agent = touches_agent(registry, &workspace.0, Arc::clone(&touches), authorizer);
 
         let mut journal = MemoryJournal::default();
         agent.respond("touch files".to_owned(), &mut journal)?;
@@ -3554,9 +3566,9 @@ mod tests {
                 usage: None,
             },
         ]))?;
-        let touches = Mutex::new(Vec::new());
-        let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-        let agent = touches_agent(&registry, &workspace.0, &touches, &authorizer);
+        let touches = Arc::new(Mutex::new(Vec::new()));
+        let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        let agent = touches_agent(registry, &workspace.0, Arc::clone(&touches), authorizer);
 
         let mut journal = MemoryJournal::default();
         agent.respond("try delete".to_owned(), &mut journal)?;

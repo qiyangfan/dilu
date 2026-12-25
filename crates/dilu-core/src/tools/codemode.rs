@@ -11,7 +11,7 @@
 //! 借用在帧内有效，thread-local 状态执行完即清理（不跨 await / 线程）。
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use crate::ToolDefinition;
 use crate::plugins::{
     NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
 };
-use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
+use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
 
 /// 熔断四限（spec Requirement 3）。
 #[derive(Clone, Debug)]
@@ -52,7 +52,7 @@ impl Default for CodeModeLimits {
 /// 沙箱执行帧内可借用的宿主资源（注册表 + 当前 ToolContext）。
 struct HostFrame {
     registry: Option<Arc<SharedRegistry>>,
-    context: Option<*const ToolContext<'static>>,
+    context: Option<*const ToolContext>,
 }
 
 thread_local! {
@@ -96,7 +96,7 @@ impl CodeModeTool {
         }
     }
 
-    fn run_sandbox(&self, code: &str, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn run_sandbox(&self, code: &str, context: &ToolContext) -> Result<Value, ToolError> {
         let registry = self
             .registry
             .lock()
@@ -107,10 +107,8 @@ impl CodeModeTool {
             return Err(ToolError::new(ToolErrorKind::InvalidInput));
         };
         // SAFETY: 同一次 execute 同步帧内有效；FrameGuard 在帧尾清空。
-        let static_ptr: *const ToolContext<'_> = context;
-        let static_ptr: *const ToolContext<'static> = unsafe {
-            std::mem::transmute::<*const ToolContext<'_>, *const ToolContext<'static>>(static_ptr)
-        };
+        // 生命周期擦除已随 ToolContext 去 'a 化消失，此处仅存裸指针传递。
+        let static_ptr: *const ToolContext = context;
         HOST_FRAME.with(|slot| {
             slot.borrow_mut().registry = Some(registry);
             slot.borrow_mut().context = Some(static_ptr);
@@ -271,9 +269,10 @@ fn call_tool_entry(
     let Some(context_ptr) = context_ptr else {
         return r#"{"error":"authorization context unavailable"}"#.to_owned();
     };
-    let context: &ToolContext<'_> = unsafe { &*context_ptr };
+    let context: &ToolContext = unsafe { &*context_ptr };
 
-    let Some(action) = action_for(name, &args, context) else {
+    // 授权动作从工具自身推导（Tool::action 单一事实源），None 即 fail closed。
+    let Some(action) = tool.action(&args, context) else {
         return format!("{{\"error\":\"cannot authorize tool: {name}\"}}");
     };
 
@@ -281,35 +280,6 @@ fn call_tool_entry(
     match context.run_authorized(&action, || tool.execute(&args, context)) {
         Ok(value) => value.to_string(),
         Err(error) => format!("{{\"error\":\"{error}\"}}"),
-    }
-}
-
-/// 工具名 → 授权动作映射（与各工具 execute 内部一致，供门面预授权）。
-/// bash 工作区固定取 context.workspace_path()（与 BashTool 真实执行一致，
-/// 不信攻击者可控的 args.workspace——授权面与执行面必须同源）。
-fn action_for(name: &str, args: &Value, context: &ToolContext<'_>) -> Option<ToolAction> {
-    let path = |key: &str| args.get(key).and_then(Value::as_str).map(PathBuf::from);
-    match name {
-        "read_file" => Some(ToolAction::ReadFile {
-            path: path("path")?,
-        }),
-        "write_file" => Some(ToolAction::WriteFile {
-            path: path("path")?,
-        }),
-        "edit_file" => Some(ToolAction::EditFile {
-            path: path("path")?,
-        }),
-        "bash" => Some(ToolAction::RunCommand {
-            command: args.get("command")?.as_str()?.to_owned(),
-            workspace: context.workspace_path().to_path_buf(),
-        }),
-        "search_files" => Some(ToolAction::SearchFiles {
-            query: args.get("query")?.as_str()?.to_owned(),
-        }),
-        "web_search" => Some(ToolAction::WebSearch {
-            query: args.get("query")?.as_str()?.to_owned(),
-        }),
-        _ => None,
     }
 }
 
@@ -345,7 +315,7 @@ impl Tool for CodeModeTool {
         }
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let code = input
             .get("code")
             .and_then(Value::as_str)

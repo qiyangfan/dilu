@@ -43,7 +43,7 @@ impl Tool for MarkerTool {
     fn execute(
         &self,
         _: &serde_json::Value,
-        _: &dilu_core::tools::ToolContext<'_>,
+        _: &dilu_core::tools::ToolContext,
     ) -> Result<serde_json::Value, dilu_core::tools::ToolError> {
         Ok(json!({}))
     }

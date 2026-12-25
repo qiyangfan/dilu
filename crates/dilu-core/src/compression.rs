@@ -452,7 +452,7 @@ impl ToolResultOffloader {
     pub fn offload(
         &self,
         output: &str,
-        context: &ToolContext<'_>,
+        context: &ToolContext,
     ) -> Result<ToolResultView, ToolError> {
         if output.chars().count() <= TOOL_RESULT_LIMIT_CHARS {
             return Ok(ToolResultView {
@@ -477,7 +477,7 @@ impl ToolResultOffloader {
 }
 
 fn write_staged_result(
-    context: &ToolContext<'_>,
+    context: &ToolContext,
     output: &str,
     file_stem: &str,
 ) -> Result<bool, ToolError> {
@@ -645,7 +645,7 @@ mod tests {
     fn keeps_results_at_the_character_limit_inline() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let authorizer = AllowAll;
-        let context = ToolContext::new(workspace.path(), &authorizer)?;
+        let context = ToolContext::new(workspace.path(), Arc::new(authorizer.clone()))?;
         let output = "x".repeat(50_000);
 
         let view = ToolResultOffloader.offload(&output, &context)?;
@@ -661,7 +661,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let authorizer = AllowAll;
-        let context = ToolContext::new(workspace.path(), &authorizer)?;
+        let context = ToolContext::new(workspace.path(), Arc::new(authorizer.clone()))?;
         let output = "é".repeat(50_001);
 
         let view = ToolResultOffloader.offload(&output, &context)?;
@@ -687,7 +687,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let authorizer = AllowAll;
-        let context = ToolContext::new(workspace.path(), &authorizer)?;
+        let context = ToolContext::new(workspace.path(), Arc::new(authorizer.clone()))?;
         let output = "x".repeat(50_001);
         let stem = ".dilu-tool-result-test";
         let final_path = workspace.path().join(format!("{stem}.txt"));
@@ -703,7 +703,7 @@ mod tests {
     fn denied_offload_does_not_create_an_artifact() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let authorizer = DenyWrites;
-        let context = ToolContext::new(workspace.path(), &authorizer)?;
+        let context = ToolContext::new(workspace.path(), Arc::new(authorizer.clone()))?;
         let output = "x".repeat(50_001);
 
         let result = ToolResultOffloader.offload(&output, &context);
@@ -964,6 +964,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct AllowAll;
 
     impl ToolAuthorizer for AllowAll {
@@ -972,6 +973,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct DenyWrites;
 
     impl ToolAuthorizer for DenyWrites {

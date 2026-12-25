@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // 集成测试豁免（GATES 测试口径）
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
@@ -42,16 +42,10 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn workspace_path(ws: &TempWorkspace) -> &'static Path {
-    Box::leak(ws.0.clone().into_boxed_path())
-}
-
-fn context_with(tier: PermissionTier, ws: &TempWorkspace) -> ToolContext<'static> {
-    let authorizer: &'static ApplicationAuthorizer =
-        Box::leak(Box::new(ApplicationAuthorizer::new(tier)));
-    let path = workspace_path(ws);
+fn context_with(tier: PermissionTier, ws: &TempWorkspace) -> ToolContext {
+    let authorizer = std::sync::Arc::new(ApplicationAuthorizer::new(tier));
     // temp_dir 下打开失败属环境性故障。
-    match ToolContext::build(path, authorizer).finish() {
+    match ToolContext::build(&ws.0, authorizer).finish() {
         Ok(context) => context,
         Err(_) => unreachable!(),
     }

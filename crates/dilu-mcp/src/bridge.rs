@@ -101,7 +101,7 @@ impl Tool for McpBridge {
         self.definition.clone()
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let action = ToolAction::McpCall {
             server: self.server.clone(),
             tool: self.tool.clone(),
@@ -122,6 +122,8 @@ impl Tool for McpBridge {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)] // 测试代码 crate 内放行（项目规范）
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
     use crate::McpServerConfig;
@@ -140,13 +142,10 @@ mod tests {
 
     /// 只读/执行档上下文：authorizer 泄漏静态化（测试进程内数量有限）。
     /// workspace 路径先规格化成 'static，避免 TempDir 借用跨返回值。
-    fn context(tier: PermissionTier) -> (tempfile::TempDir, ToolContext<'static>) {
-        let authorizer: &'static ApplicationAuthorizer =
-            Box::leak(Box::new(ApplicationAuthorizer::new(tier)));
+    fn context(tier: PermissionTier) -> (tempfile::TempDir, ToolContext) {
+        let authorizer = Arc::new(ApplicationAuthorizer::new(tier));
         let dir = tempfile::tempdir().expect("workspace");
-        let leaked_path: &'static std::path::Path =
-            Box::leak(dir.path().to_path_buf().into_boxed_path());
-        let context = ToolContext::build(leaked_path, authorizer)
+        let context = ToolContext::build(dir.path(), authorizer)
             .finish()
             .expect("context");
         (dir, context)
