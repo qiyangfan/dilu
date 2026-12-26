@@ -284,18 +284,30 @@ fn run_hook_process(command: &[String], payload: &Value) -> HookOutcome {
     let Some((program, args)) = command.split_first() else {
         return HookOutcome::Failed("empty command".to_owned());
     };
-    let mut child = match Command::new(program)
-        .args(args)
-        // 密钥路径默认减法（宪法 Article 3）：hook 子进程环境 env_clear +
-        // 白名单注入，不透传 KEY/SECRET/TOKEN；hook 输入走 stdin payload。
-        .env_clear()
-        .envs(shell_environment())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    // Linux 上刚写完的脚本可能仍被短暂持有写打开计数（ETXTBSY，微秒级瞬态）；
+    // 仅对 ETXTBSY 重试一次，其余错误仍立即 fail closed。
+    let spawn = || {
+        Command::new(program)
+            .args(args)
+            // 密钥路径默认减法（宪法 Article 3）：hook 子进程环境 env_clear +
+            // 白名单注入，不透传 KEY/SECRET/TOKEN；hook 输入走 stdin payload。
+            .env_clear()
+            .envs(shell_environment())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let mut child = match spawn() {
         Ok(child) => child,
+        Err(error) if error.raw_os_error() == Some(26) => {
+            // 26 = ETXTBSY（Linux/BSD 同号）：见上方注释。
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            match spawn() {
+                Ok(child) => child,
+                Err(error) => return HookOutcome::Failed(format!("spawn failed: {error}")),
+            }
+        }
         Err(error) => return HookOutcome::Failed(format!("spawn failed: {error}")),
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -724,6 +736,31 @@ mod tests {
         let payload = json!({"event": "session_start"});
         let outcome = run_hook_process(&["/usr/bin/true".to_owned()], &payload);
         assert_eq!(outcome, HookOutcome::Allowed);
+        Ok(())
+    }
+
+    /// ETXTBSY 回归测试（确定性，unix）：外部持有写 fd 时首次 spawn 必撞
+    /// Text file busy，fd 于 5ms 释放、重试定在 50ms —— 重试应成功。
+    /// 锁死 run_hook_process 的瞬态重试路径，被删即红。
+    #[cfg(unix)]
+    #[test]
+    fn run_hook_process_recovers_from_etxtbsy() -> std::io::Result<()> {
+        let root = TempWorkspace::new()?;
+        let sink = root.path().join("env.txt");
+        let script = root.path().join("dump.sh");
+        let sink_display = sink.display().to_string();
+        std::fs::write(&script, format!("#!/bin/sh\nenv > \"{sink_display}\"\n"))?;
+        make_executable(&script);
+        // 故意持有写打开：writecount ≥1，首次 spawn 必 ETXTBSY。
+        let pin = std::fs::OpenOptions::new().write(true).open(&script)?;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(pin);
+        });
+        let event = LifecycleEvent::pre_tool_use("bash", None);
+        let outcome = run_hook_process(&[script.to_string_lossy().into_owned()], &event.to_json());
+        assert_eq!(outcome, HookOutcome::Allowed);
+        assert!(sink.exists(), "ETXTBSY 重试后 hook 必须成功执行");
         Ok(())
     }
 

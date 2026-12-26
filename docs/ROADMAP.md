@@ -132,10 +132,12 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
 
 ## M2 — 差异化三支柱立住（安全专项）
 
-- [ ] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
+- [x] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
       macOS Seatbelt 动态 SBPL；Linux 默认 Landlock + seccomp；Windows 受限令牌简版并明示弱点）
-      —— 代码与测试已全部落地（os-sandbox change 16/21，ADR-0020 Linux namespace egress）；
-      剩 Linux 真机复验 4 条（外部阻塞：需有 Linux 内核/外网的机器），归档待此项全绿
+      （2026-12-26 os-sandbox change 归档 2026-12-26-os-sandbox；Linux 裸机真机复验全绿
+      —— Ubuntu 26.04.1 + kernel 7.0.0-48，userns 放开后 16 测试全真跑；ADR-0020
+      Linux namespace egress；附带修复 ETXTBSY 瞬态（内核 7.0 close 后 i_writecount
+      释放延迟）单次重试）
 - [x] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
       （2026-12-23 egress-proxy change 归档 2026-12-23-egress-proxy；Linux 侧 ADR-0020 namespace+relay）
 - [x] hooks / 配置 / 技能哈希信任 + 项目信任闸（2026-12-23 project-trust change 归档

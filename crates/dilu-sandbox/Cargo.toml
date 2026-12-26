@@ -21,5 +21,11 @@ name = "helper-carrier"
 harness = false
 path = "tests/helper-carrier/main.rs"
 
+[[test]]
+# 沙箱目标探针（Linux 真机端到端用例把 exec 目标指向它，用退出码断言边界）。
+name = "sandbox-probe"
+harness = false
+path = "tests/sandbox-probe/main.rs"
+
 [lints]
 workspace = true

@@ -277,7 +277,9 @@ pub mod sys {
                 libc::SYS_mount_setattr,
                 fd,
                 empty.as_ptr(),
-                libc::AT_RECURSIVE as u32,
+                // AT_EMPTY_PATH：fd 是 detached tree，必须显式声明空路径。
+                // 内核 7.0 起（空路径不声明即 ENOENT）；旧内核兼容同一标志。
+                (libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as u32,
                 std::ptr::addr_of_mut!(attr),
                 std::mem::size_of::<libc::mount_attr>(),
             )
@@ -298,7 +300,8 @@ pub mod sys {
                 empty.as_ptr(),
                 libc::AT_FDCWD,
                 target_c.as_ptr(),
-                0u32,
+                // detached tree 源端同样要求 F_EMPTY_PATH（内核 7.0 起 ENOENT）。
+                libc::MOVE_MOUNT_F_EMPTY_PATH,
             )
         } as std::os::raw::c_long;
         // SAFETY: fd 有效。
@@ -403,7 +406,21 @@ pub mod sys {
         pointers.push(std::ptr::null());
         // SAFETY: 指针数组以 null 结尾；execv 语义即替换映像，失败才返回。
         unsafe { libc::execv(cstrings[0].as_ptr(), pointers.as_ptr()) };
-        std::io::Error::last_os_error()
+        let mut exec_err = std::io::Error::last_os_error();
+        // 内核 7.0 起 close→execv 的 i_writecount 释放有微秒级延迟：刚写完
+        // 即 exec 的脚本会撞 ETXTBSY（实测 200µs 后必落定），单次重试留足余量。
+        if exec_err.raw_os_error() == Some(libc::ETXTBSY) {
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 50_000_000,
+            };
+            // SAFETY: nanosleep 纯等待，无副作用。
+            unsafe { libc::nanosleep(&ts, std::ptr::null_mut()) };
+            // SAFETY: 同上，参数与首次调用一致。
+            unsafe { libc::execv(cstrings[0].as_ptr(), pointers.as_ptr()) };
+            exec_err = std::io::Error::last_os_error();
+        }
+        exec_err
     }
 
     /// 以真实字节读 stdin 到上限（超限即错，不静默截断）。
@@ -693,6 +710,15 @@ mod orchestration {
             .map_err(|e| HelperStepError::Setup(format!("capdrop: {e}")))?;
         super::sys::close_inherited_fds_except(super::HELPER_EXEC_FD)
             .map_err(|e| HelperStepError::Setup(format!("close fds: {e}")))?;
+        // dup2 会清掉 HELPER_EXEC_FD 的 O_CLOEXEC（launcher 侧 pipe2 的标志管
+        // 不到 dup 出来的新 fd）；exec 成功必须由内核关它（EOF=成功信号），
+        // 否则信号 fd 泄漏进目标，launcher 等不到 EOF（真机复验发现）。
+        // SAFETY: fcntl 单调用；fd 为父侧注入的合法管道写端。
+        if unsafe { libc::fcntl(super::HELPER_EXEC_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(HelperStepError::Setup(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
         let exec_error = super::sys::exec_target(&request.target_argv);
         // exec 失败：向父进程发错误字节再退出（父侧据此与"目标正常退出"区分）。
         // SAFETY: HELPER_EXEC_FD 为父侧注入的合法管道写端；写失败不影响退出码。
@@ -709,6 +735,9 @@ mod orchestration {
     fn run_relay_inner(port: u16, bridge_socket: &[u8]) -> ! {
         let bridge = PathBuf::from(std::ffi::OsStr::from_bytes(bridge_socket));
         let setup = || -> std::io::Result<()> {
+            // 关掉继承的握手管道：relay 长期存活，若持有 exec 信号 fd，
+            // launcher 会永远等不到 EOF（egress 模式启动超时的根因）。
+            super::sys::close_inherited_fds()?;
             super::sys::set_parent_death_signal(libc::SIGKILL)?;
             // PDEATHSIG 与 fork 之间的孤儿窗口：父已死则立即退出。
             // SAFETY: getppid 无参数无返回值检查，纯读取内核状态。
