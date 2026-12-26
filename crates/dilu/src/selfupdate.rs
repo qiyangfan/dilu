@@ -218,17 +218,29 @@ fn replace_binary(current_exe: &std::path::Path, bytes: &[u8]) -> Result<(), Upd
 
 /// 生产下载通道：ureq 同步 GET，限读上限（design D1）。
 pub fn ureq_runner() -> impl Fn(&str) -> Result<Vec<u8>, UpdateError> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(120))
+    // ureq 3 的 native-tls 从不自动启用，必须显式配在 agent 上，
+    // 否则 https 下载在运行时才失败；根证书用系统证书库（同 ADR-0011 口径）。
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
+    let agent = ureq::config::Config::builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_global(Some(std::time::Duration::from_secs(120)))
+        .tls_config(tls)
+        .build()
+        .new_agent();
     move |url| {
         let response = agent
             .get(url)
             .call()
             .map_err(|_| UpdateError::DownloadFailed)?;
         let mut body = Vec::new();
-        let mut reader = response.into_reader().take((MAX_ARTIFACT_BYTES + 1) as u64);
+        let mut reader = response
+            .into_parts()
+            .1
+            .into_reader()
+            .take((MAX_ARTIFACT_BYTES + 1) as u64);
         std::io::Read::read_to_end(&mut reader, &mut body)
             .map_err(|_| UpdateError::DownloadFailed)?;
         if body.len() > MAX_ARTIFACT_BYTES {

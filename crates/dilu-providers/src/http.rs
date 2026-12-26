@@ -1,6 +1,5 @@
 use std::io::Read;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use dilu_core::{ProviderError, ProviderErrorKind};
@@ -54,15 +53,18 @@ impl ProviderHttpClient {
     }
 
     fn with_timeout(timeout: Duration) -> Result<Self, ProviderError> {
-        let connector = native_tls::TlsConnector::new()
-            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(timeout)
-            .timeout_read(timeout)
-            .timeout_write(timeout)
-            .redirects(0)
-            .tls_connector(Arc::new(connector))
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
+        let agent = ureq::config::Config::builder()
+            .timeout_connect(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .timeout_send_body(Some(timeout))
+            .max_redirects(0)
+            .tls_config(tls)
+            .build()
+            .new_agent();
 
         Ok(Self { agent })
     }
@@ -75,12 +77,12 @@ impl ProviderHttpClient {
     ) -> Result<Value, ProviderError> {
         let mut request = self.agent.post(url);
         for (name, value) in headers {
-            request = request.set(name, value);
+            request = request.header(*name, *value);
         }
 
         let response = match request.send_json(body) {
             Ok(response) => response,
-            Err(ureq::Error::Status(status, _)) => {
+            Err(ureq::Error::StatusCode(status)) => {
                 return Err(ProviderError::new(
                     ProviderErrorKind::HttpStatus,
                     Some(status),
@@ -89,7 +91,7 @@ impl ProviderHttpClient {
             Err(_) => return Err(ProviderError::new(ProviderErrorKind::Transport, None)),
         };
 
-        let status = response.status();
+        let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(ProviderError::new(
                 ProviderErrorKind::HttpStatus,
@@ -98,7 +100,11 @@ impl ProviderHttpClient {
         }
 
         let mut body = Vec::new();
-        let mut reader = response.into_reader().take((MAX_RESPONSE_BYTES + 1) as u64);
+        let mut reader = response
+            .into_parts()
+            .1
+            .into_reader()
+            .take((MAX_RESPONSE_BYTES + 1) as u64);
         reader
             .read_to_end(&mut body)
             .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?;
