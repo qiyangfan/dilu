@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
+use dilu_core::ProviderError;
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::tools::{WebSearchError, WebSearchProvider, WebSearchResult};
-use dilu_core::{ProviderError, ProviderErrorKind};
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
+use crate::util::require_api_key;
 
 pub struct GeminiWebSearchProvider {
     client: ProviderHttpClient,
@@ -37,12 +38,7 @@ impl GeminiWebSearchProvider {
     }
 
     fn build(endpoint: String, api_key: String, model: String) -> Result<Self, ProviderError> {
-        if api_key.trim().is_empty() {
-            return Err(ProviderError::new(
-                ProviderErrorKind::MissingCredential,
-                None,
-            ));
-        }
+        let api_key = require_api_key(api_key)?;
         Ok(Self {
             client: ProviderHttpClient::new()?,
             endpoint,

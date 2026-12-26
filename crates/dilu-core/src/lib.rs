@@ -11,9 +11,11 @@ pub mod plugins;
 pub mod skills;
 pub mod symbol;
 pub mod syntax;
+pub mod task_budget;
 pub mod tools;
 pub mod trace;
 pub mod trust;
+pub(crate) mod virtual_tools;
 
 use std::collections::{BTreeMap, BTreeSet};
 

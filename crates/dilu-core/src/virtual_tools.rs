@@ -1,0 +1,150 @@
+//! 虚拟工具执行体（plugin_manager / tool_catalog / tool_search），从 agent.rs 拆出
+//! （B2-c）。它们不进注册表：plugin_manager 是注册表操作本身，tool_catalog/search
+//! 是定义面只读查询。AgentLoop 的调用点只保留一行特判，依赖经 `VirtualDeps`
+//! 显式穿线，不把 AgentLoop 私有字段面外泄。
+
+use serde_json::{Value, json};
+
+use crate::approval::{ApprovalAuditName, ApprovalSeamPolicy, enforce_action_approval};
+use crate::plugins::PluginRegistry;
+use crate::tools::{AuthorizationDecision, ToolAction, ToolAuthorizer};
+use crate::{Message, Role};
+
+/// 虚拟工具执行所需的 AgentLoop 依赖快照（借用型，零拷贝）。
+pub(super) struct VirtualDeps<'a> {
+    pub registry: &'a PluginRegistry,
+    pub authorizer: &'a dyn ToolAuthorizer,
+    pub tool_allowlist: Option<&'a [String]>,
+    pub event_bus: &'a crate::events::EventBus,
+    pub approval_interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
+    pub approval_gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
+    pub approval_cache: Option<&'a crate::approval::ApprovalCacheState>,
+}
+
+/// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
+/// list 虽只读，但同一动作面统一审批，避免策略双轨（plugin-manager D0）。
+pub(super) fn execute_plugin_manager_tool(
+    deps: VirtualDeps<'_>,
+    call_id: &str,
+    arguments: &Value,
+) -> Message {
+    // 名单与注册工具同口径（P1-3）：plugin_manager 能改能力面并清审批缓存，
+    // 不足「目录查询无危害」类；profile 子代理名单不含它即拒，通用委托不受影响。
+    if let Some(allowlist) = deps.tool_allowlist
+        && !allowlist.iter().any(|allowed| allowed == "plugin_manager")
+    {
+        return tool_error_message(call_id, "Tool is outside the delegated tool scope.");
+    }
+    let payload = (|| -> Result<Value, String> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required string field 'action'".to_owned())?;
+        // 授权在解析出动作后一次判定：整个 plugin_manager 动作面按执行类审批。
+        if deps.authorizer.authorize(&ToolAction::ManagePlugins) != AuthorizationDecision::Allowed {
+            return Err("denied".to_owned());
+        }
+        // 审批拦截缝（approval-engine delta SHALL）：档位放行的执行类动作
+        // 仍须过拦截器；Deny/Ask无网关（headless）一律拒绝（fail closed）。
+        // 决策树单源化（B3）：与宿主工具缝共用 approval 模块的样本，
+        // 历史偏差（批准不入缓存、rationale 不透传、文案前缀、账面口径）
+        // 全部落在本缝 policy，不再靠注释对账。
+        enforce_action_approval(
+            Some(deps.event_bus),
+            deps.approval_interceptor,
+            deps.approval_gateway,
+            &ToolAction::ManagePlugins,
+            deps.authorizer.tier(),
+            ApprovalAuditName::Fixed("manage_plugins"),
+            ApprovalSeamPolicy {
+                note_approval: false,
+                pass_rationale: false,
+                prompt_outcome_source: None,
+                decline_denial_audit: true,
+                deny_prefix: Some("approval denied"),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        match action {
+            "list" => serde_json::to_value(deps.registry.list_plugins())
+                .map_err(|error| error.to_string()),
+            "enable" | "disable" => {
+                let id = arguments
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing required string field 'plugin'".to_owned())?;
+                deps.registry
+                    .set_enabled(id, action == "enable")
+                    .map_err(|error| error.to_string())?;
+                // 授权缓存随遮蔽集变更失效（ADR-0016 决策 7；approval-cache
+                // 场景 3）：启停任一方向都清空进程内批准，动作重新询问。
+                if let Some(cache) = deps.approval_cache {
+                    cache.invalidate_all();
+                }
+                Ok(json!({"id": id, "enabled": action == "enable"}))
+            }
+            other => Err(format!(
+                "unknown action '{other}'; expected list, enable or disable"
+            )),
+        }
+    })();
+    let content = match payload {
+        Ok(value) => value.to_string(),
+        // 错误文案含模型可控的插件 ID，必须经 json! 转义，不能手拼 JSON 字符串。
+        Err(error) => json!({"error": error}).to_string(),
+    };
+    Message {
+        role: Role::Tool,
+        content,
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    }
+}
+
+/// 虚拟工具执行：tool_catalog 返回目录 JSON；tool_search 子串匹配
+/// 名称与描述，命中返回完整定义数组。纯只读查询，不走授权动作；
+/// 定义面按名单过滤（P2-1）：与模型可见面一致，名单外定义不泄露。
+pub(super) fn execute_virtual_tool(
+    deps: VirtualDeps<'_>,
+    call_id: &str,
+    name: &str,
+    arguments: &Value,
+) -> Message {
+    let mut definitions = deps.registry.tool_definitions();
+    if let Some(allowlist) = deps.tool_allowlist {
+        definitions.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
+    }
+    let payload = if name == "tool_catalog" {
+        serde_json::to_value(&definitions).unwrap_or_else(|_| Value::Array(vec![]))
+    } else {
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        let hits: Vec<crate::ToolDefinition> = definitions
+            .into_iter()
+            .filter(|definition| {
+                definition.name.to_lowercase().contains(&query)
+                    || definition.description.to_lowercase().contains(&query)
+            })
+            .collect();
+        serde_json::to_value(&hits).unwrap_or_else(|_| Value::Array(vec![]))
+    };
+    Message {
+        role: Role::Tool,
+        content: payload.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    }
+}
+
+/// 工具错误消息统一组装（agent.rs 的同名自由函数移入，原处 re-export）。
+pub(super) fn tool_error_message(call_id: &str, error: &str) -> Message {
+    Message {
+        role: Role::Tool,
+        content: json!({"error": error}).to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    }
+}

@@ -8,25 +8,24 @@ mod web;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cap_std::fs::Dir;
 use serde_json::Value;
 
 use crate::ToolDefinition;
-use crate::approval::{
-    ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, prompt_request,
-};
+use crate::approval::{ApprovalGateway, ApprovalInterceptor};
 use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
 
 use crate::tools::delegate::DelegateTool;
 
+pub use crate::compression::{InvertedSearchIndex, SearchIndex};
 pub use background::{BackgroundStatusTool, BackgroundTaskTable};
 pub use codemode::{CodeModeLimits, CodeModeTool};
 pub use context::{
     ContextCompressTool, ContextControl, ContextDecompressTool, ContextSearchTool,
-    ContextStatusTool, OverlayUpdate,
+    ContextStatusTool, FoldLedgerEvent, OverlayUpdate,
 };
 pub use file::{
     DeleteFileTool, EditFileTool, FileTouch, ReadFileTool, RestoreFileTool, WriteFileTool,
@@ -223,6 +222,11 @@ pub struct ToolContext {
     project_instructions: Option<String>,
     /// 继承的上下文压缩阈值（1.6）：Some 时子代理同口径压缩自己的模型视图。
     context_token_limit: Option<u32>,
+    /// 经济闸门参数（auto-compression-economics D7）：子代理同口径。
+    fold_gate_config: crate::compression::FoldGateConfig,
+    /// 回退摘要熔断器共享槽（评审 A2）：与 AgentLoop 自动压缩路共用同一
+    /// SummaryFallback；None = 工具路首次压缩时自建（行为同前，无共享计数）。
+    summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
     file_touch_capture: bool,
     file_touch_prior: std::sync::Mutex<Option<crate::tools::file::FileTouchPrior>>,
 }
@@ -249,6 +253,8 @@ impl ToolContext {
             task_budget: None,
             project_instructions: None,
             context_token_limit: None,
+            fold_gate_config: crate::compression::FoldGateConfig::default(),
+            summary_fallback: None,
             file_touch_capture: false,
         }
     }
@@ -257,31 +263,7 @@ impl ToolContext {
         workspace_path: impl AsRef<Path>,
         authorizer: Arc<dyn ToolAuthorizer>,
     ) -> Result<Self, ToolError> {
-        let workspace_path =
-            std::fs::canonicalize(workspace_path).map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        Ok(Self {
-            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
-            workspace,
-            workspace_path,
-            authorizer,
-            background_tasks: None,
-            context_control: None,
-            syntax_validator: None,
-            symbol_enhancer: None,
-            sandbox: None,
-            approval: None,
-            approval_gateway: None,
-            delegation_depth: 0,
-            event_bus: None,
-            delegation_notes: std::sync::Mutex::new(Vec::new()),
-            task_budget: None,
-            project_instructions: None,
-            context_token_limit: None,
-            file_touch_capture: false,
-            file_touch_prior: std::sync::Mutex::new(None),
-        })
+        Self::build(workspace_path, authorizer).finish()
     }
 
     /// 接入后台任务表；未接入时 bash 超时返回类型化错误而非转后台。
@@ -290,31 +272,9 @@ impl ToolContext {
         authorizer: Arc<dyn ToolAuthorizer>,
         background_tasks: BackgroundTaskTable,
     ) -> Result<Self, ToolError> {
-        let workspace_path =
-            std::fs::canonicalize(workspace_path).map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        Ok(Self {
-            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
-            workspace,
-            workspace_path,
-            authorizer,
-            background_tasks: Some(background_tasks),
-            context_control: None,
-            syntax_validator: None,
-            symbol_enhancer: None,
-            sandbox: None,
-            approval: None,
-            approval_gateway: None,
-            delegation_depth: 0,
-            event_bus: None,
-            delegation_notes: std::sync::Mutex::new(Vec::new()),
-            task_budget: None,
-            project_instructions: None,
-            context_token_limit: None,
-            file_touch_capture: false,
-            file_touch_prior: std::sync::Mutex::new(None),
-        })
+        Self::build(workspace_path, authorizer)
+            .with_background_tasks(background_tasks)
+            .finish()
     }
 
     /// 接入上下文控制句柄；未接入时四个 context_* 工具返回类型化错误。
@@ -323,31 +283,9 @@ impl ToolContext {
         authorizer: Arc<dyn ToolAuthorizer>,
         context_control: Arc<ContextControl>,
     ) -> Result<Self, ToolError> {
-        let workspace_path =
-            std::fs::canonicalize(workspace_path).map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        Ok(Self {
-            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
-            workspace,
-            workspace_path,
-            authorizer,
-            background_tasks: None,
-            context_control: Some(context_control),
-            syntax_validator: None,
-            symbol_enhancer: None,
-            sandbox: None,
-            approval: None,
-            approval_gateway: None,
-            delegation_depth: 0,
-            event_bus: None,
-            delegation_notes: std::sync::Mutex::new(Vec::new()),
-            task_budget: None,
-            project_instructions: None,
-            context_token_limit: None,
-            file_touch_capture: false,
-            file_touch_prior: std::sync::Mutex::new(None),
-        })
+        Self::build(workspace_path, authorizer)
+            .with_context_control(context_control)
+            .finish()
     }
 
     /// 接入语法校验器；未接入时写路径工具跳过校验（旧行为）。
@@ -356,31 +294,9 @@ impl ToolContext {
         authorizer: Arc<dyn ToolAuthorizer>,
         syntax_validator: Arc<SyntaxValidator>,
     ) -> Result<Self, ToolError> {
-        let workspace_path =
-            std::fs::canonicalize(workspace_path).map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        let workspace = Dir::open_ambient_dir(&workspace_path, cap_std::ambient_authority())
-            .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        Ok(Self {
-            read_policy: crate::tools::read_policy::ReadPolicy::load(&workspace),
-            workspace,
-            workspace_path,
-            authorizer,
-            background_tasks: None,
-            context_control: None,
-            syntax_validator: Some(syntax_validator),
-            symbol_enhancer: None,
-            sandbox: None,
-            approval: None,
-            approval_gateway: None,
-            delegation_depth: 0,
-            event_bus: None,
-            delegation_notes: std::sync::Mutex::new(Vec::new()),
-            task_budget: None,
-            project_instructions: None,
-            context_token_limit: None,
-            file_touch_capture: false,
-            file_touch_prior: std::sync::Mutex::new(None),
-        })
+        Self::build(workspace_path, authorizer)
+            .with_syntax_validator(syntax_validator)
+            .finish()
     }
 
     pub fn background_tasks(&self) -> Option<&BackgroundTaskTable> {
@@ -475,6 +391,11 @@ pub struct ToolContextBuilder {
     task_budget: Option<Arc<crate::agent::TaskBudget>>,
     /// 继承的上下文压缩阈值（1.6）。
     context_token_limit: Option<u32>,
+    /// 经济闸门参数（auto-compression-economics D7）：delegate 组装子代理
+    /// 时同面注入。
+    fold_gate_config: crate::compression::FoldGateConfig,
+    /// 回退摘要熔断器共享槽（评审 A2）。
+    summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
     file_touch_capture: bool,
     /// 父项目指令（P2-3）：delegate 组装子代理时同面注入。
     project_instructions: Option<String>,
@@ -503,7 +424,9 @@ impl ToolContextBuilder {
             approval_gateway: self.approval_gateway,
             task_budget: self.task_budget,
             context_token_limit: self.context_token_limit,
+            fold_gate_config: self.fold_gate_config,
             project_instructions: self.project_instructions,
+            summary_fallback: self.summary_fallback,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
             file_touch_capture: self.file_touch_capture,
             file_touch_prior: std::sync::Mutex::new(None),
@@ -525,6 +448,14 @@ impl ToolContext {
     /// 继承的上下文压缩阈值（1.6）：delegate 组装子代理时同口径注入。
     pub fn context_token_limit(&self) -> Option<u32> {
         self.context_token_limit
+    }
+
+    /// 回退摘要熔断器共享槽（评审 A2）：context_compress 工具路用它与
+    /// AgentLoop 自动压缩路共用熔断计数；None = 工具路自建私有熔断器。
+    pub fn summary_fallback_slot(
+        &self,
+    ) -> Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>> {
+        self.summary_fallback.clone()
     }
 
     /// 审计事件总线注入（测试直构造路径）：不调 = 不发射。
@@ -566,24 +497,9 @@ impl ToolContext {
             _ => return,
         };
 
-        let (resolved, existed) = match self.workspace.canonicalize(path) {
-            Ok(resolved) => (resolved, true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(file_name) = path.file_name() else {
-                    return;
-                };
-                let parent = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty());
-                let parent = parent.unwrap_or_else(|| Path::new("."));
-                match self.workspace.canonicalize(parent) {
-                    Ok(parent) => (parent.join(file_name), false),
-                    Err(_) => (path.to_path_buf(), true),
-                }
-            }
-            Err(_) => (path.to_path_buf(), true),
+        let Some((resolved, existed)) = self.resolve_touch_target(path) else {
+            return;
         };
-
         let mut touch = crate::tools::file::FileTouchPrior {
             path: resolved.clone(),
             existed,
@@ -594,36 +510,69 @@ impl ToolContext {
             && self.read_policy.is_denied(&resolved)
                 == crate::tools::read_policy::DenyDecision::Allowed
         {
-            match self.workspace.metadata(&resolved) {
-                Ok(metadata) if metadata.is_file() => {
-                    if metadata.len() > crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT {
-                        touch.oversize = true;
-                    } else if let Ok(file) = self.workspace.open(&resolved) {
-                        let mut bytes = Vec::new();
-                        use std::io::Read as _;
-                        match file
-                            .take(crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT + 1)
-                            .read_to_end(&mut bytes)
-                        {
-                            Ok(_)
-                                if bytes.len() as u64
-                                    <= crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT =>
-                            {
-                                touch.prior = Some(bytes);
-                            }
-                            Ok(_) => touch.oversize = true,
-                            Err(_) => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
+            let (prior, oversize) = self.read_prior_snapshot(&resolved);
+            touch.prior = prior;
+            touch.oversize = oversize;
         }
         let mut pending = self
             .file_touch_prior
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *pending = Some(touch);
+    }
+
+    /// 把输入路径折算成「工作区内绝对路径 + 是否已存在」：目标已存在直接
+    /// canonicalize；NotFound 时用父目录解析 + 文件名拼装（新建文件场景）；
+    /// 父目录也解析不了或其他错误退回原路径并按已存在处理（后续读取自然
+    /// 失败）。拿不到文件名的路径（根/尾段 `..`）返回 None 放弃捕获。
+    fn resolve_touch_target(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        match self.workspace.canonicalize(path) {
+            Ok(resolved) => Some((resolved, true)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let file_name = path.file_name()?;
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty());
+                let parent = parent.unwrap_or_else(|| Path::new("."));
+                match self.workspace.canonicalize(parent) {
+                    Ok(parent) => Some((parent.join(file_name), false)),
+                    Err(_) => Some((path.to_path_buf(), true)),
+                }
+            }
+            Err(_) => Some((path.to_path_buf(), true)),
+        }
+    }
+
+    /// 已存在目标的改动前快照：返回 (快照字节, 是否超限)。只对策略放行的
+    /// 常规文件读；超限标记 oversize 不读内容；打开/读取失败静默降级为
+    /// 无快照（快照是回滚辅助，不是主链路，不阻塞写入）。
+    fn read_prior_snapshot(&self, resolved: &Path) -> (Option<Vec<u8>>, bool) {
+        match self.workspace.metadata(resolved) {
+            Ok(metadata) if metadata.is_file() => {
+                if metadata.len() > crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT {
+                    return (None, true);
+                }
+                if let Ok(file) = self.workspace.open(resolved) {
+                    let mut bytes = Vec::new();
+                    use std::io::Read as _;
+                    match file
+                        .take(crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT + 1)
+                        .read_to_end(&mut bytes)
+                    {
+                        Ok(_)
+                            if bytes.len() as u64
+                                <= crate::tools::file::FILE_TOUCH_SNAPSHOT_LIMIT =>
+                        {
+                            return (Some(bytes), false);
+                        }
+                        Ok(_) => return (None, true),
+                        Err(_) => {}
+                    }
+                }
+                (None, false)
+            }
+            _ => (None, false),
+        }
     }
 
     pub(crate) fn take_file_touch_prior(&self) -> Option<crate::tools::file::FileTouchPrior> {
@@ -655,81 +604,24 @@ impl ToolContext {
     }
 
     /// 审批拦截点（approval-engine design D2）：档位判定之后、工具执行之前。
+    /// 决策树单源化（B3）：逐分支行为见 approval::enforce_action_approval。
     /// Deny 带理由进错误 detail；Ask 无网关 / 拒绝 / 超时一律拒绝（fail closed）。
     fn enforce_approval(&self, action: &ToolAction) -> Result<(), ToolError> {
-        let Some(interceptor) = self.approval.as_deref() else {
-            return Ok(());
-        };
-        match interceptor.decide(action, self.authorizer.tier()) {
-            ApprovalDecision::Allow => Ok(()),
-            ApprovalDecision::Deny(reason) => {
-                // 审批面补记（宪法 Article 8）：档位事件已记 allowed，此处以
-                // source=approval_interceptor 补一条 denied，账面与结果一致。
-                self.emit_approval_denial(action, "approval_interceptor");
-                Err(ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(reason))
-            }
-            ApprovalDecision::Ask(rationale) => match self.approval_gateway.as_deref() {
-                Some(gateway) => {
-                    let mut request = prompt_request(action);
-                    request.rationale = rationale;
-                    let outcome = gateway.prompt(request);
-                    let decision = matches!(outcome, PromptOutcome::Approved);
-                    self.emit_prompt_decision(action, decision);
-                    match outcome {
-                        PromptOutcome::Approved => {
-                            if let Some(interceptor) = self.approval.as_deref() {
-                                interceptor.note_approval(action, self.authorizer.tier());
-                            }
-                            Ok(())
-                        }
-                        PromptOutcome::Declined | PromptOutcome::TimedOut => {
-                            Err(ToolError::new(ToolErrorKind::AuthorizationDenied)
-                                .with_message("approval prompt declined or timed out".to_owned()))
-                        }
-                    }
-                }
-                None => {
-                    // Ask 无网关（headless）：fail closed 拒绝并补记 denied。
-                    self.emit_approval_denial(action, "approval_interceptor");
-                    Err(
-                        ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(
-                            "approval required but no prompt gateway available".to_owned(),
-                        ),
-                    )
-                }
+        crate::approval::enforce_action_approval(
+            self.event_bus.as_deref(),
+            self.approval.as_deref(),
+            self.approval_gateway.as_deref(),
+            action,
+            self.authorizer.tier(),
+            crate::approval::ApprovalAuditName::FromAction,
+            crate::approval::ApprovalSeamPolicy {
+                note_approval: true,
+                pass_rationale: true,
+                prompt_outcome_source: Some("user_prompt"),
+                decline_denial_audit: false,
+                deny_prefix: None,
             },
-        }
-    }
-
-    /// 审批面拒绝的审计补记：档位层已记 allowed，拦截器 deny / 无网关时
-    /// 以 source=approval_interceptor 补一条 denied（tasks 4.1 三来源之一
-    /// 由 user_prompt/ai_review 文案承担；这里保证「拦截」有账可查）。
-    fn emit_approval_denial(&self, action: &ToolAction, source: &'static str) {
-        let Some(bus) = self.event_bus.as_ref() else {
-            return;
-        };
-        let (action_name, target_digest) = audit_action_fields(action);
-        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
-            action_name,
-            target_digest,
-            "denied",
-            source,
-        ));
-    }
-
-    /// 询问结局的审计补记（audit-event-stream）：source=user_prompt，
-    /// 与档位判定（application_tier）区分来源；无总线静默。
-    fn emit_prompt_decision(&self, action: &ToolAction, allowed: bool) {
-        let Some(bus) = self.event_bus.as_ref() else {
-            return;
-        };
-        let (action_name, target_digest) = audit_action_fields(action);
-        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
-            action_name,
-            target_digest,
-            if allowed { "allowed" } else { "denied" },
-            "user_prompt",
-        ));
+        )
     }
 
     /// 审计决策事件（audit-event-stream）：记决策而非调用——只落动作类型 +
@@ -744,12 +636,13 @@ impl ToolContext {
             AuthorizationDecision::Indeterminate => "indeterminate",
         };
         let (action_name, target_digest) = audit_action_fields(action);
-        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+        crate::events::emit_authorization_decision(
+            Some(bus),
             action_name,
-            target_digest,
+            target_digest.as_deref(),
             decision,
             "application_tier",
-        ));
+        );
     }
 
     /// 凭据拒读的审计补记（secret-path-hygiene）：拦截发生在授权之后的
@@ -771,12 +664,13 @@ impl ToolContext {
             return;
         };
         let (action_name, target_digest) = audit_action_fields(action);
-        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
+        crate::events::emit_authorization_decision(
+            Some(bus),
             action_name,
-            target_digest,
+            target_digest.as_deref(),
             "denied",
             source,
-        ));
+        );
     }
 
     /// 读禁区策略（read-zones）：工具执行点据此拒读/跳过。
@@ -961,6 +855,25 @@ impl ToolContextBuilder {
     /// 上下文压缩阈值注入（1.6）：宿主把继承值传给 delegate，子代理同口径。
     pub fn with_context_token_limit(mut self, limit: Option<u32>) -> Self {
         self.context_token_limit = limit;
+        self
+    }
+
+    /// 经济闸门参数注入（auto-compression-economics D7）。
+    pub fn with_fold_gate_config_param(
+        mut self,
+        config: crate::compression::FoldGateConfig,
+    ) -> Self {
+        self.fold_gate_config = config;
+        self
+    }
+
+    /// 回退摘要熔断器共享槽注入（评审 A2）：AgentLoop 自动压缩路与工具路
+    /// 共用同一 SummaryFallback；不调 = 工具路自建私有熔断器（行为同前）。
+    pub fn with_summary_fallback_opt(
+        mut self,
+        fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
+    ) -> Self {
+        self.summary_fallback = fallback;
         self
     }
 

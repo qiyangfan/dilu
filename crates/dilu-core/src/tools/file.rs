@@ -96,26 +96,7 @@ impl Tool for ReadFileTool {
         context.run_authorized(&action, || {
             // 读禁区策略（read-zones）：凭据形态 ∪ .dilu/** ∪ 项目追加项；
             // 损坏全拒（fail closed）。拦截在授权后 operation 内，与凭据拦截同位。
-            match context
-                .read_policy()
-                .is_denied_in_workspace(context.workspace(), &path)
-            {
-                crate::tools::read_policy::DenyDecision::Allowed => {}
-                crate::tools::read_policy::DenyDecision::Denied => {
-                    context.emit_read_policy_denial(&action);
-                    return Err(
-                        ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
-                            "path is denied by read policy: {}",
-                            path.display()
-                        )),
-                    );
-                }
-                crate::tools::read_policy::DenyDecision::Poisoned => {
-                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
-                        "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
-                    ));
-                }
-            }
+            crate::tools::read_policy::enforce_read_policy(context, &action, &path)?;
             if is_credential_like_path(&path) {
                 context.emit_credential_denial(&action);
             }
@@ -258,26 +239,7 @@ impl Tool for EditFileTool {
         context.run_authorized(&action, || {
             // 读禁区策略（read-zones）：edit 的读半段同样不得进禁区（禁区
             // 对通用读路径一致生效，写半段另有 reserved-memory 守护）。
-            match context
-                .read_policy()
-                .is_denied_in_workspace(context.workspace(), &path)
-            {
-                crate::tools::read_policy::DenyDecision::Allowed => {}
-                crate::tools::read_policy::DenyDecision::Denied => {
-                    context.emit_read_policy_denial(&action);
-                    return Err(
-                        ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
-                            "path is denied by read policy: {}",
-                            path.display()
-                        )),
-                    );
-                }
-                crate::tools::read_policy::DenyDecision::Poisoned => {
-                    return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
-                        "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
-                    ));
-                }
-            }
+            crate::tools::read_policy::enforce_read_policy(context, &action, &path)?;
             if is_credential_like_path(&path) {
                 context.emit_credential_denial(&action);
             }
@@ -372,6 +334,41 @@ fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// 删除/恢复共用的三重守卫：凭据形态文件不可入回收站；`.dilu/memory`
+/// 只归记忆工具；`.dilu/` 其余路径是安全锚点与回收站本体，一律拒绝。
+/// `detailed` 控制错误是否带用户可见文案：delete 拒绝时给出原因，
+/// restore 的 `original_path` 来自回收站 manifest（此前 delete 时已校验过），
+/// 保持裸类型化错误不泄露路径细节。
+fn assert_recyclable(
+    context: &ToolContext,
+    action: &ToolAction,
+    path: &Path,
+    detailed: bool,
+) -> Result<(), ToolError> {
+    if is_credential_like_path(path) {
+        context.emit_credential_denial(action);
+        return Err(if detailed {
+            ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
+                "credential-like file cannot be deleted or trashed: {}",
+                path.display()
+            ))
+        } else {
+            ToolError::new(ToolErrorKind::InvalidInput)
+        });
+    }
+    reject_reserved_memory_path(path)?;
+    if path_starts_with_dilu(path) {
+        return Err(if detailed {
+            ToolError::new(ToolErrorKind::InvalidInput).with_message(String::from(
+                "paths under .dilu/ (safety anchors, recycle bin itself) cannot be deleted",
+            ))
+        } else {
+            ToolError::new(ToolErrorKind::InvalidInput)
+        });
+    }
+    Ok(())
+}
+
 fn read_file(workspace: &Dir, path: &Path) -> Result<String, ToolError> {
     if is_credential_like_path(path) {
         return Err(
@@ -414,6 +411,91 @@ fn pagination_window(input: &Value) -> Result<(u64, u64), ToolError> {
     Ok((offset, limit))
 }
 
+/// 单行读取的字节上限：UTF-8 每字符至多 4 字节，达到该字节数的行字符数必然
+/// 超出 READ_LINE_CHAR_BUDGET；行内容最多保留这么多字节，剩余直接丢弃到换行，
+/// 单行超长不再放大内存（spec：内存以窗口为界，而非文件大小）。
+const READ_LINE_BYTE_CAP: usize = READ_LINE_CHAR_BUDGET * 4 + 1;
+
+/// 有界读一行（不含换行符）：缓冲至多 READ_LINE_BYTE_CAP 字节，超出即截读并
+/// 丢弃该行剩余字节直到换行/EOF。返回 None 表示 EOF；Some(true) 表示行被截读
+/// （字节超限，字符数必然超 READ_LINE_CHAR_BUDGET）。截断处回退到 UTF-8 字符
+/// 边界，保证 `str::from_utf8` 不因切割劈开多字节字符而误报。
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    loop {
+        let (newline_at, keep, consumed) = {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                // EOF：缓冲为空 = 输入耗尽；非空 = 最后一行（无换行收尾）。
+                return Ok(if buf.is_empty() { None } else { Some(false) });
+            }
+            let newline_at = available.iter().position(|&byte| byte == b'\n');
+            let room = READ_LINE_BYTE_CAP.saturating_sub(buf.len());
+            let keep = newline_at.unwrap_or(available.len()).min(room);
+            let consumed = newline_at.map_or(available.len(), |position| position + 1);
+            buf.extend_from_slice(&available[..keep]);
+            (newline_at, keep, consumed)
+        };
+        reader.consume(consumed);
+        if let Some(position) = newline_at {
+            return Ok(Some(keep < position));
+        }
+        if buf.len() >= READ_LINE_BYTE_CAP {
+            skip_to_line_end(reader)?;
+            return Ok(Some(true));
+        }
+    }
+}
+
+/// 丢弃当前行剩余字节直到换行或 EOF（超长行截读的收尾）。
+fn skip_to_line_end(reader: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let (consumed, line_ended) = {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                return Ok(());
+            }
+            match available.iter().position(|&byte| byte == b'\n') {
+                Some(position) => (position + 1, true),
+                None => (available.len(), false),
+            }
+        };
+        reader.consume(consumed);
+        if line_ended {
+            return Ok(());
+        }
+    }
+}
+
+/// 把截读缓冲收尾到最后一个完整 UTF-8 字符边界：字节上限切割可能把尾部多字节
+/// 字符劈成续字节残段，不回退会让本应截断成功的行在 `str::from_utf8` 误报。
+/// 前提是缓冲为合法 UTF-8 序列的前缀；前缀本身非法时保持原样交由验转报错。
+fn truncate_to_char_boundary(buf: &[u8]) -> usize {
+    let mut start = buf.len();
+    while start > 0 && buf[start - 1] & 0xC0 == 0x80 {
+        start -= 1;
+    }
+    if start == 0 {
+        return 0;
+    }
+    let needed = match buf[start - 1] {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        // 非法首字节：合法前缀不会出现，原样交由验转报错。
+        _ => return buf.len(),
+    };
+    if buf.len() - (start - 1) < needed {
+        start - 1
+    } else {
+        buf.len()
+    }
+}
+
 /// 一次分页读取的结果：窗口文本 + 全文件行号锚点 + 游标。
 struct WindowedRead {
     content: String,
@@ -423,8 +505,9 @@ struct WindowedRead {
     next_offset: Option<u64>,
 }
 
-/// 逐行流式扫窗口（paginated-read-file D2）：内存 O(窗口)，任意大文件不整体失败。
-/// 超长行截断并给 null 锚点（D3/D4：读取永不失败优先于内容完整）。
+/// 逐行流式扫窗口（paginated-read-file D2）：内存 O(窗口 + 单行字节上限)，
+/// 任意大文件不整体失败。超长行截断并给 null 锚点（D3/D4：读取永不失败
+/// 优先于内容完整）。
 fn read_file_window(
     workspace: &Dir,
     path: &Path,
@@ -447,16 +530,17 @@ fn read_file_window(
     let mut anchors = Vec::new();
     let mut total_lines: u64 = 0;
     let mut emitted: u64 = 0;
-    let mut raw = String::new();
-    loop {
-        raw.clear();
-        let bytes = reader
-            .read_line(&mut raw)
+    let mut line_bytes: Vec<u8> = Vec::new();
+    while let Some(line_capped) = read_bounded_line(&mut reader, &mut line_bytes)
+        .map_err(|_| ToolError::new(ToolErrorKind::Io))?
+    {
+        let boundary = if line_capped {
+            truncate_to_char_boundary(&line_bytes)
+        } else {
+            line_bytes.len()
+        };
+        let line = std::str::from_utf8(&line_bytes[..boundary])
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-        if bytes == 0 {
-            break;
-        }
-        let line = raw.strip_suffix('\n').unwrap_or(&raw);
         let line = line.strip_suffix('\r').unwrap_or(line);
         total_lines += 1;
         let number = total_lines;
@@ -464,7 +548,7 @@ fn read_file_window(
             continue;
         }
         emitted += 1;
-        if line.chars().count() > READ_LINE_CHAR_BUDGET {
+        if line_capped || line.chars().count() > READ_LINE_CHAR_BUDGET {
             let truncated: String = line.chars().take(READ_LINE_CHAR_BUDGET).collect();
             content.push_str(&truncated);
             content.push_str("… [line truncated]\n");
@@ -833,23 +917,7 @@ impl Tool for DeleteFileTool {
         context.run_authorized(&action, || {
             let workspace = context.workspace();
             let normalized = normalize_relative_path(&path)?;
-            if is_credential_like_path(&normalized) {
-                context.emit_credential_denial(&action);
-                return Err(
-                    ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
-                        "credential-like file cannot be deleted or trashed: {}",
-                        normalized.display()
-                    )),
-                );
-            }
-            reject_reserved_memory_path(&normalized)?;
-            if path_starts_with_dilu(&normalized) {
-                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
-                    String::from(
-                        "paths under .dilu/ (safety anchors, recycle bin itself) cannot be deleted",
-                    ),
-                ));
-            }
+            assert_recyclable(context, &action, &normalized, true)?;
             let requested_metadata = workspace
                 .symlink_metadata(&path)
                 .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
@@ -858,23 +926,7 @@ impl Tool for DeleteFileTool {
                     .with_message(String::from("only regular files can be recycled")));
             }
             let path = resolve_workspace_path(workspace, &path, false)?;
-            if is_credential_like_path(&path) {
-                context.emit_credential_denial(&action);
-                return Err(
-                    ToolError::new(ToolErrorKind::InvalidInput).with_message(format!(
-                        "credential-like file cannot be deleted or trashed: {}",
-                        path.display()
-                    )),
-                );
-            }
-            reject_reserved_memory_path(&path)?;
-            if path_starts_with_dilu(&path) {
-                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
-                    String::from(
-                        "paths under .dilu/ (safety anchors, recycle bin itself) cannot be deleted",
-                    ),
-                ));
-            }
+            assert_recyclable(context, &action, &path, true)?;
             let (source_parent, file_name) = open_workspace_parent(workspace, &path, false)?;
             let metadata = source_parent
                 .symlink_metadata(&file_name)
@@ -1009,14 +1061,7 @@ impl Tool for RestoreFileTool {
                 .map(PathBuf::from)
                 .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
             let original = resolve_workspace_path(workspace, &original, true)?;
-            if is_credential_like_path(&original) {
-                context.emit_credential_denial(&action);
-                return Err(ToolError::new(ToolErrorKind::InvalidInput));
-            }
-            reject_reserved_memory_path(&original)?;
-            if path_starts_with_dilu(&original) {
-                return Err(ToolError::new(ToolErrorKind::InvalidInput));
-            }
+            assert_recyclable(context, &action, &original, false)?;
             let (target_parent, file_name) = open_workspace_parent(workspace, &original, true)?;
             match target_parent.symlink_metadata(&file_name) {
                 Ok(_) => {
@@ -2311,6 +2356,85 @@ mod read_pagination {
             &context,
         );
         assert!(matches!(stale, Err(ref error) if error.kind == ToolErrorKind::StaleAnchor));
+        Ok(())
+    }
+
+    /// 超长多字节行在字节上限处截读：切割点落在多字节字符中间时必须回退字符边界，
+    /// 不允许把「本应截断成功」变成 UTF-8 解码失败；截断行锚点 null、前后行完好。
+    #[test]
+    fn overlong_multibyte_line_truncates_at_char_boundary() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        // 200_000 个三字节字符 = 600_000 字节，超 READ_LINE_BYTE_CAP 且切割点必劈字符。
+        let long_line = "中".repeat(200_000);
+        std::fs::write(
+            workspace_path.join("cjk.txt"),
+            format!("first\n{long_line}\nthird\n"),
+        )?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(&json!({"path": "cjk.txt"}), &context)?;
+        assert_eq!(result["total_lines"].as_u64(), Some(3));
+        let content = result["content"].as_str().expect("content");
+        assert!(content.contains("[line truncated]"), "marker present");
+        assert!(content.starts_with("first\n"), "preceding line kept");
+        assert!(content.ends_with("\nthird"), "trailing line kept");
+        let anchors = result["line_anchors"].as_array().expect("anchors");
+        assert_eq!(anchors.len(), 3);
+        assert!(anchors[1].is_null(), "truncated line anchor must be null");
+        assert_eq!(anchors[2]["line"].as_u64(), Some(3));
+        Ok(())
+    }
+
+    /// 字节上限截读不得吞掉后续行：超长行跳到换行后，尾行照常计数并发锚点。
+    #[test]
+    fn overlong_line_does_not_swallow_following_lines() -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        let long_line = "x".repeat(super::READ_LINE_BYTE_CAP * 2);
+        std::fs::write(
+            workspace_path.join("huge.txt"),
+            format!("{long_line}\ntail\n"),
+        )?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(&json!({"path": "huge.txt"}), &context)?;
+        assert_eq!(result["total_lines"].as_u64(), Some(2));
+        assert!(result["next_offset"].is_null());
+        let content = result["content"].as_str().expect("content");
+        assert!(content.contains("[line truncated]"), "marker present");
+        assert!(
+            content.ends_with("\ntail"),
+            "line after the capped one kept"
+        );
+        let anchors = result["line_anchors"].as_array().expect("anchors");
+        assert_eq!(anchors.len(), 2);
+        assert!(anchors[0].is_null());
+        assert_eq!(anchors[1]["line"].as_u64(), Some(2));
+        Ok(())
+    }
+
+    /// 恰好等于字节上限且带换行的行不误判为截读（换行在上限内可见），
+    /// 仍由字符预算截断并给 null 锚点；尾行不受影响。
+    #[test]
+    fn byte_cap_boundary_line_truncates_via_char_budget() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        let long_line = "a".repeat(super::READ_LINE_BYTE_CAP);
+        std::fs::write(
+            workspace_path.join("cap.txt"),
+            format!("{long_line}\ntail\n"),
+        )?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = ReadFileTool.execute(&json!({"path": "cap.txt"}), &context)?;
+        assert_eq!(result["total_lines"].as_u64(), Some(2));
+        let content = result["content"].as_str().expect("content");
+        assert!(content.contains("[line truncated]"), "marker present");
+        assert!(content.ends_with("\ntail"), "trailing line kept");
+        let anchors = result["line_anchors"].as_array().expect("anchors");
+        assert_eq!(anchors.len(), 2);
+        assert!(anchors[0].is_null());
+        assert_eq!(anchors[1]["line"].as_u64(), Some(2));
         Ok(())
     }
 

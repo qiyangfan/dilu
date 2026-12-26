@@ -1,11 +1,9 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
-use dilu_core::{
-    ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-    ProviderId,
-};
+use dilu_core::{ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId};
 
 use crate::http::validate_loopback_endpoint;
 use crate::openai_compat::{OpenAiCompatClient, OpenAiCompatConfig};
+use crate::util::require_api_key;
 
 pub struct OpenAiChatProvider(OpenAiCompatClient);
 
@@ -26,12 +24,7 @@ impl OpenAiChatProvider {
     }
 
     fn build(endpoint: &str, api_key: String) -> Result<Self, ProviderError> {
-        if api_key.trim().is_empty() {
-            return Err(ProviderError::new(
-                ProviderErrorKind::MissingCredential,
-                None,
-            ));
-        }
+        let api_key = require_api_key(api_key)?;
         Ok(Self(OpenAiCompatClient::new(
             endpoint.to_owned(),
             Some(api_key),

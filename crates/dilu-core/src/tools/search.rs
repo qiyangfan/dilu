@@ -66,9 +66,8 @@ impl Tool for SearchFilesTool {
             // 读禁区策略（read-zones）：策略损坏时搜索整体拒绝；命中禁区
             // 目录的文件跳过不报，只回 skipped 计数（不回显禁区内的路径名）。
             if context.read_policy().is_poisoned() {
-                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
-                    "read policy is corrupted; fix or remove .dilu/read-policy.json".to_owned(),
-                ));
+                return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                    .with_message(crate::tools::read_policy::POISONED_POLICY_MESSAGE.to_owned()));
             }
             let mut matches = Vec::new();
             let mut skipped = 0usize;

@@ -18,6 +18,8 @@ use ratatui::{Frame, Terminal};
 
 use dilu_core::agent::InterruptFlag;
 
+use crate::runtime::SESSION_ERROR_TEXT;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackendError {
     Unavailable,
@@ -64,7 +66,7 @@ pub trait ConversationBackend: Send + 'static {
     }
 
     /// 审批问答桥（approval-engine）：启动时探测一次；None = 后端不开审批门。
-    fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {
+    fn approval_channel(&self) -> Option<crate::approval_gate::ApprovalChannel> {
         None
     }
 
@@ -294,7 +296,7 @@ fn drain_one_response(
         if response.session_error {
             app.backend_available = false;
             app.queued.clear();
-            app.status = "Session error; conversation may be incomplete.".to_string();
+            app.status = SESSION_ERROR_TEXT.to_string();
         }
         return;
     }
@@ -302,10 +304,8 @@ fn drain_one_response(
         response.result,
         response.session_error,
         response.unpersisted_response,
-    ) && commands.send(BackendCommand::Prompt(next)).is_err()
-    {
-        app.backend_available = false;
-        app.finish(Err(BackendError::Unavailable), false, None);
+    ) {
+        dispatch(app, commands, BackendCommand::Prompt(next));
     }
 }
 
@@ -328,6 +328,15 @@ fn drain_backend_results(
                 return;
             }
         }
+    }
+}
+
+/// 命令投递失败的统一收尾（worker 通道已断）：禁用后端，busy 中则按不可用
+/// 结束当前回合。所有 send 失败路径共用此语义，不再逐处复制（review C2）。
+fn dispatch(app: &mut AppState, commands: &Sender<BackendCommand>, command: BackendCommand) {
+    if commands.send(command).is_err() {
+        app.backend_available = false;
+        app.finish(Err(BackendError::Unavailable), false, None);
     }
 }
 
@@ -358,20 +367,14 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             role: MessageRole::BtwQuestion,
             content: question.clone(),
         });
-        if commands.send(BackendCommand::AskBtw(question)).is_err() {
-            app.backend_available = false;
-            app.finish(Err(BackendError::Unavailable), false, None);
-        }
+        dispatch(app, commands, BackendCommand::AskBtw(question));
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
         if !app.backend_available || app.exit_requested {
             return;
         }
-        if commands.send(BackendCommand::BringBackBtw).is_err() {
-            app.backend_available = false;
-            app.finish(Err(BackendError::Unavailable), false, None);
-        }
+        dispatch(app, commands, BackendCommand::BringBackBtw);
         return;
     }
     // 撤回 / 编辑（message-retract-edit）：busy 也可用——活跃 turn 先打断：
@@ -387,10 +390,7 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             handle.trigger();
             app.status = "Interrupting; retract queued...".to_string();
         }
-        if commands.send(BackendCommand::RetractLastUser).is_err() {
-            app.backend_available = false;
-            app.finish(Err(BackendError::Unavailable), false, None);
-        }
+        dispatch(app, commands, BackendCommand::RetractLastUser);
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
@@ -406,13 +406,7 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             app.status = "Interrupting; edit queued...".to_string();
         }
         let content = std::mem::take(&mut app.input);
-        if commands
-            .send(BackendCommand::EditLastUser(content))
-            .is_err()
-        {
-            app.backend_available = false;
-            app.finish(Err(BackendError::Unavailable), false, None);
-        }
+        dispatch(app, commands, BackendCommand::EditLastUser(content));
         return;
     }
     // 分叉 / 导出：忙时忽略（活跃 turn 不可改历史，ADR-0017 硬语义同口径）；
@@ -425,11 +419,8 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             KeyCode::Char('r') if !app.busy => Some(BackendCommand::Rewind),
             _ => None,
         };
-        if let Some(command) = command
-            && commands.send(command).is_err()
-        {
-            app.backend_available = false;
-            app.finish(Err(BackendError::Unavailable), false, None);
+        if let Some(command) = command {
+            dispatch(app, commands, command);
         }
         return;
     }
@@ -439,11 +430,8 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
 
     match key.code {
         KeyCode::Enter => {
-            if let Some(prompt) = app.submit()
-                && commands.send(BackendCommand::Prompt(prompt)).is_err()
-            {
-                app.backend_available = false;
-                app.finish(Err(BackendError::Unavailable), false, None);
+            if let Some(prompt) = app.submit() {
+                dispatch(app, commands, BackendCommand::Prompt(prompt));
             }
         }
         KeyCode::Backspace => {
@@ -609,7 +597,10 @@ impl Default for AppState {
 }
 
 /// 非阻塞拉取审批请求（approval-engine）：文案上屏并置待答态。
-fn drain_approval_requests(app: &mut AppState, channel: Option<&crate::runtime::ApprovalChannel>) {
+fn drain_approval_requests(
+    app: &mut AppState,
+    channel: Option<&crate::approval_gate::ApprovalChannel>,
+) {
     let Some(channel) = channel else {
         return;
     };
@@ -629,7 +620,7 @@ fn drain_approval_requests(app: &mut AppState, channel: Option<&crate::runtime::
 fn handle_approval_key(
     app: &mut AppState,
     key: KeyEvent,
-    channel: &crate::runtime::ApprovalChannel,
+    channel: &crate::approval_gate::ApprovalChannel,
 ) {
     if app.pending_approval.is_none() {
         return;
@@ -736,9 +727,7 @@ impl AppState {
                 }
                 let message = match error {
                     BackendError::Unavailable => "Backend unavailable.",
-                    BackendError::Failed if session_error => {
-                        "Session error; conversation may be incomplete."
-                    }
+                    BackendError::Failed if session_error => SESSION_ERROR_TEXT,
                     BackendError::Failed => "Request failed.",
                 };
                 self.messages.push(UiMessage {
@@ -860,6 +849,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{AppState, BackendError, MessageRole};
+    use crate::runtime::SESSION_ERROR_TEXT;
 
     fn app_with_input(input: &str) -> AppState {
         AppState {
@@ -1282,11 +1272,8 @@ mod tests {
         assert_eq!(app.messages[1].role, MessageRole::Assistant);
         assert_eq!(app.messages[1].content, "answer not saved");
         assert_eq!(app.messages[2].role, MessageRole::Error);
-        assert_eq!(
-            app.messages[2].content,
-            "Session error; conversation may be incomplete."
-        );
-        assert_eq!(app.status, "Session error; conversation may be incomplete.");
+        assert_eq!(app.messages[2].content, SESSION_ERROR_TEXT);
+        assert_eq!(app.status, SESSION_ERROR_TEXT);
         assert!(!app.backend_available);
         app.input = "another prompt".to_owned();
         assert_eq!(app.submit(), None);

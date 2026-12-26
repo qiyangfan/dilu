@@ -7,6 +7,14 @@ use dilu::config::RuntimeConfig;
 use dilu::runtime::RuntimeBackend;
 use dilu::tui::run_tui;
 
+/// 环境变量快照（C18 单源）：main/run/tool-docs 三处入口共用同一收集
+/// 规则——仅收 UTF-8 可无损转换的键值（OsString 非法字节直接丢弃）。
+fn environment_variables() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("dilu: {error}");
@@ -44,9 +52,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return run_command(&args[1..]);
     }
 
-    let variables: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+    let variables = environment_variables();
     let config = RuntimeConfig::from_env_map(&variables)?;
     let workspace = std::env::current_dir()?;
     let (backend, mcp_warnings) = RuntimeBackend::new_with_mcp(
@@ -214,9 +220,7 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let mut variables: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .collect();
+    let mut variables = environment_variables();
     // --session-file 覆盖 DILU_SESSION_FILE（headless-runner 4.2/D2）：先删环境
     // 变量再装配 config，字段保持单一来源。
     if options.session_file.is_some() {
@@ -307,8 +311,8 @@ fn tool_docs_command(action: Option<&str>) -> Result<(), Box<dyn Error>> {
     // 门禁必须看规范默认面：剥离面开关（DILU_CONTEXT_TOOLS / DILU_CODE_MODE /
     // DILU_PROVIDER 等）与凭据，避免开发者本机环境误红/污染入库产物（评审 F2）；
     // provider 缺 key 在 build_registry 内降级跳过（评审 F1，不产出定义）。
-    let variables: HashMap<String, String> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+    let variables: HashMap<String, String> = environment_variables()
+        .into_iter()
         .filter(|(name, _)| !name.starts_with("DILU_") && !name.ends_with("_API_KEY"))
         .collect();
     let config = RuntimeConfig::from_env_map_opt(&variables, true)?;

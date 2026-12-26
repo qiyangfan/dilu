@@ -23,7 +23,10 @@ native-tls = "0.2"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29"] }
 rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# preserve_order 显式声明（字节纪律）：serde_json Map 键序 = 插入序是请求体
+# 逐字节确定性的前提；曾只靠 tree-sitter build-dep 特性统一「碰巧成立」，
+# 依赖图变动即翻回 HashMap 序。声明后特性归口本仓（deny.toml 重复特性豁免见 GATES）。
+serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "=0.11.3"
 tree-sitter = "=0.25.10"
 tree-sitter-language = "=0.1.9"
@@ -31,6 +34,8 @@ tree-sitter-javascript = "=0.25.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["client", "transport-child-process"] }
 ureq = { version = "=2.12.1", default-features = false, features = ["json", "native-tls"] }
 
 [workspace.lints.rust]

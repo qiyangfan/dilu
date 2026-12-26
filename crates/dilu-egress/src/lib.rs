@@ -8,6 +8,100 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 
+/// accept 循环的监听器缝：TcpListener 与 UnixListener 在 std 里没有共同
+/// trait（accept 返回的流类型也彼此独立），泛型只能靠这个最小本地缝收敛。
+/// 仅暴露本 crate 用到的两个操作；accept 丢弃 peer 地址（三处调用点原本
+/// 就不使用）。
+trait Accept {
+    type Stream: AcceptedStream + Send + 'static;
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()>;
+    fn accept(&self) -> std::io::Result<Self::Stream>;
+}
+
+impl Accept for TcpListener {
+    type Stream = TcpStream;
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        TcpListener::set_nonblocking(self, nonblocking)
+    }
+    fn accept(&self) -> std::io::Result<TcpStream> {
+        TcpListener::accept(self).map(|(stream, _)| stream)
+    }
+}
+
+impl Accept for std::os::unix::net::UnixListener {
+    type Stream = std::os::unix::net::UnixStream;
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        std::os::unix::net::UnixListener::set_nonblocking(self, nonblocking)
+    }
+    fn accept(&self) -> std::io::Result<Self::Stream> {
+        std::os::unix::net::UnixListener::accept(self).map(|(stream, _)| stream)
+    }
+}
+
+/// 被接受流的缝：恢复阻塞模式。与 `Accept` 同理，两种流没有共同 trait。
+trait AcceptedStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()>;
+}
+
+impl AcceptedStream for TcpStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
+}
+
+impl AcceptedStream for std::os::unix::net::UnixStream {
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
+    }
+}
+
+/// 共享 accept 轮询循环：200ms 非阻塞轮询感知停止信号；每条连接恢复阻塞
+/// 模式后在独立线程里交给 `handler`。停止检查、WouldBlock 睡眠、致命错误
+/// 退出、退出时恢复阻塞模式，均与原先的三份手写循环逐行为一致。
+fn accept_loop<L, F>(listener: &L, stop: &std::sync::atomic::AtomicBool, handler: F)
+where
+    L: Accept,
+    F: Fn(L::Stream) + Send + Sync + 'static,
+{
+    // 每条连接线程都要拿到 handler，Arc 克隆共享（原先各循环逐连接克隆
+    // 捕获变量，语义等价）。
+    let handler = std::sync::Arc::new(handler);
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        listener.set_nonblocking(true).ok();
+        match listener.accept() {
+            Ok(stream) => {
+                // macOS/BSD 上 accept 返回的 socket 继承 listener 的非阻塞
+                // 标志；pump 线程需要阻塞式读写，先恢复。
+                stream.set_nonblocking(false).ok();
+                let handler = std::sync::Arc::clone(&handler);
+                std::thread::spawn(move || handler(stream));
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(_) => break,
+        }
+    }
+    listener.set_nonblocking(false).ok();
+}
+
+/// 三类监听句柄（EgressProxy/SocketBridge/NamespaceRelay）共有的收尾语义：
+/// 置停止信号并回收监听线程。这份两步模板原先在三个 stop() 与三个 Drop 里
+/// 共 ×6 份逐字重复，收敛到这一个函数；Drop 的额外清理（bridge 的 socket/
+/// 目录删除）与类型名绑定，语言要求逐类型 impl，留在各自块内。
+fn stop_and_join(
+    stop: &std::sync::atomic::AtomicBool,
+    thread: &mut Option<std::thread::JoinHandle<()>>,
+) {
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = thread.take() {
+        let _ = t.join();
+    }
+}
+
 /// 域名解析缝：真实实现走系统 resolver；测试注入以断言「拒绝路径零 DNS」。
 pub trait Resolver: Send + Sync + 'static {
     fn resolve(&self, host: &str) -> std::io::Result<Vec<std::net::SocketAddr>>;
@@ -84,35 +178,14 @@ impl EgressProxy {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            loop {
-                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                // 设 200ms 超时的 accept 轮询以便感知停止信号。
-                listener.set_nonblocking(true).ok();
-                match listener.accept() {
-                    Ok((client, _)) => {
-                        // macOS/BSD 上 accept 返回的 socket 继承 listener 的
-                        // 非阻塞标志；pump 线程需要阻塞式读写，先恢复。
-                        client.set_nonblocking(false).ok();
-                        let allow = allow.clone();
-                        let resolver = resolver.clone();
-                        std::thread::spawn(move || {
-                            // 评审 P2（慢速客户端耗线程）：读头阶段先给 10s
-                            // 读超时，超时即断；隧道阶段仍无超时（长连接语义）。
-                            client
-                                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                                .ok();
-                            handle_connect(client, &allow, resolver.as_ref());
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                    Err(_) => break,
-                }
-            }
-            listener.set_nonblocking(false).ok();
+            accept_loop(&listener, &stop_flag, move |client: TcpStream| {
+                // 评审 P2（慢速客户端耗线程）：读头阶段先给 10s
+                // 读超时，超时即断；隧道阶段仍无超时（长连接语义）。
+                client
+                    .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                    .ok();
+                handle_connect(client, &allow, resolver.as_ref());
+            });
         });
         Ok(Self {
             port,
@@ -121,20 +194,15 @@ impl EgressProxy {
         })
     }
 
+    /// 触发收尾：置停止信号并回收线程（语义见 `stop_and_join`）。
     pub fn stop(mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
     }
 }
 
 impl Drop for EgressProxy {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
     }
 }
 
@@ -176,27 +244,15 @@ impl SocketBridge {
         let stop_flag = stop.clone();
         let socket_in_thread = socket_path.clone();
         let thread = std::thread::spawn(move || {
-            loop {
-                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                listener.set_nonblocking(true).ok();
-                match listener.accept() {
-                    Ok((relay, _)) => {
-                        relay.set_nonblocking(false).ok();
-                        std::thread::spawn(move || {
-                            if let Ok(proxy) = TcpStream::connect(("127.0.0.1", proxy_port)) {
-                                pump_streams(relay, proxy);
-                            }
-                        });
+            accept_loop(
+                &listener,
+                &stop_flag,
+                move |relay: std::os::unix::net::UnixStream| {
+                    if let Ok(proxy) = TcpStream::connect(("127.0.0.1", proxy_port)) {
+                        pump_streams(relay, proxy);
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                    Err(_) => break,
-                }
-            }
-            listener.set_nonblocking(false).ok();
+                },
+            );
             let _ = std::fs::remove_file(&socket_in_thread);
         });
         Ok(Self {
@@ -213,19 +269,14 @@ impl SocketBridge {
     }
 
     pub fn stop(mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
     }
 }
 
 impl Drop for SocketBridge {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
+        // socket 与目录清理是 bridge 独有语义，无法并入共享收尾。
         let _ = std::fs::remove_file(&self.socket_path);
         if let Some(dir) = self.directory_cleanup.take() {
             let _ = std::fs::remove_dir(&dir);
@@ -268,29 +319,15 @@ impl NamespaceRelay {
         let stop_flag = stop.clone();
         let bridge_socket = bridge_socket.to_path_buf();
         let thread = std::thread::spawn(move || {
-            loop {
-                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                listener.set_nonblocking(true).ok();
-                match listener.accept() {
-                    Ok((client, _)) => {
-                        client.set_nonblocking(false).ok();
-                        let bridge_socket = bridge_socket.clone();
-                        std::thread::spawn(move || {
-                            match std::os::unix::net::UnixStream::connect(&bridge_socket) {
-                                Ok(bridge) => pump_tcp_to_uds(client, bridge),
-                                Err(_) => drop(client), // bridge 不在：立即关闭
-                            }
-                        });
+            accept_loop(&listener, &stop_flag, move |client: TcpStream| {
+                let bridge_socket = bridge_socket.clone();
+                std::thread::spawn(move || {
+                    match std::os::unix::net::UnixStream::connect(&bridge_socket) {
+                        Ok(bridge) => pump_tcp_to_uds(client, bridge),
+                        Err(_) => drop(client), // bridge 不在：立即关闭
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                    }
-                    Err(_) => break,
-                }
-            }
-            listener.set_nonblocking(false).ok();
+                });
+            });
         });
         Ok(Self {
             port,
@@ -300,19 +337,13 @@ impl NamespaceRelay {
     }
 
     pub fn stop(mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
     }
 }
 
 impl Drop for NamespaceRelay {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        stop_and_join(&self.stop, &mut self.thread);
     }
 }
 
@@ -430,24 +461,10 @@ fn read_connect_request(stream: &mut TcpStream) -> Option<ConnectRequest> {
     })
 }
 
-/// 隧道：双向搬运直到任一侧关闭。
-fn tunnel(mut a: TcpStream, mut b: TcpStream) {
-    // 单向各一线程；M2 规模（HTTPS 请求响应）足够。
-    let mut b2 = match b.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut a2 = match a.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let up = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut a2, &mut b2);
-        let _ = b2.shutdown(std::net::Shutdown::Write);
-    });
-    let _ = std::io::copy(&mut b, &mut a);
-    let _ = a.shutdown(std::net::Shutdown::Write);
-    let _ = up.join();
+/// 隧道：双向搬运直到任一侧关闭。与 `pump_sockets!` 同构（Tcp↔Tcp 也是
+/// socket 对），直接复用宏，不再保留第二份拷贝。
+fn tunnel(a: TcpStream, b: TcpStream) {
+    pump_sockets!(a, b);
 }
 
 #[cfg(test)]

@@ -164,6 +164,40 @@ impl ReadPolicy {
     }
 }
 
+/// 策略文件损坏时的统一拒读文案（fail closed）：read/edit/search 三处共用。
+pub(crate) const POISONED_POLICY_MESSAGE: &str =
+    "read policy is corrupted; fix or remove .dilu/read-policy.json";
+
+/// 通用读路径的读禁区统一判定：命中禁区发策略拒事件并返回类型化错误，
+/// 策略损坏返回统一文案。read_file / edit_file 的读半段共用同一执行链路，
+/// 防止两份复制在新增分支时漂移。
+pub(crate) fn enforce_read_policy(
+    context: &crate::tools::ToolContext,
+    action: &crate::tools::ToolAction,
+    path: &Path,
+) -> Result<(), crate::tools::ToolError> {
+    match context
+        .read_policy()
+        .is_denied_in_workspace(context.workspace(), path)
+    {
+        DenyDecision::Allowed => {}
+        DenyDecision::Denied => {
+            context.emit_read_policy_denial(action);
+            return Err(
+                crate::tools::ToolError::new(crate::tools::ToolErrorKind::InvalidInput)
+                    .with_message(format!("path is denied by read policy: {}", path.display())),
+            );
+        }
+        DenyDecision::Poisoned => {
+            return Err(
+                crate::tools::ToolError::new(crate::tools::ToolErrorKind::InvalidInput)
+                    .with_message(POISONED_POLICY_MESSAGE.to_owned()),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// pattern 合法性：非空且不含空段（`a//b`）或悬空通配歧义（`**/` 之外的
 /// 空段都算非法）；字符层面只做结构检查，不做语义检查。
 fn is_valid_pattern(pattern: &str) -> bool {

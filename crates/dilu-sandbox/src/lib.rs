@@ -10,6 +10,7 @@ pub mod policy;
 pub mod seatbelt;
 
 pub use linux::LinuxLauncher;
+use policy::readonly_roots;
 pub use policy::{SandboxLaunchError, SandboxPolicy};
 pub use seatbelt::MacosLauncher;
 
@@ -53,22 +54,12 @@ pub fn default_policy(workspace: &Path) -> SandboxPolicy {
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let readonly_roots = match std::env::consts::OS {
-        "macos" => vec![
-            PathBuf::from("/usr"),
-            PathBuf::from("/bin"),
-            PathBuf::from("/sbin"),
-            PathBuf::from("/etc"),
+        "macos" => readonly_roots([
             PathBuf::from("/System"),
             PathBuf::from("/private/var/db/dyld"),
             workspace.join(".git"),
-        ],
-        _ => vec![
-            PathBuf::from("/usr"),
-            PathBuf::from("/bin"),
-            PathBuf::from("/sbin"),
-            PathBuf::from("/etc"),
-            workspace.join(".git"),
-        ],
+        ]),
+        _ => readonly_roots([workspace.join(".git")]),
     };
     SandboxPolicy {
         workspace: workspace.to_path_buf(),

@@ -528,6 +528,7 @@ mod orchestration {
     use super::{HELPER_READY_FD, HelperProtocolError, HelperRequest};
     use crate::linux;
     use crate::policy::SandboxPolicy;
+    use crate::policy::readonly_roots;
     use std::io::Write as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
@@ -678,21 +679,7 @@ mod orchestration {
         let policy = SandboxPolicy {
             workspace,
             // git 元数据已由挂载强制只读；Landlock 只读根再兜一层。
-            readonly_roots: match git_target.as_ref() {
-                Some(target) => vec![
-                    PathBuf::from("/usr"),
-                    PathBuf::from("/bin"),
-                    PathBuf::from("/sbin"),
-                    PathBuf::from("/etc"),
-                    target.clone(),
-                ],
-                None => vec![
-                    PathBuf::from("/usr"),
-                    PathBuf::from("/bin"),
-                    PathBuf::from("/sbin"),
-                    PathBuf::from("/etc"),
-                ],
-            },
+            readonly_roots: readonly_roots(git_target.iter().cloned().collect::<Vec<_>>()),
             network_enabled: false,
             network_open_port: (request.relay_port != 0).then_some(request.relay_port),
             egress_socket_path: None,

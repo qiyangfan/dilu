@@ -1,9 +1,26 @@
+use std::str::FromStr;
+
 use super::{AuthorizationDecision, ToolAction, ToolAuthorizer};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionTier {
     ReadOnly,
     WorkspaceWrite,
     CommandExecution,
+}
+
+impl FromStr for PermissionTier {
+    /// 只接受 schema enum 里的三个 wire 名；其他串一律解析失败，
+    /// 由调用方决定 fail closed 形态（门面返回 None / execute 返回类型化错误）。
+    type Err = ();
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "read_only" => Ok(Self::ReadOnly),
+            "workspace_write" => Ok(Self::WorkspaceWrite),
+            "command_execution" => Ok(Self::CommandExecution),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

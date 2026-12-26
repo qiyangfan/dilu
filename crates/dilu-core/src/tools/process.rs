@@ -95,10 +95,8 @@ impl Tool for BashTool {
                 .args(["--noprofile", "--norc", "-c", command_text])
                 .current_dir(context.workspace_path())
                 .env_clear();
-            for (name, value) in &self.environment {
-                if !is_sensitive_environment_name(name) {
-                    command.env(name, value);
-                }
+            for (name, value) in sanitized_environment(&self.environment) {
+                command.env(name, value);
             }
             // 沙箱缝：注入了启动器时命令必须经沙箱执行（ADR-0005）；
             // 沙箱失败 fail closed 报错，不落回直连执行。
@@ -106,17 +104,15 @@ impl Tool for BashTool {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect();
-            let sandbox_environment: Vec<(String, String)> = self
-                .environment
-                .iter()
-                .filter(|(name, _)| !is_sensitive_environment_name(name))
-                .map(|(name, value)| {
-                    (
-                        name.to_string_lossy().into_owned(),
-                        value.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect();
+            let sandbox_environment: Vec<(String, String)> =
+                sanitized_environment(&self.environment)
+                    .map(|(name, value)| {
+                        (
+                            name.to_string_lossy().into_owned(),
+                            value.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect();
             let mut child = match context.sandbox.as_ref() {
                 Some(sandbox) => sandbox
                     .spawn_sandboxed(
@@ -180,6 +176,17 @@ pub fn is_sensitive_environment_name(name: &OsStr) -> bool {
         .to_ascii_uppercase()
         .split('_')
         .any(|part| matches!(part, "KEY" | "SECRET" | "TOKEN"))
+}
+
+/// 密钥过滤只做一次（宪法 Article 3 相邻面）：直连 Command 与沙箱
+/// 两条执行路径共用同一谓词链，新增过滤规则不会漏掉其中一路。
+fn sanitized_environment(
+    environment: &[(OsString, OsString)],
+) -> impl Iterator<Item = (&OsString, &OsString)> {
+    environment
+        .iter()
+        .filter(|(name, _)| !is_sensitive_environment_name(name))
+        .map(|(name, value)| (name, value))
 }
 
 #[cfg(test)]

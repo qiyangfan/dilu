@@ -6,6 +6,7 @@ mod http;
 mod openai_chat;
 mod openai_compat;
 mod openai_responses;
+mod util;
 
 pub use anthropic::AnthropicProvider;
 pub use deepseek::DeepSeekProvider;

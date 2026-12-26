@@ -287,3 +287,15 @@ The system SHALL provide a read-only status tool that lists background tasks or 
 #### Scenario: Status query does not need execution authorization
 - **WHEN** the authorization tier permits read actions but not command execution
 - **THEN** the status tool still answers, and starting a new background command remains denied
+
+### Requirement: context_compress aligns ranges to tool turns
+
+When the requested range boundary falls inside a tool turn, `context_compress` SHALL align the effective range to tool-turn boundaries before summarizing and SHALL report the actual covered message count. When the aligned range conflicts with an existing overlay, the tool SHALL return a typed invalid-input error without appending anything.
+
+#### Scenario: Range crossing a tool turn is aligned before compression
+- **WHEN** the model calls `context_compress` with a range whose end splits an assistant tool_calls message from its tool results
+- **THEN** the start snaps back to the turn's first message and the end retreats before the turn, the appended overlay covers the aligned range, and the reported covered message count reflects the aligned range
+
+#### Scenario: Aligned range conflicting with an existing overlay
+- **WHEN** the aligned range partially overlaps an existing overlay
+- **THEN** the tool returns a typed invalid-input error and no overlay is appended

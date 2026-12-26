@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::events::EventBus;
-use crate::tools::{PermissionTier, ToolAction};
+use crate::events::{EventBus, emit_authorization_decision};
+use crate::tools::{PermissionTier, ToolAction, ToolError, ToolErrorKind};
 
 /// 拦截器裁决：放行 / 拒绝（带理由，理由会进工具错误的 detail）/ 升级询问。
 /// Ask 可携带询问文案（如 AI 裁判理由）；最终放行与否仍由用户定夺。
@@ -384,11 +384,116 @@ fn emit_audit(
     decision: &'static str,
     source: &'static str,
 ) {
-    if let Some(bus) = bus {
-        let (kind, digest) = action_audit_fields(action);
-        bus.emit(&crate::events::LifecycleEvent::authorization_decision(
-            kind, digest, decision, source,
-        ));
+    let (kind, digest) = action_audit_fields(action);
+    emit_authorization_decision(bus.as_deref(), kind, digest.as_deref(), decision, source);
+}
+
+/// 审计落账的动作名：FromAction 按动作面映射（tools.rs 宿主缝口径）；
+/// Fixed 用于动作名不由 ToolAction 决定的缝（如 plugin_manager 缝的
+/// manage_plugins——历史账面如此，单源化必须逐字段保真）。
+#[derive(Clone, Copy)]
+pub(crate) enum ApprovalAuditName {
+    FromAction,
+    Fixed(&'static str),
+}
+
+impl ApprovalAuditName {
+    /// 惰性取值：缝关闭（无拦截器）时不触碰动作面。
+    fn resolve(self, action: &ToolAction) -> (&'static str, Option<String>) {
+        match self {
+            Self::FromAction => crate::tools::audit_action_fields(action),
+            Self::Fixed(name) => (name, None),
+        }
+    }
+}
+
+/// 两缝审批树的保真差异（B3 单源化）：宿主工具缝与 plugin_manager 缝
+/// 共用同一棵拦截决策树，历史偏差全部显式落在本结构，不靠注释对账。
+#[derive(Clone, Copy)]
+pub(crate) struct ApprovalSeamPolicy {
+    /// 批准后是否调 note_approval（缓存记账）。plugin_manager 缝为 false：
+    /// 动作面自身就是缓存控制面，批准不入缓存。
+    pub note_approval: bool,
+    /// Ask 询问是否透传拦截器的 rationale。宿主缝透传（AI 裁判文案进询问）；
+    /// plugin_manager 缝固定 None。
+    pub pass_rationale: bool,
+    /// Some(source) = 询问结局（批准/拒绝/超时）补一条授权决策行；
+    /// None = 不发。宿主缝为 Some("user_prompt")。
+    pub prompt_outcome_source: Option<&'static str>,
+    /// 询问被拒/超时是否补记 denied（source=approval_interceptor）。
+    /// plugin_manager 缝为 true；宿主缝已有询问结局行，不再重复。
+    pub decline_denial_audit: bool,
+    /// Deny 错误文案前缀。plugin_manager 缝为 Some("approval denied")；
+    /// 宿主缝裸文案（理由直接进错误 detail）。
+    pub deny_prefix: Option<&'static str>,
+}
+
+/// 审批拦截决策树的唯一样本（approval-engine design D2）：两缝各带
+/// policy 调用本函数，行为逐分支与原双实现等价：
+/// 拦截器缺席 = 缝关闭直接放行；Deny 带理由进错误 detail 并补审计；
+/// Ask 无网关（headless）fail closed；Ask 有网关按询问结局定夺。
+pub(crate) fn enforce_action_approval(
+    bus: Option<&EventBus>,
+    interceptor: Option<&dyn ApprovalInterceptor>,
+    gateway: Option<&dyn ApprovalGateway>,
+    action: &ToolAction,
+    tier: PermissionTier,
+    audit_name: ApprovalAuditName,
+    policy: ApprovalSeamPolicy,
+) -> Result<(), ToolError> {
+    let Some(interceptor) = interceptor else {
+        return Ok(());
+    };
+    let emit_denied = |decision: &'static str, source: &'static str| {
+        let (action_name, target_digest) = audit_name.resolve(action);
+        emit_authorization_decision(bus, action_name, target_digest.as_deref(), decision, source);
+    };
+    match interceptor.decide(action, tier) {
+        ApprovalDecision::Allow => Ok(()),
+        ApprovalDecision::Deny(reason) => {
+            // 审批面补记（宪法 Article 8）：档位事件已记 allowed，此处以
+            // source=approval_interceptor 补一条 denied，账面与结果一致。
+            emit_denied("denied", "approval_interceptor");
+            let detail = match policy.deny_prefix {
+                Some(prefix) => format!("{prefix}: {reason}"),
+                None => reason,
+            };
+            Err(ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(detail))
+        }
+        ApprovalDecision::Ask(rationale) => match gateway {
+            Some(gateway) => {
+                let mut request = prompt_request(action);
+                if policy.pass_rationale {
+                    request.rationale = rationale;
+                }
+                let outcome = gateway.prompt(request);
+                if let Some(source) = policy.prompt_outcome_source {
+                    let approved = matches!(outcome, PromptOutcome::Approved);
+                    emit_denied(if approved { "allowed" } else { "denied" }, source);
+                }
+                match outcome {
+                    PromptOutcome::Approved => {
+                        if policy.note_approval {
+                            interceptor.note_approval(action, tier);
+                        }
+                        Ok(())
+                    }
+                    PromptOutcome::Declined | PromptOutcome::TimedOut => {
+                        if policy.decline_denial_audit {
+                            emit_denied("denied", "approval_interceptor");
+                        }
+                        Err(ToolError::new(ToolErrorKind::AuthorizationDenied)
+                            .with_message("approval prompt declined or timed out".to_owned()))
+                    }
+                }
+            }
+            None => {
+                // Ask 无网关（headless）：fail closed 拒绝并补记 denied。
+                emit_denied("denied", "approval_interceptor");
+                Err(ToolError::new(ToolErrorKind::AuthorizationDenied)
+                    .with_message("approval required but no prompt gateway available".to_owned()))
+            }
+        },
     }
 }
 

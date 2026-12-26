@@ -25,22 +25,6 @@ pub const SUBAGENT_TOOL_CALL_LIMIT: usize = 8;
 /// 设值时从该目录读 `<profile-id>.md`，缺失/不可读/非 UTF-8 为类型化配置错误。
 pub const AGENT_PROMPTS_DIR_ENV: &str = "DILU_AGENT_PROMPTS_DIR";
 
-/// 内置角色提示词默认（2.1）：编译期内嵌，二进制自带，目录覆盖缺失时回落。
-const DEFAULT_PROFILE_PROMPTS: &[(&str, &str)] = &[
-    (
-        "research",
-        include_str!("../../../dilu/prompts/subagents/research.md"),
-    ),
-    (
-        "review",
-        include_str!("../../../dilu/prompts/subagents/review.md"),
-    ),
-    (
-        "implement",
-        include_str!("../../../dilu/prompts/subagents/implement.md"),
-    ),
-];
-
 /// 解析角色指令（2.1/2.2）：`DILU_AGENT_PROMPTS_DIR` 设值时读覆盖目录的
 /// `<id>.md`（存在但不可读/非 UTF-8 → 类型化错误，在子代理启动前失败）；
 /// 文件不存在回落内置默认；未设环境变量直接用默认。
@@ -72,10 +56,8 @@ pub fn resolve_profile_instruction(profile_id: &str) -> Result<String, String> {
 
 /// 内置默认提示词查表；未知 id 空串（调用方已先 resolve 校验，不达此处）。
 fn default_profile_prompt(profile_id: &str) -> &'static str {
-    DEFAULT_PROFILE_PROMPTS
-        .iter()
-        .find(|(id, _)| *id == profile_id)
-        .map(|(_, text)| *text)
+    SubagentProfile::resolve_find(profile_id)
+        .map(|profile| profile.default_prompt)
         .unwrap_or("")
 }
 
@@ -88,10 +70,13 @@ pub struct SubagentProfile {
     pub allow_background: bool,
     /// 角色允许的工具面（与父有效工具面取交集后才生效）。
     pub allowed_tools: &'static [&'static str],
+    /// 编译期内嵌的角色默认提示词（目录覆盖缺失时回落）。
+    pub default_prompt: &'static str,
 }
 
 impl SubagentProfile {
-    /// 内置角色全表；顺序即 tool_catalog 可见顺序。
+    /// 内置角色全表；顺序即 tool_catalog 可见顺序，也是错误文案与
+    /// schema enum 的派生源：新增角色只需在此加一行。
     pub const ALL: &'static [Self] = &[
         Self {
             id: "research",
@@ -103,6 +88,7 @@ impl SubagentProfile {
                 "find_references",
                 "web_search",
             ],
+            default_prompt: include_str!("../../../dilu/prompts/subagents/research.md"),
         },
         Self {
             id: "review",
@@ -113,6 +99,7 @@ impl SubagentProfile {
                 "find_definition",
                 "find_references",
             ],
+            default_prompt: include_str!("../../../dilu/prompts/subagents/review.md"),
         },
         Self {
             id: "implement",
@@ -126,6 +113,7 @@ impl SubagentProfile {
                 "find_references",
                 "bash",
             ],
+            default_prompt: include_str!("../../../dilu/prompts/subagents/implement.md"),
         },
     ];
 
@@ -140,10 +128,16 @@ impl SubagentProfile {
         if raw.is_empty() {
             return Err("empty profile".to_owned());
         }
+        // 合法 id 清单从 ALL 派生，避免新增角色漏改错误文案。
+        let valid_ids = Self::ALL
+            .iter()
+            .map(|profile| profile.id)
+            .collect::<Vec<_>>()
+            .join(", ");
         Self::ALL
             .iter()
             .find(|profile| profile.id == raw)
-            .ok_or_else(|| format!("unknown profile '{raw}'; valid: research, review, implement"))
+            .ok_or_else(|| format!("unknown profile '{raw}'; valid: {valid_ids}"))
     }
 }
 
@@ -195,6 +189,8 @@ pub struct SubagentRunSpec<'a> {
     pub profile: Option<&'static SubagentProfile>,
     /// 继承的上下文压缩阈值（1.6）：Some 时子代理同口径压缩自己的模型视图。
     pub context_token_limit: Option<u32>,
+    /// 经济闸门参数（auto-compression-economics D7）：子代理与父同口径。
+    pub fold_gate_config: crate::compression::FoldGateConfig,
     /// 委托入参的显式子预算（P1-2）：Some 时从父预算 fork 该 token 上限
     /// （预扣归还）；None 时 fork 默认子预算。
     pub token_budget: Option<u64>,
@@ -239,6 +235,7 @@ impl SubagentRunner {
             context,
             profile,
             context_token_limit,
+            fold_gate_config,
             token_budget,
         } = spec;
         if parent_depth + 1 > MAX_DELEGATION_DEPTH {
@@ -342,6 +339,8 @@ impl SubagentRunner {
             Some(limit) => agent.with_context_token_limit(limit),
             None => agent,
         };
+        // 经济闸门参数随链继承（auto-compression-economics D7）。
+        let agent = agent.with_fold_gate_config(fold_gate_config);
 
         let mut journal = MemoryJournal::default();
         let answer = agent
@@ -462,7 +461,10 @@ impl Tool for DelegateTool {
                     },
                     "profile": {
                         "type": "string",
-                        "enum": ["research", "review", "implement"],
+                        "enum": SubagentProfile::ALL
+                            .iter()
+                            .map(|profile| profile.id)
+                            .collect::<Vec<_>>(),
                         "description": "Built-in subagent role; unknown or empty values are rejected before startup"
                     }
                 },
@@ -480,10 +482,10 @@ impl Tool for DelegateTool {
         }
         let tier = match input.get("tier").and_then(Value::as_str) {
             None => None,
-            Some("read_only") => Some(PermissionTier::ReadOnly),
-            Some("workspace_write") => Some(PermissionTier::WorkspaceWrite),
-            Some("command_execution") => Some(PermissionTier::CommandExecution),
-            Some(_) => return None,
+            Some(raw) => match raw.parse::<PermissionTier>() {
+                Ok(tier) => Some(tier),
+                Err(_) => return None,
+            },
         };
         let profile = match input.get("profile").and_then(Value::as_str) {
             None => None,
@@ -510,11 +512,11 @@ impl Tool for DelegateTool {
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?
             .to_owned();
         let requested_tier = match input.get("tier").and_then(Value::as_str) {
-            Some("read_only") => Some(PermissionTier::ReadOnly),
-            Some("workspace_write") => Some(PermissionTier::WorkspaceWrite),
-            Some("command_execution") => Some(PermissionTier::CommandExecution),
-            Some(_) => return Err(ToolError::new(ToolErrorKind::InvalidInput)),
             None => None,
+            Some(raw) => match raw.parse::<PermissionTier>() {
+                Ok(tier) => Some(tier),
+                Err(_) => return Err(ToolError::new(ToolErrorKind::InvalidInput)),
+            },
         };
         let background = input
             .get("background")
@@ -605,6 +607,7 @@ impl Tool for DelegateTool {
             let inherited_bus = context.event_bus();
             // 上下文阈值随链继承（1.6）：后台路径同样同口径。
             let inherited_context_limit = context.context_token_limit();
+            let inherited_fold_gate = context.fold_gate_config.clone();
             // 动作级审批/审计在 spawn 前（P0-1）：后台委托与同步路径同样经
             // run_authorized，拒绝/Ask 不启动线程，审计账本两路径一致。
             context.run_authorized(&action, || -> Result<(), ToolError> { Ok(()) })?;
@@ -633,11 +636,13 @@ impl Tool for DelegateTool {
                     .with_event_bus_opt(inherited_bus)
                     .with_approval_opt(inherited_approval)
                     .with_approval_gateway_opt(inherited_gateway)
-                    .with_task_budget_opt(Some(thread_budget))
+                    .with_task_budget_opt(Some(Arc::clone(&thread_budget)))
                     .finish();
                 let agent_context = match agent_context {
                     Ok(context) => context,
                     Err(_) => {
+                        // workspace 构建失败也须归还预扣（同上：两条路径都要归还）。
+                        thread_budget.settle_fork();
                         if let Ok(mut events) = events.lock() {
                             events.push(json!({"status": "failed", "error": "workspace"}));
                         }
@@ -653,9 +658,15 @@ impl Tool for DelegateTool {
                     context: &agent_context,
                     profile: profile_id.and_then(SubagentProfile::resolve_find),
                     context_token_limit: inherited_context_limit,
+                    fold_gate_config: inherited_fold_gate.clone(),
                     // 预算已在线程内 fork 进 agent_context；入参置 None 避免重复 fork。
                     token_budget: None,
                 });
+                // 线程外 fork 的 thread_budget 预扣自真实父预算，必须在此结算：
+                // run() 内部只 settle 它自己再 fork 的内层预算（354 行），
+                // 外层 base 无人归还会让父预算随每次后台委托永久缩水（A1）。
+                // 成败两条路径都要归还（Article 6 只减不增），先结算再发事件。
+                thread_budget.settle_fork();
                 let (task_id, event) = match result {
                     Ok(value) => {
                         let id = rand_task_id();
@@ -693,6 +704,7 @@ impl Tool for DelegateTool {
                 context,
                 profile,
                 context_token_limit: context.context_token_limit(),
+                fold_gate_config: context.fold_gate_config.clone(),
                 token_budget: requested_token_budget,
             })
         }) {
@@ -786,6 +798,7 @@ mod tests {
             context: &context,
             profile: None,
             context_token_limit: None,
+            fold_gate_config: Default::default(),
             token_budget: None,
         });
         assert!(result.is_err());
@@ -861,6 +874,7 @@ mod tests {
                 context: &context,
                 profile: SubagentProfile::resolve("research").ok(),
                 context_token_limit: None,
+                fold_gate_config: Default::default(),
                 token_budget: None,
             })
             .expect_err("empty override must fail before start");
@@ -901,6 +915,7 @@ mod tests {
                 context: &context,
                 profile: None,
                 context_token_limit: None,
+                fold_gate_config: Default::default(),
                 token_budget: None,
             })
             .expect_err("missing registry must fail");
@@ -1004,8 +1019,9 @@ mod tests {
         // resolve_profile_instruction 只在 profile 存在时被调用（run 内分支），
         // 此处断言装配面：None 分支不产生指令（由 run 路径的 match None => agent 保证）。
         // 直接验证默认表与 profile id 一一对应，防止表漂移。
-        for (id, _) in DEFAULT_PROFILE_PROMPTS {
-            assert!(SubagentProfile::resolve_find(id).is_some());
+        for profile in SubagentProfile::ALL {
+            assert!(SubagentProfile::resolve_find(profile.id).is_some());
+            assert!(!profile.default_prompt.is_empty());
         }
     }
 
@@ -1023,6 +1039,7 @@ mod tests {
             context: &context,
             profile: None,
             context_token_limit: None,
+            fold_gate_config: Default::default(),
             token_budget: None,
         });
         assert!(result.is_err());

@@ -25,6 +25,9 @@
 - [x] 基础压缩：五层管道前两层 + 兜底摘要（ADR-0007）
       （2026-12-22：SummaryOverlay 源区间校验 + SummaryExecutor + SummaryFallback 三次熔断；
       AgentLoop 视图超限自动压缩并持久化 overlay；端到端测试 runtime::compression_end_to_end）
+- [x] 自动压缩经济闸门：有效窗口触发线 + min_fold/净收益双门槛 + 回水死区 + 折叠账本
+      （2026-12-26：auto-compression-economics change 归档；60k 档基准总成本省 12.1%、
+      耗时 -61%，基准数据见 docs/benchmarks/2026-12-25-lossless-vs-compress-first-round.md）
 - [x] 模型自管理上下文四工具（compress / decompress / search_context / status）：
       前沿档默认、其余档 opt-in；子会话继承父压缩上下文（检索式；ADR-0007 第 8 条）
       （2026-12-22：四工具落地并默认开、DILU_CONTEXT_TOOLS=off 关闭；AgentLoop 快照重灌 +

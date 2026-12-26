@@ -7,15 +7,15 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::compression::{
-    ContextRestoration, ContextSnapshot, SummaryFallback, SummaryInput, SummaryOverlay,
-    TokenCounter, ToolResultOffloader, Utf8ByteTokenUpperBound, apply_summary_overlays,
+    ContextRestoration, ContextSnapshot, FoldDecision, OverlayViewProjection, SummaryFallback,
+    SummaryInput, SummaryOverlay, ToolResultOffloader, apply_summary_overlays_with_projection,
 };
 use crate::plugins::PluginRegistry;
 use crate::tools::file::FileTouchPrior;
 use crate::tools::{
-    BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAction, ToolAuthorizer, ToolContext,
+    BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAuthorizer, ToolContext,
 };
-use crate::{Message, ModelRequest, ProviderError, Role};
+use crate::{Message, ModelRequest, ProviderError, Role, ToolCall};
 
 #[allow(dead_code)] // 保留：外部 crate 曾引用的公共常量，删除会破坏兼容
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 16;
@@ -24,159 +24,23 @@ const SYSTEM_PROMPT: &str = "You are a coding agent working in the selected work
 const BUDGET_EXHAUSTED_MESSAGE: &str =
     "The task budget is exhausted. Stop here and report the completed work.";
 
-/// 任务预算（built-in-subagent-roles 1.4 / design D6）：按 token 与模型轮次熔断，
-/// 不按工具次数截断。父任务建一份，子代理共享同一 Arc（消耗计入同一预算）；
-/// 显式子预算 = fork 出更小的独立预算，剩余部分结算时归还父预算。
-#[derive(Debug, Default)]
-pub struct TaskBudget {
-    inner: Mutex<TaskBudgetInner>,
+pub use crate::task_budget::TaskBudget;
+
+/// respond 主循环单轮的终止性结论：哪个熔断收尾要执行、哪些调用因它被跳过。
+struct TurnStop {
+    /// Some = 打断收尾（finish_interrupted），携带被跳过调用的 id。
+    interrupt: Option<Vec<String>>,
+    /// true = 本轮曾因预算耗尽跳过调用。粘住不放：预算耗尽是回合内单调事实，
+    /// 即使工具执行间隙后台结算把额度填回来，已记过「预算耗尽未执行」错误的
+    /// 回合也必须以预算答案收尾，不能带着这些错误再发起新模型请求。
+    budget_exhausted: bool,
 }
 
-#[derive(Debug, Default)]
-struct TaskBudgetInner {
-    /// 剩余 token 上限；None = 本层不限（跟随父链向上查找）。
-    remaining_tokens: Option<u64>,
-    /// 剩余模型轮次上限；None = 本层不限。
-    remaining_rounds: Option<u64>,
-    /// 显式 fork 的子预算基数：结算时把未用部分归还父预算。
-    forked_base: Option<ForkedBase>,
-}
-
-#[derive(Debug)]
-struct ForkedBase {
-    parent: Arc<TaskBudget>,
-    tokens: u64,
-    rounds: u64,
-}
-
-impl TaskBudget {
-    /// 主任务预算：None 字段 = 不限该项（只按另一项熔断）。
-    pub fn new(max_tokens: Option<u64>, max_rounds: Option<u64>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(TaskBudgetInner {
-                remaining_tokens: max_tokens,
-                remaining_rounds: max_rounds,
-                forked_base: None,
-            }),
-        })
-    }
-
-    /// 从父预算 fork 显式子预算：预扣父预算对应额度（父额度不足按剩余全额扣），
-    /// 子预算耗尽或委托结束时由 settle_fork 把未用部分归还父预算。
-    pub fn fork(parent: &Arc<Self>, max_tokens: Option<u64>, max_rounds: Option<u64>) -> Arc<Self> {
-        let mut parent_inner = parent
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let take =
-            |parent_remaining: &mut Option<u64>, requested: Option<u64>| -> (Option<u64>, u64) {
-                match (parent_remaining, requested) {
-                    // 父不限：子预算按请求数发放，基数记 0（无预扣）。
-                    (None, requested) => (requested, 0),
-                    // 父有限且子不限：子预扣父全部剩余。
-                    (Some(parent_value), None) => {
-                        let taken = *parent_value;
-                        *parent_value = 0;
-                        (Some(taken), taken)
-                    }
-                    // 双方有限：预扣 min(请求, 父剩余)。
-                    (Some(parent_value), Some(requested_value)) => {
-                        let taken = requested_value.min(*parent_value);
-                        *parent_value -= taken;
-                        (Some(taken), taken)
-                    }
-                }
-            };
-        let (child_tokens, base_tokens) = take(&mut parent_inner.remaining_tokens, max_tokens);
-        let (child_rounds, base_rounds) = take(&mut parent_inner.remaining_rounds, max_rounds);
-        Arc::new(Self {
-            inner: Mutex::new(TaskBudgetInner {
-                remaining_tokens: child_tokens,
-                remaining_rounds: child_rounds,
-                forked_base: Some(ForkedBase {
-                    parent: Arc::clone(parent),
-                    tokens: base_tokens,
-                    rounds: base_rounds,
-                }),
-            }),
-        })
-    }
-
-    /// 回合预算检查：任一项耗尽即 Some（调用方停止后续模型与工具执行）。
-    pub fn exhausted(&self) -> bool {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.remaining_tokens == Some(0) || inner.remaining_rounds == Some(0)
-    }
-
-    /// 记账一次模型回合的消耗（usage 缺失按 0 token 计，只扣轮次）。
-    pub fn record_round(&self, usage: Option<crate::TokenUsage>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(remaining) = inner.remaining_rounds.as_mut() {
-            *remaining = remaining.saturating_sub(1);
-        }
-        if let Some(usage) = usage {
-            let used = usage.input_tokens.saturating_add(usage.output_tokens);
-            if let Some(remaining) = inner.remaining_tokens.as_mut() {
-                *remaining = remaining.saturating_sub(used);
-            }
-        }
-    }
-
-    /// 委托结束结算：fork 子预算未用部分归还父预算（只归还，不追加）。
-    /// 测试读取剩余额用 `remaining()`（inner 私有）。
-    pub fn remaining(&self) -> (Option<u64>, Option<u64>) {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (inner.remaining_tokens, inner.remaining_rounds)
-    }
-
-    pub fn settle_fork(&self) {
-        let base = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.forked_base.take()
-        };
-        let Some(base) = base else { return };
-        let (return_tokens, return_rounds) = {
-            let inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let tokens = match inner.remaining_tokens {
-                Some(remaining) => remaining.min(base.tokens),
-                None => base.tokens,
-            };
-            let rounds = match inner.remaining_rounds {
-                Some(remaining) => remaining.min(base.rounds),
-                None => base.rounds,
-            };
-            (tokens, rounds)
-        };
-        let mut parent_inner = base
-            .parent
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(parent_remaining) = parent_inner.remaining_tokens.as_mut() {
-            *parent_remaining = parent_remaining.saturating_add(return_tokens);
-        }
-        if let Some(parent_remaining) = parent_inner.remaining_rounds.as_mut() {
-            *parent_remaining = parent_remaining.saturating_add(return_rounds);
-        }
-        drop(parent_inner);
-        // 归还后子预算基数清零，防重复结算。
-        if let Some(inner) = self.inner.lock().ok().as_mut() {
-            inner.forked_base = None;
+impl TurnStop {
+    fn none() -> Self {
+        Self {
+            interrupt: None,
+            budget_exhausted: false,
         }
     }
 }
@@ -210,6 +74,7 @@ impl fmt::Debug for InterruptFlag {
 }
 
 const INTERRUPTED_TOOL_ERROR: &str = "Interrupted by user; this call was not run.";
+const BUDGET_EXHAUSTED_TOOL_ERROR: &str = "Task budget exhausted; this call was not run.";
 const INTERRUPTED_NOTICE: &str =
     "The turn was interrupted by the user. Pending tool calls were not run.";
 
@@ -280,6 +145,9 @@ pub struct AgentLoop {
     tool_allowlist: Option<Vec<String>>,
     unpersisted_response: Mutex<Option<String>>,
     context_token_limit: Option<u32>,
+    /// 经济闸门参数（auto-compression-economics D7）：决定自动压缩的
+    /// 触发线、最小折叠量与保护区轮次。
+    fold_gate_config: crate::compression::FoldGateConfig,
     background_tasks: Option<BackgroundTaskTable>,
     interrupt_flag: Option<InterruptFlag>,
     context_control: Option<Arc<ContextControl>>,
@@ -306,6 +174,9 @@ pub struct AgentLoop {
     /// 审批拦截器（approval-engine）：Some 时执行类动作经其收紧；None = 缝关闭。
     /// Arc 而非 &dyn：后台委托线程要 clone 缝进子代理（built-in-subagent-roles P0-1）。
     approval_interceptor: Option<Arc<dyn crate::approval::ApprovalInterceptor>>,
+    /// 回退摘要熔断器共享槽（评审 A2）：自动压缩路与 context_compress
+    /// 工具路共用同一 SummaryFallback（跨轮失败计数 + 熔断）。OnceLock 惰性创建。
+    summary_fallback: Arc<std::sync::OnceLock<Arc<Mutex<Option<SummaryFallback>>>>>,
     /// Ask 升级的用户询问网关；None = Ask 直接拒绝（fail closed）。
     approval_gateway: Option<Arc<dyn crate::approval::ApprovalGateway>>,
     /// 共享授权缓存代（approval-cache 场景 3）：plugin_manager 停用/启用插件时
@@ -332,6 +203,7 @@ impl AgentLoop {
             authorizer,
             unpersisted_response: Mutex::new(None),
             context_token_limit: None,
+            fold_gate_config: crate::compression::FoldGateConfig::default(),
             background_tasks: None,
             interrupt_flag: None,
             context_control: None,
@@ -352,6 +224,7 @@ impl AgentLoop {
             approval_gateway: None,
             approval_cache: None,
             file_touches: None,
+            summary_fallback: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -380,18 +253,6 @@ impl AgentLoop {
     pub fn with_approval_cache(mut self, cache: Arc<crate::approval::ApprovalCacheState>) -> Self {
         self.approval_cache = Some(cache);
         self
-    }
-
-    /// 插件管理缝的拒绝审计补记（与 tools.rs 同口径）：source=approval_interceptor；
-    /// ManagePlugins 无目标路径，target_digest = None。
-    fn emit_approval_denial(&self, action_name: &'static str) {
-        self.event_bus
-            .emit(&crate::events::LifecycleEvent::authorization_decision(
-                action_name,
-                None,
-                "denied",
-                "approval_interceptor",
-            ));
     }
 
     /// 挂运行中注入队列（时机插入；None = 不支持，行为与无句柄一致）。
@@ -534,6 +395,13 @@ impl AgentLoop {
         self
     }
 
+    /// 经济闸门参数（auto-compression-economics D7）；缺省即 spec 缺省
+    /// （0.6/50000/2），调用方可经 RuntimeConfig 覆盖。
+    pub fn with_fold_gate_config(mut self, config: crate::compression::FoldGateConfig) -> Self {
+        self.fold_gate_config = config;
+        self
+    }
+
     /// 接入后台任务表；接入后 bash 超时不再杀进程而是转后台。
     /// 表可跨多次 respond 复用（Arc 共享），任务在会话周期内可查。
     pub fn with_background_tasks(mut self, tasks: BackgroundTaskTable) -> Self {
@@ -552,6 +420,15 @@ impl AgentLoop {
     pub fn with_context_control(mut self, control: Arc<ContextControl>) -> Self {
         self.context_control = Some(control);
         self
+    }
+
+    /// 回退摘要熔断器共享槽只读访问（评审 A2）：execute_tool 装配 ToolContext
+    /// 时穿线给 context_compress 工具路，两路共用同一熔断计数。
+    pub(crate) fn summary_fallback_slot(&self) -> Arc<Mutex<Option<SummaryFallback>>> {
+        Arc::clone(
+            self.summary_fallback
+                .get_or_init(|| Arc::new(Mutex::new(None))),
+        )
     }
 
     /// 接入写路径语法校验器；未接入时写工具跳过校验（ADR-0014 第二层）。
@@ -648,11 +525,7 @@ impl AgentLoop {
             }
             // 任务预算熔断（1.4）：token/轮次耗尽即停，不再发起模型请求；
             // 工具次数只统计，不构成独立停止条件（design D6）。
-            if self
-                .task_budget
-                .as_ref()
-                .is_some_and(|budget| budget.exhausted())
-            {
+            if self.budget_exhausted() {
                 return self.finish_budget_exhausted(journal);
             }
             // 自然边界注入（ADR-0017）：上一轮工具消息已落盘、下一轮请求未发起。
@@ -686,13 +559,21 @@ impl AgentLoop {
             }
             // 模型请求吃覆盖层映射后的视图；原始消息只进 journal，不直接发模型。
             let snapshot = journal.load_context()?;
-            let view = apply_summary_overlays(
+            let projection = apply_summary_overlays_with_projection(
                 &snapshot.message_ids,
                 &snapshot.messages,
                 &snapshot.overlays,
             )
             .map_err(|_| AgentError::Session)?;
-            let view = self.compress_view_if_over_limit(view, &snapshot.message_ids, journal)?;
+            let source_messages = snapshot.messages;
+            let snapshot_overlays = snapshot.overlays.clone();
+            let view = self.compress_view_if_over_limit(
+                projection,
+                &snapshot.message_ids,
+                &source_messages,
+                &snapshot_overlays,
+                journal,
+            )?;
             let provider = self
                 .registry
                 .provider(&self.provider_id)
@@ -735,66 +616,80 @@ impl AgentLoop {
                 return Ok(assistant.content);
             }
 
-            let mut budget_exhausted = false;
-            let mut interrupted = false;
-            let mut interrupt_skipped = Vec::new();
-            for call in assistant.tool_calls {
-                let tool_message = if self.interrupted() {
-                    interrupted = true;
-                    interrupt_skipped.push(call.id.clone());
+            let stop = self.execute_tool_turn(&assistant.tool_calls, journal)?;
+            if let Some(skipped) = stop.interrupt {
+                return self.finish_interrupted(skipped, journal);
+            }
+            // 预算在回合内耗尽（含最后一个工具执行后）：不再回到循环顶发起新
+            // 模型请求，直接记录预算答案收尾（spec 场景：停止后续模型与工具执行）。
+            // 粘性标记 OR 实时判定：实时判定覆盖「本轮没有调用被跳过但回合结束后
+            // 预算已尽」；粘性标记覆盖「执行间隙后台结算回填了额度」的竞态。
+            if stop.budget_exhausted || self.budget_exhausted() {
+                return self.finish_budget_exhausted(journal);
+            }
+        }
+    }
+
+    /// respond 主循环的单轮工具段：逐个执行 assistant 携带的工具调用并落账。
+    /// 返回回合终止性结论——打断（记录被跳过的调用 id）或预算耗尽只改变收尾
+    /// 路径，调用结果的落账在两种情况下都已完成后才返回。
+    fn execute_tool_turn(
+        &self,
+        calls: &[ToolCall],
+        journal: &mut dyn AgentJournal,
+    ) -> Result<TurnStop, AgentError> {
+        let mut stop = TurnStop::none();
+        for call in calls {
+            let tool_message = if self.interrupted() {
+                stop.interrupt
+                    .get_or_insert_with(Vec::new)
+                    .push(call.id.clone());
+                Message {
+                    role: Role::Tool,
+                    content: json!({"error": INTERRUPTED_TOOL_ERROR}).to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(call.id.clone()),
+                }
+            } else if self.budget_exhausted() {
+                // 任务预算在回合中途耗尽：跳过剩余工具调用（不执行），
+                // 循环顶的下一次模型请求也会被同一判定拦住。
+                stop.budget_exhausted = true;
+                Message {
+                    role: Role::Tool,
+                    content: json!({"error": BUDGET_EXHAUSTED_TOOL_ERROR}).to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(call.id.clone()),
+                }
+            } else {
+                // PreToolUse 生命周期点：hook deny 即拦截（扩展只收紧的唯一通道）。
+                let pre_event = crate::events::LifecycleEvent::pre_tool_use(
+                    &call.name,
+                    Some(crate::events::digest_prefix(&call.arguments.to_string())),
+                );
+                // 先发射再判定：被 deny 的调用也留 pre span（无 post 行即可诊断）；
+                // HookSubscriber 观测通道对 PreToolUse 早返回，不会重复执行 hook。
+                self.event_bus.emit(&pre_event);
+                if let Some(reason) = self.event_bus.pre_tool_use_veto(&pre_event) {
+                    // 审计决策事件（audit-event-stream）：hook 否决单独落账，
+                    // 与应用层决策（application_tier）区分来源。
+                    let digest = crate::events::digest_prefix(&call.arguments.to_string());
+                    crate::events::emit_authorization_decision(
+                        Some(&self.event_bus),
+                        &call.name,
+                        Some(&digest),
+                        "denied",
+                        "hook_veto",
+                    );
                     Message {
                         role: Role::Tool,
-                        content: json!({"error": INTERRUPTED_TOOL_ERROR}).to_string(),
+                        content: json!({
+                            "error": format!("Blocked by pre_tool_use hook: {reason}")
+                        })
+                        .to_string(),
                         tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id),
-                    }
-                } else if self
-                    .task_budget
-                    .as_ref()
-                    .is_some_and(|budget| budget.exhausted())
-                {
-                    // 任务预算在回合中途耗尽：跳过剩余工具调用（不执行），
-                    // 循环顶的下一次模型请求也会被同一判定拦住。
-                    budget_exhausted = true;
-                    Message {
-                        role: Role::Tool,
-                        content: json!({"error": "Task budget exhausted; this call was not run."})
-                            .to_string(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id),
+                        tool_call_id: Some(call.id.clone()),
                     }
                 } else {
-                    // PreToolUse 生命周期点：hook deny 即拦截（扩展只收紧的唯一通道）。
-                    let pre_event = crate::events::LifecycleEvent::pre_tool_use(
-                        &call.name,
-                        Some(crate::events::digest_prefix(&call.arguments.to_string())),
-                    );
-                    // 先发射再判定：被 deny 的调用也留 pre span（无 post 行即可诊断）；
-                    // HookSubscriber 观测通道对 PreToolUse 早返回，不会重复执行 hook。
-                    self.event_bus.emit(&pre_event);
-                    if let Some(reason) = self.event_bus.pre_tool_use_veto(&pre_event) {
-                        // 审计决策事件（audit-event-stream）：hook 否决单独落账，
-                        // 与应用层决策（application_tier）区分来源。
-                        self.event_bus.emit(
-                            &crate::events::LifecycleEvent::authorization_decision(
-                                &call.name,
-                                Some(crate::events::digest_prefix(&call.arguments.to_string())),
-                                "denied",
-                                "hook_veto",
-                            ),
-                        );
-                        let message = Message {
-                            role: Role::Tool,
-                            content: json!({
-                                "error": format!("Blocked by pre_tool_use hook: {reason}")
-                            })
-                            .to_string(),
-                            tool_calls: Vec::new(),
-                            tool_call_id: Some(call.id),
-                        };
-                        journal.append_message(&message)?;
-                        continue;
-                    }
                     let started = std::time::Instant::now();
                     let message = self.execute_tool(&call.id, &call.name, &call.arguments);
                     self.event_bus
@@ -807,25 +702,11 @@ impl AgentLoop {
                         self.reconcile_overlays(control, journal)?;
                     }
                     message
-                };
-                journal.append_message(&tool_message)?;
-            }
-
-            if interrupted {
-                return self.finish_interrupted(interrupt_skipped, journal);
-            }
-
-            // 预算在回合内耗尽（含最后一个工具执行后）：不再回到循环顶发起新
-            // 模型请求，直接记录预算答案收尾（spec 场景：停止后续模型与工具执行）。
-            let budget_gone = budget_exhausted
-                || self
-                    .task_budget
-                    .as_ref()
-                    .is_some_and(|budget| budget.exhausted());
-            if budget_gone {
-                return self.finish_budget_exhausted(journal);
-            }
+                }
+            };
+            journal.append_message(&tool_message)?;
         }
+        Ok(stop)
     }
 
     pub fn take_unpersisted_response(&self) -> Option<String> {
@@ -836,6 +717,14 @@ impl AgentLoop {
         self.interrupt_flag
             .as_ref()
             .is_some_and(|flag| flag.is_triggered())
+    }
+
+    /// 任务预算熔断判定（1.4）：None = 无预算（交互主会话），永不算耗尽。
+    /// respond 里三处同句谓词与 finish 判定共用这一个读法。
+    fn budget_exhausted(&self) -> bool {
+        self.task_budget
+            .as_ref()
+            .is_some_and(|budget| budget.exhausted())
     }
 
     /// 打断收尾：补齐的待处理调用错误结果已入 journal，再追加打断通知
@@ -882,55 +771,140 @@ impl AgentLoop {
     /// 不阻塞对话。
     fn compress_view_if_over_limit(
         &self,
-        view: Vec<Message>,
-        view_ids: &[String],
+        projection: OverlayViewProjection,
+        source_ids: &[String],
+        source_messages: &[Message],
+        snapshot_overlays: &[crate::compression::SummaryOverlay],
         journal: &mut dyn AgentJournal,
     ) -> Result<Vec<Message>, AgentError> {
+        let OverlayViewProjection { view, view_sources } = projection;
         let Some(limit) = self.context_token_limit else {
             return Ok(view);
         };
-        let estimated = estimate_view_tokens(&view);
-        if estimated <= limit || view.len() < 3 {
+        if view.len() < 3 {
             // 至少要留得住系统提示和最新一条消息，历史不足不压。
             return Ok(view);
         }
+        // 经济闸门（auto-compression-economics 2.4）：有效窗口 × min_fold ×
+        // 净收益 + 保护区统一判定；Defer 挂起本次折叠，原样返回视图，后续
+        // 触发点重估（spec：不为凑量拆小折叠）。
+        // 有效窗口 = 显式阈值 × ratio（闸门契约：effective_window_limit 由
+        // 调用方预算好传入）；下限 clamp 到 1，防止 ratio<1 且阈值极小时
+        // 窗口归零。显式阈值语义由 ratio=1 承载（测试与配置覆盖面）。
+        // 闸门内部同样做视图侧吸附，Fold 给出的候选区间已对齐完整工具轮次
+        // 且排除了保护区。
+        let effective_window_limit = (limit as f32 * self.fold_gate_config.effective_window_ratio)
+            .floor()
+            .max(1.0) as u32;
+        let (view, (start_index, end_index)) = match crate::compression::fold_decision(
+            &view,
+            effective_window_limit,
+            &self.fold_gate_config,
+        ) {
+            FoldDecision::Fold {
+                start_index,
+                end_index,
+            } => (view, (start_index, end_index)),
+            FoldDecision::Defer { reason } => {
+                // 账本记账（3.1）：挂起事件也入账（估算口径），status 可观测
+                // 「为什么没折」。内存追加，无落盘路径。
+                if let Some(control) = self.context_control.as_ref() {
+                    control.record_fold_event(crate::tools::FoldLedgerEvent {
+                        estimated_tokens: crate::compression::estimate_view_tokens(view.iter()),
+                        effective_window_limit,
+                        folded_messages: 0,
+                        folded_tokens: 0,
+                        folded: false,
+                        defer_reason: Some(reason),
+                    });
+                }
+                return Ok(view);
+            }
+        };
         let Some(summary_executor) = self.registry.first_summary_executor() else {
             return Ok(view);
         };
 
-        // 覆盖范围：跳过系统提示，到最新一条（刚追加的用户消息）为止。
-        // 覆盖层的源端点必须是 journal 里的真实消息 ID，否则校验不过。
-        let start_index = usize::from(
-            view.first()
-                .is_some_and(|message| message.role == Role::System),
+        // 覆盖范围来自闸门 Fold 判定（2.4）：已跳过系统提示、最新一条与
+        // 保护区轮次，且在视图上对齐完整工具轮次。
+        // 视图坐标必须经投影折算回全量坐标（auto-compression-economics
+        // 1.1）：视图里一条摘要占位代表整个源区间，按视图下标索引全量
+        // 序列会坐标错位，落盘出与既有覆盖层部分交叠的区间，应用校验
+        // 拒绝、整次自动压缩失败。
+        // 折算后端点再按源吸附兜底（源侧轮次在视图折叠时可能被摘要吞掉，
+        // 视图对齐不能保证源端点对齐）。
+        let (source_start_index, _) = view_sources[start_index];
+        let (_, source_end_index) = view_sources[end_index];
+        let (source_start_index, source_end_index) = crate::compression::snap_range_to_tool_turns(
+            source_messages,
+            source_start_index,
+            source_end_index,
         );
-        let end_index = view.len().saturating_sub(2);
-        if end_index < start_index {
-            return Ok(view);
-        }
-        let source_start_id = view_ids[start_index].clone();
-        let source_end_id = view_ids[end_index].clone();
-        let mut fallback = SummaryFallback::new(summary_executor);
+        let source_start_id = source_ids[source_start_index].clone();
+        let source_end_id = source_ids[source_end_index].clone();
+        // 熔断器跨轮持久（A2）：挂在共享槽上，自动压缩路与 context_compress
+        // 工具路共用同一失败计数，3 次失败后整体熔断不再调摘要执行器。
+        // 首次创建定执行器；两路执行器在生产装配中同源（runtime.rs 同取
+        // registry.first_summary_executor），交叉计数语义等价。
+        // 槽本身 OnceLock 惰性创建：&self 借用下安全首建，并发调用共享同一槽。
+        let fallback_slot = Arc::clone(
+            self.summary_fallback
+                .get_or_init(|| Arc::new(Mutex::new(None::<SummaryFallback>))),
+        );
+        let executor = summary_executor;
+        let mut guard = match fallback_slot.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let fallback = guard.get_or_insert_with(|| SummaryFallback::new(Arc::clone(&executor)));
+        // 嵌套摘要（4.3）：折叠范围内完整包含的既有覆盖层文本进摘要输入，
+        // 要点并入输出校验；部分交叠不可能存在（apply 校验拒绝交叠区间）。
+        let prior_overlays: Vec<crate::compression::SummaryOverlay> = snapshot_overlays
+            .iter()
+            .filter(|overlay| {
+                let contains_start = source_ids
+                    .iter()
+                    .take(source_start_index + 1)
+                    .any(|id| id == &overlay.source_start_id);
+                let contains_end = source_ids
+                    .iter()
+                    .skip(source_end_index)
+                    .any(|id| id == &overlay.source_end_id);
+                contains_start && contains_end
+            })
+            .cloned()
+            .collect();
         let outcome = fallback.summarize(SummaryInput {
             source_start_id: source_start_id.clone(),
             source_end_id: source_end_id.clone(),
-            messages: view[start_index..=end_index].to_vec(),
-            restoration: ContextRestoration {
-                recent_files: Vec::new(),
-                active_skills: Vec::new(),
-                tool_definitions: Vec::new(),
-            },
+            messages: source_messages[source_start_index..=source_end_index].to_vec(),
+            restoration: ContextRestoration::default(),
+            prior_overlays,
         });
         let Some(overlay) = outcome.overlay else {
             return Ok(view);
         };
+        // 账本记账（3.1）：折叠成功事件（估算口径）。内存追加，无落盘路径。
+        if let Some(control) = self.context_control.as_ref() {
+            control.record_fold_event(crate::tools::FoldLedgerEvent {
+                estimated_tokens: 0, // 触发时估算已在 Defer 路记账；Fold 路覆盖量为主
+                effective_window_limit,
+                folded_messages: source_end_index - source_start_index + 1,
+                folded_tokens: crate::compression::estimate_view_tokens(
+                    source_messages[source_start_index..=source_end_index].iter(),
+                ),
+                folded: true,
+                defer_reason: None,
+            });
+        }
         journal.append_summary_overlay(&overlay)?;
         let reloaded = journal.load_context()?;
-        apply_summary_overlays(
+        apply_summary_overlays_with_projection(
             &reloaded.message_ids,
             &reloaded.messages,
             &reloaded.overlays,
         )
+        .map(|projection| projection.view)
         .map_err(|_| AgentError::Session)
     }
 
@@ -994,6 +968,12 @@ impl AgentLoop {
         // 上下文阈值随链继承（1.6）：agent 的压缩阈值传给工具上下文，
         // delegate 组装子代理时同口径注入。
         let builder = builder.with_context_token_limit(self.context_token_limit);
+        // 经济闸门参数随链继承（auto-compression-economics D7）：子代理
+        // 与父会话同口径。
+        let builder = builder.with_fold_gate_config_param(self.fold_gate_config.clone());
+        // 熔断器共享槽穿线（评审 A2）：context_compress 工具路与自动压缩路
+        // 共用同一 SummaryFallback（跨轮失败计数 + 熔断）。
+        let builder = builder.with_summary_fallback_opt(Some(self.summary_fallback_slot()));
         // 项目指令透传（P2-3，design D9）：delegate 从这读父指令同面注入子代理。
         let builder = builder.with_project_instructions_opt(self.project_instructions.clone());
         let builder = builder
@@ -1068,127 +1048,27 @@ impl AgentLoop {
         });
     }
 
-    /// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
-    /// list 虽只读，但同一动作面统一审批，避免策略双轨（plugin-manager D0）。
+    /// plugin_manager 执行：转调 virtual_tools 模块（B2-c 拆分，行为原样）。
     fn execute_plugin_manager_tool(&self, call_id: &str, arguments: &Value) -> Message {
-        // 名单与注册工具同口径（P1-3）：plugin_manager 能改能力面并清审批缓存，
-        // 不足「目录查询无危害」类；profile 子代理名单不含它即拒，通用委托不受影响。
-        if let Some(allowlist) = self.tool_allowlist.as_ref()
-            && !allowlist.iter().any(|allowed| allowed == "plugin_manager")
-        {
-            return tool_error_message(call_id, "Tool is outside the delegated tool scope.");
-        }
-        let payload = (|| -> Result<Value, String> {
-            let action = arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing required string field 'action'".to_owned())?;
-            // 授权在解析出动作后一次判定：整个 plugin_manager 动作面按执行类审批。
-            if self.authorizer.authorize(&ToolAction::ManagePlugins)
-                != crate::tools::AuthorizationDecision::Allowed
-            {
-                return Err("denied".to_owned());
-            }
-            // 审批拦截缝（approval-engine delta SHALL）：档位放行的执行类动作
-            // 仍须过拦截器；Deny/Ask无网关（headless）一律拒绝（fail closed）。
-            // 批准不入缓存（动作面自身就是缓存控制面），不调 note_approval。
-            // 拒绝路径与 tools.rs 同口径补记审计（source=approval_interceptor），
-            // 保证同一拦截语义两缝账面一致。
-            if let Some(interceptor) = self.approval_interceptor.as_deref() {
-                match interceptor.decide(&ToolAction::ManagePlugins, self.authorizer.tier()) {
-                    crate::approval::ApprovalDecision::Allow => {}
-                    crate::approval::ApprovalDecision::Deny(reason) => {
-                        self.emit_approval_denial("manage_plugins");
-                        return Err(format!("approval denied: {reason}"));
-                    }
-                    crate::approval::ApprovalDecision::Ask(_) => {
-                        if let Some(gateway) = self.approval_gateway.as_deref() {
-                            let mut request =
-                                crate::approval::prompt_request(&ToolAction::ManagePlugins);
-                            request.rationale = None;
-                            let approved = matches!(
-                                gateway.prompt(request),
-                                crate::approval::PromptOutcome::Approved
-                            );
-                            if !approved {
-                                self.emit_approval_denial("manage_plugins");
-                                return Err("approval prompt declined or timed out".to_owned());
-                            }
-                        } else {
-                            self.emit_approval_denial("manage_plugins");
-                            return Err(
-                                "approval required but no prompt gateway available".to_owned()
-                            );
-                        }
-                    }
-                }
-            }
-            match action {
-                "list" => serde_json::to_value(self.registry.list_plugins())
-                    .map_err(|error| error.to_string()),
-                "enable" | "disable" => {
-                    let id = arguments
-                        .get("plugin")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "missing required string field 'plugin'".to_owned())?;
-                    self.registry
-                        .set_enabled(id, action == "enable")
-                        .map_err(|error| error.to_string())?;
-                    // 授权缓存随遮蔽集变更失效（ADR-0016 决策 7；approval-cache
-                    // 场景 3）：启停任一方向都清空进程内批准，动作重新询问。
-                    if let Some(cache) = self.approval_cache.as_ref() {
-                        cache.invalidate_all();
-                    }
-                    Ok(json!({"id": id, "enabled": action == "enable"}))
-                }
-                other => Err(format!(
-                    "unknown action '{other}'; expected list, enable or disable"
-                )),
-            }
-        })();
-        let content = match payload {
-            Ok(value) => value.to_string(),
-            // 错误文案含模型可控的插件 ID，必须经 json! 转义，不能手拼 JSON 字符串。
-            Err(error) => json!({"error": error}).to_string(),
-        };
-        Message {
-            role: Role::Tool,
-            content,
-            tool_calls: Vec::new(),
-            tool_call_id: Some(call_id.to_owned()),
-        }
+        crate::virtual_tools::execute_plugin_manager_tool(self.virtual_deps(), call_id, arguments)
     }
 
-    /// 虚拟工具执行：tool_catalog 返回目录 JSON；tool_search 子串匹配
-    /// 名称与描述，命中返回完整定义数组。纯只读查询，不走授权动作；
-    /// 定义面按名单过滤（P2-1）：与模型可见面一致，名单外定义不泄露。
+    /// 虚拟工具执行：转调 virtual_tools 模块（B2-c 拆分，行为原样）。
     fn execute_virtual_tool(&self, call_id: &str, name: &str, arguments: &Value) -> Message {
-        let mut definitions = self.registry.tool_definitions();
-        if let Some(allowlist) = self.tool_allowlist.as_ref() {
-            definitions.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
-        }
-        let payload = if name == "tool_catalog" {
-            serde_json::to_value(&definitions).unwrap_or_else(|_| Value::Array(vec![]))
-        } else {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_lowercase();
-            let hits: Vec<crate::ToolDefinition> = definitions
-                .into_iter()
-                .filter(|definition| {
-                    definition.name.to_lowercase().contains(&query)
-                        || definition.description.to_lowercase().contains(&query)
-                })
-                .collect();
-            serde_json::to_value(&hits).unwrap_or_else(|_| Value::Array(vec![]))
-        };
-        Message {
-            role: Role::Tool,
-            content: payload.to_string(),
-            tool_calls: Vec::new(),
-            tool_call_id: Some(call_id.to_owned()),
+        crate::virtual_tools::execute_virtual_tool(self.virtual_deps(), call_id, name, arguments)
+    }
+
+    /// 虚拟工具执行依赖快照：借用 AgentLoop 的注册表/授权器/审批缝字段，
+    /// 不复制不持有；生命周期不出该方法调用。
+    fn virtual_deps(&self) -> crate::virtual_tools::VirtualDeps<'_> {
+        crate::virtual_tools::VirtualDeps {
+            registry: &self.registry,
+            authorizer: self.authorizer.as_ref(),
+            tool_allowlist: self.tool_allowlist.as_deref(),
+            event_bus: &self.event_bus,
+            approval_interceptor: self.approval_interceptor.as_deref(),
+            approval_gateway: self.approval_gateway.as_deref(),
+            approval_cache: self.approval_cache.as_deref(),
         }
     }
 
@@ -1217,14 +1097,9 @@ impl AgentLoop {
     }
 }
 
-fn tool_error_message(call_id: &str, error: &str) -> Message {
-    Message {
-        role: Role::Tool,
-        content: json!({"error": error}).to_string(),
-        tool_calls: Vec::new(),
-        tool_call_id: Some(call_id.to_owned()),
-    }
-}
+/// 工具错误消息统一组装：实现移入 virtual_tools 模块（B2-c），此处 re-export
+/// 供 agent.rs 其余调用点与本 crate 内引用保持原路径可用。
+pub(crate) use crate::virtual_tools::tool_error_message;
 
 /// 目录文本：逐行列出工具名与一句话描述，作为 tool_catalog 的 description。
 fn tool_catalog_text(definitions: &[crate::ToolDefinition]) -> String {
@@ -1238,14 +1113,6 @@ fn tool_catalog_text(definitions: &[crate::ToolDefinition]) -> String {
         text.push('\n');
     }
     text
-}
-
-/// 用 UTF-8 字节上界估算视图 token，不依赖厂商 tokenizer。
-fn estimate_view_tokens(view: &[Message]) -> u32 {
-    let counter = Utf8ByteTokenUpperBound;
-    view.iter()
-        .map(|message| counter.count_message(message))
-        .fold(0_u32, u32::saturating_add)
 }
 
 #[cfg(test)]
@@ -2079,7 +1946,14 @@ mod tests {
             &workspace.0,
             Arc::new(AllowAll),
         )
-        .with_context_token_limit(1);
+        .with_context_token_limit(1)
+        // 显式阈值路径语义不变（spec）：旧触发行为由宽松闸门参数承载——
+        // ratio=1 取全窗口、min_fold=1 不设量门槛、protect=0 不保护尾轮。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
         // 两条超阈值历史消息 + 一条新提问；触发时前两条被摘要覆盖。
         let mut journal = MemoryJournal::default();
         journal.append_message(&Message {
@@ -2116,10 +1990,346 @@ mod tests {
         Ok(())
     }
 
+    /// 自动压缩落盘端点对齐不变式（设计 D3）：overlay 磁盘端点必须是吸附后
+    /// 的对齐端点，摘要输入与 overlay 声称的区间同口径。选区吸附已接入
+    /// compress_view_if_over_limit；现存 respond 流的选区几乎恒对齐（终点
+    /// 恒落轮末或普通消息），本测试守护该不变式不被后续改动破坏。
+    #[test]
+    fn context_limit_snaps_split_tool_turn_before_persisting_overlay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "answered after compression".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(SummarizingExecutor)?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(1)
+        // 显式阈值路径语义不变（spec）：旧触发行为由宽松闸门参数承载——
+        // ratio=1 取全窗口、min_fold=1 不设量门槛、protect=0 不保护尾轮。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
+        // 历史含一个完整工具轮次（assistant(c1,c2) + 两条结果）夹在普通消息
+        // 之间；新提问追加后覆盖范围把它们包进去。
+        let mut journal = MemoryJournal::default();
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "x".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "c1".to_owned(),
+                    name: "probe".to_owned(),
+                    arguments: serde_json::json!({}),
+                    provider_metadata: None,
+                },
+                ToolCall {
+                    id: "c2".to_owned(),
+                    name: "probe".to_owned(),
+                    arguments: serde_json::json!({}),
+                    provider_metadata: None,
+                },
+            ],
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::Tool,
+            content: "r1".repeat(32),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".to_owned()),
+        })?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "y".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        // 原始记录含悬空 c2（无结果，模拟历史工具结果落账失败）：悬空在
+        // 基线内，压缩透传该缺口，不得因此报错。
+        let answer = agent.respond("continue".to_owned(), &mut journal)?;
+
+        assert_eq!(answer, "answered after compression");
+        let overlays = journal.load_context()?.overlays;
+        assert_eq!(overlays.len(), 1, "one overlay persisted");
+        let ids = journal.load_context()?.message_ids;
+        let start_pos = ids.iter().position(|id| *id == overlays[0].source_start_id);
+        let end_pos = ids.iter().position(|id| *id == overlays[0].source_end_id);
+        let (Some(start_pos), Some(end_pos)) = (start_pos, end_pos) else {
+            return Err("overlay endpoints not in message ids".into());
+        };
+        // 落盘端点必须已对齐：覆盖范围 [start..=end] 内不得切开工具轮次
+        // （起点扩到轮首、终点退到轮次之前）。
+        let messages = journal.load_messages()?;
+        let snapped = crate::compression::snap_range_to_tool_turns(&messages, start_pos, end_pos);
+        assert_eq!(
+            (start_pos, end_pos),
+            snapped,
+            "persisted overlay endpoints must already be aligned"
+        );
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        let sent = &captured[0].messages;
+        assert!(
+            sent.iter()
+                .any(|message| message.role == Role::System
+                    && message.content.contains("summarized"))
+        );
+        Ok(())
+    }
+
+    /// 端点坐标缺陷回归（auto-compression-economics 1.1）：已有一个覆盖层
+    /// 生效时视图序列比全量记录短，二次触发自动压缩必须按视图坐标折算回
+    /// 全量落盘端点。旧实现拿视图下标直接索引全量 id（坐标错位），新覆盖
+    /// 层与旧覆盖层部分交叠，应用校验拒绝落盘（自动压缩整次失败）。
+    #[test]
+    fn context_limit_resolves_endpoints_against_overlaid_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "answered after compression".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(SummarizingExecutor)?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(1)
+        // 显式阈值路径语义不变（spec）：旧触发行为由宽松闸门参数承载——
+        // ratio=1 取全窗口、min_fold=1 不设量门槛、protect=0 不保护尾轮。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
+        // 预置一条已生效覆盖层（覆盖 message-1..message-3）：本次请求的视图
+        // = [system, 旧摘要, 新提问]，比全量记录（5 条）短两条。
+        let mut journal = MemoryJournal::default();
+        journal.append_message(&Message {
+            role: Role::System,
+            content: "sys".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "x".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::Assistant,
+            content: "y".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "old question".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_summary_overlay(&super::SummaryOverlay::new(
+            "message-1",
+            "message-3",
+            "first summary",
+        )?)?;
+
+        let answer = agent.respond("continue".to_owned(), &mut journal)?;
+
+        assert_eq!(answer, "answered after compression");
+        let context = journal.load_context()?;
+        assert_eq!(
+            context.overlays.len(),
+            2,
+            "second fold must persist a new overlay"
+        );
+        let newer = &context.overlays[1];
+        let start_pos = context
+            .message_ids
+            .iter()
+            .position(|id| id == &newer.source_start_id);
+        let end_pos = context
+            .message_ids
+            .iter()
+            .position(|id| id == &newer.source_end_id);
+        let (Some(start_pos), Some(end_pos)) = (start_pos, end_pos) else {
+            return Err("second overlay endpoints not in message ids".into());
+        };
+        // 新覆盖层必须完整覆盖旧覆盖层区间（包含关系取代语义），不得交叠。
+        assert!(
+            start_pos <= 1 && end_pos >= 3,
+            "second overlay must fully cover the prior overlay range, got {start_pos}..{end_pos}"
+        );
+        // 模型看到的视图：旧摘要被新摘要取代，不再出现旧摘要文本。
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        let sent = &captured[0].messages;
+        assert!(
+            sent.iter()
+                .any(|message| message.role == Role::System
+                    && message.content.contains("summarized"))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|message| message.content.contains("first summary"))
+        );
+        Ok(())
+    }
+
+    /// 回退摘要熔断跨轮持久（评审 A2 回归）：多轮 respond 连续失败 3 次后，
+    /// 第 4 轮不再调用摘要执行器（旧实现每轮新建熔断器，计数永不累积，
+    /// 每轮都会白调一次注定失败的执行器）。
+    #[derive(Clone)]
+    struct CountingFailingExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl NativePlugin for CountingFailingExecutor {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "summary.counting-failing",
+                permissions: &[],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::SummaryExecutor(self)
+        }
+    }
+
+    impl SummaryExecutor for CountingFailingExecutor {
+        fn shared_handle(&self) -> Arc<dyn SummaryExecutor> {
+            Arc::new(self.clone())
+        }
+
+        fn summarize(&self, _: &SummaryInput) -> Result<String, SummaryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(SummaryError::ExecutionFailed)
+        }
+    }
+
+    #[test]
+    fn summary_fallback_circuit_breaks_across_respond_rounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![
+                ModelResponse {
+                    text: "round 1".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 2".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 3".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 4".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(CountingFailingExecutor {
+            calls: Arc::clone(&calls),
+        })?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(1)
+        // 显式阈值路径语义不变（spec）：旧触发行为由宽松闸门参数承载——
+        // ratio=1 取全窗口、min_fold=1 不设量门槛、protect=0 不保护尾轮。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
+        let mut journal = MemoryJournal::default();
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "x".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::Assistant,
+            content: "y".repeat(64),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+
+        for round in 1..=4 {
+            let answer = agent.respond(format!("round {round}"), &mut journal)?;
+            assert_eq!(answer, format!("round {round}"));
+        }
+
+        // 前 3 轮各调一次失败执行器（计数 3 → 熔断）；第 4 轮熔断生效，
+        // 不再调用（旧实现这里会是 4）。
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // 四轮原文全部保留，覆盖层一条没写（摘要全失败）。
+        assert_eq!(journal.load_context()?.overlays.len(), 0);
+        Ok(())
+    }
+
     #[test]
     fn summary_failure_keeps_the_original_view_and_still_answers()
     -> Result<(), Box<dyn std::error::Error>> {
-        let workspace = TempWorkspace::new()?;
         let tool_calls = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let registry = registry_with(
@@ -2160,6 +2370,7 @@ mod tests {
         }
         registry.register(FailingExecutor)?;
 
+        let workspace = TempWorkspace::new()?;
         let agent = AgentLoop::new(
             "provider.test",
             "test-model",
@@ -2167,7 +2378,14 @@ mod tests {
             &workspace.0,
             Arc::new(AllowAll),
         )
-        .with_context_token_limit(1);
+        .with_context_token_limit(1)
+        // 显式阈值路径语义不变（spec）：旧触发行为由宽松闸门参数承载——
+        // ratio=1 取全窗口、min_fold=1 不设量门槛、protect=0 不保护尾轮。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
         let mut journal = MemoryJournal::default();
         journal.append_message(&Message {
             role: Role::User,
@@ -2731,41 +2949,6 @@ mod tests {
             requests.lock().map(|items| items.len()).unwrap_or_default(),
             2
         );
-        Ok(())
-    }
-
-    /// fork 子预算：显式更小子预算耗尽即停，未用部分归还父预算（1.4）。
-    #[test]
-    fn forked_child_budget_stops_and_returns_unused_to_parent()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let parent = TaskBudget::new(Some(1_000), Some(10));
-        // 子预算 400 token / 4 轮：fork 即从父预扣，父仍有余量不熔断。
-        let child = TaskBudget::fork(&parent, Some(400), Some(4));
-        {
-            let inner = parent.inner.lock().unwrap();
-            assert_eq!(inner.remaining_tokens, Some(600));
-            assert_eq!(inner.remaining_rounds, Some(6));
-        }
-        assert!(!parent.exhausted());
-
-        // 三轮各花 100 token（子剩 100），第四轮把轮次耗光 → 轮次熔断。
-        for _ in 0..3 {
-            child.record_round(Some(crate::TokenUsage {
-                input_tokens: 60,
-                output_tokens: 40,
-            }));
-        }
-        assert!(!child.exhausted());
-        child.record_round(None);
-        assert!(child.exhausted());
-
-        child.settle_fork();
-        // 子未花完的 100 token 归还父：600+100=700；轮次全部用完归还 0：6 不变。
-        {
-            let inner = parent.inner.lock().unwrap();
-            assert_eq!(inner.remaining_tokens, Some(700));
-            assert_eq!(inner.remaining_rounds, Some(6));
-        }
         Ok(())
     }
 

@@ -10,15 +10,15 @@ List background tasks or report one task by id (read-only).
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "task_id": {
-      "description": "Optional background task id",
-      "type": "integer"
+      "type": "integer",
+      "description": "Optional background task id"
     }
   },
   "required": [],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -28,23 +28,23 @@ Run an explicitly authorized Bash command in the selected workspace.
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "command": {
-      "description": "Bash command text",
-      "type": "string"
+      "type": "string",
+      "description": "Bash command text"
     },
     "timeout_seconds": {
-      "description": "Foreground timeout; an exceeded command moves to the background task table (default 60)",
-      "maximum": 600,
+      "type": "integer",
       "minimum": 1,
-      "type": "integer"
+      "maximum": 600,
+      "description": "Foreground timeout; an exceeded command moves to the background task table (default 60)"
     }
   },
   "required": [
     "command"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -54,16 +54,16 @@ Run a JavaScript snippet in a QuickJS sandbox; call tools in batch via call_tool
 
 ```json
 {
-  "properties": {
-    "code": {
-      "description": "JavaScript source; only JSON builtins and call_tool are available.",
-      "type": "string"
-    }
-  },
+  "type": "object",
   "required": [
     "code"
   ],
-  "type": "object"
+  "properties": {
+    "code": {
+      "type": "string",
+      "description": "JavaScript source; only JSON builtins and call_tool are available."
+    }
+  }
 }
 ```
 
@@ -73,19 +73,19 @@ Summarize a message range to free context space. Originals stay searchable.
 
 ```json
 {
+  "type": "object",
   "properties": {
-    "source_end_id": {
+    "source_start_id": {
       "type": "string"
     },
-    "source_start_id": {
+    "source_end_id": {
       "type": "string"
     }
   },
   "required": [
     "source_start_id",
     "source_end_id"
-  ],
-  "type": "object"
+  ]
 }
 ```
 
@@ -95,16 +95,16 @@ Remove one summary overlay by index, restoring the covered messages.
 
 ```json
 {
+  "type": "object",
   "properties": {
     "overlay_index": {
-      "minimum": 0,
-      "type": "integer"
+      "type": "integer",
+      "minimum": 0
     }
   },
   "required": [
     "overlay_index"
-  ],
-  "type": "object"
+  ]
 }
 ```
 
@@ -114,16 +114,16 @@ Search all original messages (including compressed ones) by substring.
 
 ```json
 {
+  "type": "object",
   "properties": {
     "query": {
-      "minLength": 1,
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     }
   },
   "required": [
     "query"
-  ],
-  "type": "object"
+  ]
 }
 ```
 
@@ -133,8 +133,8 @@ Report message counts, overlay count, and estimated view tokens.
 
 ```json
 {
-  "properties": {},
-  "type": "object"
+  "type": "object",
+  "properties": {}
 }
 ```
 
@@ -144,43 +144,43 @@ Delegate a self-contained subtask to a sandboxed subagent; returns only the fina
 
 ```json
 {
+  "type": "object",
   "properties": {
-    "background": {
-      "description": "Run in background and notify later",
-      "type": "boolean"
-    },
-    "profile": {
-      "description": "Built-in subagent role; unknown or empty values are rejected before startup",
-      "enum": [
-        "research",
-        "review",
-        "implement"
-      ],
-      "type": "string"
-    },
     "prompt": {
-      "description": "Self-contained subtask prompt",
-      "type": "string"
+      "type": "string",
+      "description": "Self-contained subtask prompt"
     },
     "tier": {
-      "description": "Requested permission tier; can only be stricter than the parent",
+      "type": "string",
       "enum": [
         "read_only",
         "workspace_write",
         "command_execution"
       ],
-      "type": "string"
+      "description": "Requested permission tier; can only be stricter than the parent"
+    },
+    "background": {
+      "type": "boolean",
+      "description": "Run in background and notify later"
     },
     "token_budget": {
-      "description": "Optional token cap for this delegation; forked from the parent task budget (pre-charged, unused returned)",
+      "type": "integer",
       "minimum": 1,
-      "type": "integer"
+      "description": "Optional token cap for this delegation; forked from the parent task budget (pre-charged, unused returned)"
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "research",
+        "review",
+        "implement"
+      ],
+      "description": "Built-in subagent role; unknown or empty values are rejected before startup"
     }
   },
   "required": [
     "prompt"
-  ],
-  "type": "object"
+  ]
 }
 ```
 
@@ -190,17 +190,17 @@ Move a workspace file into the workspace recycle bin (.dilu/trash) so it can be 
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "path": {
-      "description": "Workspace-relative file path",
-      "type": "string"
+      "type": "string",
+      "description": "Workspace-relative file path"
     }
   },
   "required": [
     "path"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -210,24 +210,24 @@ Replace one line only when its current SHA-256 anchor matches.
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "line": {
-      "description": "One-based line number",
-      "minimum": 1,
-      "type": "integer"
-    },
     "path": {
-      "description": "Workspace-relative file path",
-      "type": "string"
+      "type": "string",
+      "description": "Workspace-relative file path"
     },
-    "replacement": {
-      "description": "Replacement text for that line",
-      "type": "string"
+    "line": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "One-based line number"
     },
     "sha256": {
-      "description": "Current line hash from read_file",
-      "type": "string"
+      "type": "string",
+      "description": "Current line hash from read_file"
+    },
+    "replacement": {
+      "type": "string",
+      "description": "Replacement text for that line"
     }
   },
   "required": [
@@ -236,7 +236,7 @@ Replace one line only when its current SHA-256 anchor matches.
     "sha256",
     "replacement"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -246,22 +246,22 @@ Find where a symbol is defined, in the hinted file first and then across the wor
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "path": {
-      "description": "Optional workspace-relative file hint to search first",
-      "type": "string"
-    },
     "symbol": {
-      "description": "Identifier to locate",
+      "type": "string",
       "minLength": 1,
-      "type": "string"
+      "description": "Identifier to locate"
+    },
+    "path": {
+      "type": "string",
+      "description": "Optional workspace-relative file hint to search first"
     }
   },
   "required": [
     "symbol"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -271,22 +271,22 @@ List occurrences of a symbol across the workspace, marking definitions, skipping
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "path": {
-      "description": "Optional workspace-relative file hint to search first",
-      "type": "string"
-    },
     "symbol": {
-      "description": "Identifier to find references for",
+      "type": "string",
       "minLength": 1,
-      "type": "string"
+      "description": "Identifier to find references for"
+    },
+    "path": {
+      "type": "string",
+      "description": "Optional workspace-relative file hint to search first"
     }
   },
   "required": [
     "symbol"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -296,17 +296,17 @@ Rewrite the memory index MEMORY.md (line limit enforced here only).
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "content": {
-      "description": "Complete index content",
-      "type": "string"
+      "type": "string",
+      "description": "Complete index content"
     }
   },
   "required": [
     "content"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -316,17 +316,17 @@ Read the memory index or a memory topic file (paths: MEMORY.md or topics/<name>.
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "path": {
-      "description": "MEMORY.md or topics/<name>.md",
-      "type": "string"
+      "type": "string",
+      "description": "MEMORY.md or topics/<name>.md"
     }
   },
   "required": [
     "path"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -336,22 +336,22 @@ Write a memory topic file topics/<name>.md (existing file backed up as <name>.md
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "content": {
-      "description": "Complete file content",
-      "type": "string"
-    },
     "path": {
-      "description": "topics/<name>.md",
-      "type": "string"
+      "type": "string",
+      "description": "topics/<name>.md"
+    },
+    "content": {
+      "type": "string",
+      "description": "Complete file content"
     }
   },
   "required": [
     "path",
     "content"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -361,27 +361,27 @@ Read a UTF-8 file in the selected workspace and return line hashes for safe edit
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "limit": {
-      "description": "Max lines to return (default 2000)",
-      "minimum": 1,
-      "type": "integer"
+    "path": {
+      "type": "string",
+      "description": "Workspace-relative file path"
     },
     "offset": {
-      "description": "1-based start line (default 1)",
+      "type": "integer",
       "minimum": 1,
-      "type": "integer"
+      "description": "1-based start line (default 1)"
     },
-    "path": {
-      "description": "Workspace-relative file path",
-      "type": "string"
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Max lines to return (default 2000)"
     }
   },
   "required": [
     "path"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -391,17 +391,17 @@ Restore a recycle-bin entry back to its original path; refuses to overwrite an e
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "entry": {
-      "description": "Recycle-bin entry id from delete_file",
-      "type": "string"
+      "type": "string",
+      "description": "Recycle-bin entry id from delete_file"
     }
   },
   "required": [
     "entry"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -411,18 +411,18 @@ Find exact-case text in UTF-8 files inside the selected workspace.
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "query": {
-      "description": "Literal text to find",
+      "type": "string",
       "minLength": 1,
-      "type": "string"
+      "description": "Literal text to find"
     }
   },
   "required": [
     "query"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -432,18 +432,18 @@ Search the web through the explicitly configured service and return cited source
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
     "query": {
-      "description": "Search query",
+      "type": "string",
       "minLength": 1,
-      "type": "string"
+      "description": "Search query"
     }
   },
   "required": [
     "query"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 
@@ -453,22 +453,22 @@ Write UTF-8 content to a workspace-relative file.
 
 ```json
 {
-  "additionalProperties": false,
+  "type": "object",
   "properties": {
-    "content": {
-      "description": "Complete file content",
-      "type": "string"
-    },
     "path": {
-      "description": "Workspace-relative file path",
-      "type": "string"
+      "type": "string",
+      "description": "Workspace-relative file path"
+    },
+    "content": {
+      "type": "string",
+      "description": "Complete file content"
     }
   },
   "required": [
     "path",
     "content"
   ],
-  "type": "object"
+  "additionalProperties": false
 }
 ```
 

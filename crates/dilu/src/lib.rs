@@ -2,10 +2,14 @@
 //!
 //! 入口负责读取配置并启动真实 agent 后端；终端界面仍接受可注入的对话后端。
 
+pub mod approval_gate;
 pub mod config;
 pub mod instructions_compat;
+pub mod pair_rollback;
 pub mod runtime;
+pub mod sandbox_setup;
 pub mod selfupdate;
+pub mod session_journal;
 pub mod summary_provider;
 pub mod tui;
 

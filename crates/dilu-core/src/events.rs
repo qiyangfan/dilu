@@ -272,6 +272,25 @@ impl EventBus {
     }
 }
 
+/// 授权决策事件的单点发射（B3 单源化）：有总线才发（None = 静默，
+/// 与仓内 event_bus 口径一致）；字段值由调用点给定，本函数不做加工。
+pub(crate) fn emit_authorization_decision(
+    bus: Option<&EventBus>,
+    action: &str,
+    target_digest: Option<&str>,
+    decision: &'static str,
+    source: &'static str,
+) {
+    if let Some(bus) = bus {
+        bus.emit(&LifecycleEvent::authorization_decision(
+            action,
+            target_digest.map(str::to_owned),
+            decision,
+            source,
+        ));
+    }
+}
+
 /// 输入摘要前缀：SHA-256 前 16 位十六进制（不复制完整 payload）。
 pub fn digest_prefix(input: &str) -> String {
     use sha2::{Digest, Sha256};

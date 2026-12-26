@@ -8,6 +8,8 @@ use dilu_core::compression::{LocalSummaryExecutor, SummaryError, SummaryExecutor
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor};
 use dilu_core::{Message, ModelRequest, Provider, Role};
 
+use crate::session_journal::role_to_str;
+
 const SUMMARY_PROMPT_CHARS: usize = 24_000;
 const SUMMARY_INSTRUCTION: &str = "Summarize the following conversation excerpt for context continuation. Keep decisions, file paths, open tasks and unresolved errors verbatim. Output plain text only.";
 /// 提示词要求回答带本地来源标注的头，回退文本与契约场景对齐。
@@ -44,12 +46,7 @@ impl ProviderSummaryExecutor {
             if remaining == 0 {
                 break;
             }
-            let label = match message.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-            };
+            let label = role_to_str(&message.role);
             append_limited(&mut source, &mut remaining, label);
             append_limited(&mut source, &mut remaining, ": ");
             append_limited(&mut source, &mut remaining, &message.content);
@@ -152,6 +149,7 @@ mod tests {
         SummaryInput {
             source_start_id: "m1".to_owned(),
             source_end_id: "m2".to_owned(),
+            prior_overlays: Vec::new(),
             messages: vec![Message {
                 role: Role::User,
                 content: "hello".to_owned(),

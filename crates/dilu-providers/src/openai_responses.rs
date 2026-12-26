@@ -1,11 +1,12 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
-    ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-    ProviderId, Role, TokenUsage, ToolCall,
+    ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId, Role,
+    TokenUsage, ToolCall,
 };
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
+use crate::util::{invalid_response, require_api_key, required_string, required_u64};
 
 pub struct OpenAiResponsesProvider {
     client: ProviderHttpClient,
@@ -31,12 +32,7 @@ impl OpenAiResponsesProvider {
     }
 
     fn build(endpoint: String, api_key: String) -> Result<Self, ProviderError> {
-        if api_key.trim().is_empty() {
-            return Err(ProviderError::new(
-                ProviderErrorKind::MissingCredential,
-                None,
-            ));
-        }
+        let api_key = require_api_key(api_key)?;
         Ok(Self {
             client: ProviderHttpClient::new()?,
             endpoint,
@@ -193,23 +189,4 @@ fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
         input_tokens: required_u64(value, "input_tokens")?,
         output_tokens: required_u64(value, "output_tokens")?,
     })
-}
-
-fn required_string(value: &Value, key: &str) -> Result<String, ProviderError> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(invalid_response)
-}
-
-fn required_u64(value: &Value, key: &str) -> Result<u64, ProviderError> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(invalid_response)
-}
-
-fn invalid_response() -> ProviderError {
-    ProviderError::new(ProviderErrorKind::InvalidResponse, None)
 }

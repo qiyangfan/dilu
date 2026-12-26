@@ -5,12 +5,11 @@
 //! 缓存兜底、凭据可否缺省）以配置表达，新增 provider 沿现有字段接入，
 //! 不再复制解析代码。
 
-use dilu_core::{
-    ModelRequest, ModelResponse, ProviderError, ProviderErrorKind, Role, TokenUsage, ToolCall,
-};
+use dilu_core::{ModelRequest, ModelResponse, ProviderError, Role, TokenUsage, ToolCall};
 use serde_json::{Value, json};
 
 use crate::http::ProviderHttpClient;
+use crate::util::{invalid_response, required_string, required_u64};
 
 /// provider 间的线协议差异配置。
 pub(crate) struct OpenAiCompatConfig {
@@ -208,23 +207,4 @@ fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, Provid
         input_tokens,
         output_tokens: required_u64(value, "completion_tokens")?,
     })
-}
-
-fn required_string(value: &Value, key: &str) -> Result<String, ProviderError> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(invalid_response)
-}
-
-fn required_u64(value: &Value, key: &str) -> Result<u64, ProviderError> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(invalid_response)
-}
-
-fn invalid_response() -> ProviderError {
-    ProviderError::new(ProviderErrorKind::InvalidResponse, None)
 }

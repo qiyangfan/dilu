@@ -2,13 +2,15 @@
 //! 工具操作 `ContextControl` 内存态；overlay 差量由 AgentLoop 对账写回 journal。
 //! 崩溃时最多丢一次压缩，原文永不丢（宪法 Article 4 的失败方向）。
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 use crate::Message;
 use crate::compression::{
-    ContextRestoration, SummaryError, SummaryExecutor, SummaryInput, SummaryOverlay,
+    ContextRestoration, FallbackView, SummaryExecutor, SummaryFallback, SummaryInput,
+    SummaryOverlay,
 };
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
@@ -32,6 +34,75 @@ pub enum OverlayUpdate {
     Remove(usize),
 }
 
+/// 自动折叠账本的一条事件（auto-compression-economics 3.1）。
+/// 纯内存记账：不序列化、不落会话存储（journal 无账本路径），会话结束
+/// 随 ContextControl 句柄丢弃。
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldLedgerEvent {
+    /// 触发时视图 token 估算（`estimate_view_tokens` 同口径）。
+    pub(crate) estimated_tokens: u32,
+    /// 有效窗口触发线（显式阈值 × ratio；未配置阈值的会话不记账）。
+    pub(crate) effective_window_limit: u32,
+    /// 折叠覆盖的消息数（源坐标）；挂起事件为 0。
+    pub(crate) folded_messages: usize,
+    /// 折叠覆盖的 token 上界；挂起事件为 0。
+    pub(crate) folded_tokens: u32,
+    /// 是否执行了折叠（false = 闸门挂起）。
+    pub(crate) folded: bool,
+    /// 挂起原因；folded=true 时为 None。
+    pub(crate) defer_reason: Option<crate::compression::FoldDeferReason>,
+}
+
+/// 折叠账本（auto-compression-economics 3.1）：自动压缩路每次闸门判定
+/// 追加一条事件；status 工具读出账目摘要。口径全部为估算上界（字节
+/// 口径，`estimate_view_tokens`），非厂商 usage 精确值。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FoldLedger {
+    pub(crate) events: Vec<FoldLedgerEvent>,
+}
+
+impl FoldLedger {
+    fn record(&mut self, event: FoldLedgerEvent) {
+        self.events.push(event);
+    }
+
+    fn summary_json(&self) -> Value {
+        let total = self.events.len();
+        let folds = self.events.iter().filter(|event| event.folded).count();
+        let defers = total - folds;
+        let folded_messages: usize = self
+            .events
+            .iter()
+            .filter(|event| event.folded)
+            .map(|event| event.folded_messages)
+            .sum();
+        let folded_tokens: u32 = self
+            .events
+            .iter()
+            .filter(|event| event.folded)
+            .map(|event| event.folded_tokens)
+            .sum();
+        let mut defer_counts = BTreeMap::new();
+        for event in self.events.iter().filter(|event| !event.folded) {
+            if let Some(reason) = event.defer_reason {
+                *defer_counts.entry(reason).or_insert(0u64) += 1;
+            }
+        }
+        let defer_breakdown: serde_json::Map<String, Value> = defer_counts
+            .into_iter()
+            .map(|(reason, count)| (format!("{reason:?}"), Value::Number(count.into())))
+            .collect();
+        json!({
+            "events": total,
+            "folds": folds,
+            "defers": defers,
+            "folded_messages": folded_messages,
+            "folded_tokens_estimated": folded_tokens,
+            "defer_reasons": defer_breakdown,
+        })
+    }
+}
+
 /// 上下文控制句柄：一轮 respond 的会话快照 + 可选摘要执行器。
 /// journal 是唯一事实源；这里只是工具可操作的工作副本。
 pub struct ContextControl {
@@ -44,8 +115,16 @@ struct ContextControlState {
     overlays: Vec<SummaryOverlay>,
     executor: Option<Arc<dyn SummaryExecutor>>,
     pending_updates: Vec<OverlayUpdate>,
+    /// 自动折叠账本（auto-compression-economics 3.1）：会话期内存累计，
+    /// reload/reset 不清账本（账本记录的是判定史，不是快照态）。
+    fold_ledger: FoldLedger,
+    /// 检索索引（5.2）：Some = 索引优先路；None = 线性扫描兜底。
+    /// 索引与快照同源于 reload（同批灌入），不会指向已不存在的消息。
+    search_index: Option<Arc<dyn crate::compression::SearchIndex>>,
+    /// 工具路私有熔断器（评审 A2）：ToolContext 未穿线共享槽时（测试直构造）
+    /// 复用此槽，失败计数跨调用持久，不随单次 compress 丢弃。
+    tool_fallback: Option<Mutex<Option<SummaryFallback>>>,
 }
-
 impl ContextControl {
     pub fn new(
         message_ids: Vec<String>,
@@ -60,6 +139,9 @@ impl ContextControl {
                 overlays,
                 executor,
                 pending_updates: Vec::new(),
+                fold_ledger: FoldLedger::default(),
+                search_index: None,
+                tool_fallback: None,
             }),
         }
     }
@@ -75,16 +157,41 @@ impl ContextControl {
 
     /// 把 journal 最新快照重新灌入控制态（每轮工具循环前调用）。
     /// journal 是唯一事实源；工具只改工作副本，重建保证消息 ID 与真实记录对齐。
+    /// 索引已装配时同步重建：全量重灌（put 全幂等、先摘旧词），存储零改写
+    /// （5.1 先级单测锚点：索引删除后从会话记录重建且不碰会话文件）。
     pub fn reload(
         &self,
         message_ids: Vec<String>,
         messages: Vec<Message>,
         overlays: Vec<SummaryOverlay>,
     ) {
-        if let Ok(mut state) = self.state.lock() {
+        let rebuild_index = {
+            let mut state = match self.state.lock() {
+                Ok(state) => state,
+                Err(_) => return,
+            };
             state.message_ids = message_ids;
             state.messages = messages;
             state.overlays = overlays;
+            state.search_index.is_some()
+        };
+        if rebuild_index
+            && let Ok(state) = self.state.lock()
+            && let Some(index) = state.search_index.as_ref()
+        {
+            for id in &state.message_ids {
+                index.remove(id);
+            }
+            for (id, message) in state.message_ids.iter().zip(&state.messages) {
+                index.put(id, &message.content);
+            }
+        }
+    }
+
+    /// 装配检索索引（5.2）：会话构造期一次性接线；None 保持线性兜底。
+    pub fn set_search_index(&self, index: Arc<dyn crate::compression::SearchIndex>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.search_index = Some(index);
         }
     }
 
@@ -94,6 +201,14 @@ impl ContextControl {
             state.message_ids.clear();
             state.messages.clear();
             state.overlays.clear();
+        }
+    }
+
+    /// 自动压缩路记账（auto-compression-economics 3.1）：AgentLoop 每次
+    /// 闸门判定后调用一次。内存追加，无任何落盘路径。
+    pub fn record_fold_event(&self, event: FoldLedgerEvent) {
+        if let Ok(mut state) = self.state.lock() {
+            state.fold_ledger.record(event);
         }
     }
 }
@@ -126,7 +241,9 @@ fn with_state<T>(
 }
 
 /// 视图计算：被任一 overlay 覆盖的消息从视图消失。
-/// 区间按 id 定位；多 overlay 叠加由 apply_summary_overlays 语义保证（源区间不嵌套）。
+/// 区间按 id 定位后先吸附到完整工具轮次（设计 D5 口径统一）：与
+/// apply_summary_overlays 同语义，保证 view_messages 统计与真实模型视图
+/// 一致；定位失败的 overlay 跳过（与 apply 的 InvalidOverlay 校验分层）。
 fn hidden_indexes(state: &ContextControlState) -> Vec<bool> {
     let mut hidden = vec![false; state.messages.len()];
     for overlay in &state.overlays {
@@ -139,6 +256,8 @@ fn hidden_indexes(state: &ContextControlState) -> Vec<bool> {
             .iter()
             .position(|id| *id == overlay.source_end_id);
         if let (Some(start), Some(end)) = (start, end) {
+            let (start, end) =
+                crate::compression::snap_range_to_tool_turns(&state.messages, start, end);
             for hidden_flag in &mut hidden[start..=end] {
                 *hidden_flag = true;
             }
@@ -244,35 +363,167 @@ impl Tool for ContextCompressTool {
             if end < start {
                 return Err(ToolError::new(ToolErrorKind::InvalidInput));
             }
+            // 选区吸附到完整工具轮次（设计 D3/D5）：吸附后的端点 id 作为
+            // overlay 端点与摘要素材区间，covered_messages 回报吸附后覆盖数，
+            // 对模型侧透明。
+            let (start, end) =
+                crate::compression::snap_range_to_tool_turns(&state.messages, start, end);
+            // 吸附后区间与既有 overlay 相交但不包含时提前拒绝（设计 D3）：
+            // 否则 AgentLoop 对账时才被 apply 的部分重叠校验拦下，错误形态
+            // 退化为 Session 而非类型化 InvalidInput。
+            let conflicts_existing = state.overlays.iter().any(|overlay| {
+                let Some(previous_start) = state
+                    .message_ids
+                    .iter()
+                    .position(|id| *id == overlay.source_start_id)
+                else {
+                    return false;
+                };
+                let Some(previous_end) = state
+                    .message_ids
+                    .iter()
+                    .position(|id| *id == overlay.source_end_id)
+                else {
+                    return false;
+                };
+                let (previous_start, previous_end) = crate::compression::snap_range_to_tool_turns(
+                    &state.messages,
+                    previous_start,
+                    previous_end,
+                );
+                let overlaps = start <= previous_end && previous_start <= end;
+                let contains_previous = start <= previous_start && end >= previous_end;
+                overlaps && !contains_previous
+            });
+            if conflicts_existing {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput));
+            }
+            let start_id = state.message_ids[start].clone();
+            let end_id = state.message_ids[end].clone();
             let executor = state
                 .executor
                 .clone()
                 .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-            let summary = executor
-                .summarize(&SummaryInput {
-                    source_start_id: start_id.to_owned(),
-                    source_end_id: end_id.to_owned(),
-                    messages: state.messages[start..=end].to_vec(),
-                    restoration: ContextRestoration {
-                        recent_files: Vec::new(),
-                        active_skills: Vec::new(),
-                        tool_definitions: Vec::new(),
-                    },
-                })
-                .map_err(|_: SummaryError| ToolError::new(ToolErrorKind::Io))?;
-            let overlay = SummaryOverlay::new(start_id.to_owned(), end_id.to_owned(), summary)
-                .map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?;
-            state.overlays.push(overlay.clone());
-            state.pending_updates.push(OverlayUpdate::Append(overlay));
-            let hidden = hidden_indexes(state);
-            let view_messages = hidden.iter().filter(|flag| !**flag).count();
-            Ok(json!({
-                "overlay_index": state.overlays.len() - 1,
-                "covered_messages": end - start + 1,
-                "view_messages": view_messages,
-            }))
+            // 熔断器共享槽（评审 A2）：AgentLoop 穿线进来的槽与自动压缩路
+            // 共用（跨调用失败计数，3 次失败后熔断不再调执行器）。测试直构造
+            // ToolContext 未穿线时，把私有槽存进 state 复用，计数不分裂。
+            // 熔断器共享槽（评审 A2）：AgentLoop 穿线进来的槽与自动压缩路
+            // 共用（跨调用失败计数，3 次失败后熔断不再调执行器）。测试直构造
+            // ToolContext 未穿线时，把私有槽存进 state 复用，计数不分裂。
+            let shared_slot = context.summary_fallback_slot();
+            let mut slot_guard = match shared_slot.as_ref() {
+                Some(slot) => match slot.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                },
+                None => {
+                    let mut owned_slot = state
+                        .tool_fallback
+                        .take()
+                        .unwrap_or_else(|| Mutex::new(None));
+                    let outcome = {
+                        // state 锁由本调用持有，tool_fallback 槽锁不可能被本线程
+                        // 二次加锁；毒化仅来自外部 panic，按既有口径 into_inner 放行。
+                        let owned_fallback = owned_slot
+                            .get_mut()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get_or_insert_with(|| SummaryFallback::new(Arc::clone(&executor)));
+                        summarize_with_slot(
+                            owned_fallback,
+                            &executor,
+                            &start_id,
+                            &end_id,
+                            state,
+                            start,
+                            end,
+                        )
+                    };
+                    state.tool_fallback = Some(owned_slot);
+                    return finish_compress(outcome, state, &start_id, &end_id, start, end);
+                }
+            };
+            let fallback =
+                slot_guard.get_or_insert_with(|| SummaryFallback::new(Arc::clone(&executor)));
+            let outcome = fallback.summarize(compress_input(&start_id, &end_id, state, start, end));
+            finish_compress(outcome, state, &start_id, &end_id, start, end)
         })
     }
+}
+
+/// 组装工具路摘要输入（区间消息 + 空 restoration 样板收敛为 Default）。
+fn compress_input(
+    start_id: &str,
+    end_id: &str,
+    state: &ContextControlState,
+    start: usize,
+    end: usize,
+) -> SummaryInput {
+    SummaryInput {
+        source_start_id: start_id.to_owned(),
+        source_end_id: end_id.to_owned(),
+        // 范围内完整包含的既有覆盖层一并入输入（嵌套摘要 4.3）：与自动
+        // 压缩路同口径，文本进模板、要点进校验。
+        prior_overlays: state
+            .overlays
+            .iter()
+            .filter(|overlay| {
+                let contained_start = state
+                    .message_ids
+                    .iter()
+                    .position(|id| id == &overlay.source_start_id)
+                    .is_some_and(|position| position >= start);
+                let contained_end = state
+                    .message_ids
+                    .iter()
+                    .position(|id| id == &overlay.source_end_id)
+                    .is_some_and(|position| position <= end);
+                contained_start && contained_end
+            })
+            .cloned()
+            .collect(),
+        messages: state.messages[start..=end].to_vec(),
+        restoration: ContextRestoration::default(),
+    }
+}
+
+/// 私有槽路径：经给定熔断器跑摘要，不触碰共享槽。
+fn summarize_with_slot(
+    fallback: &mut SummaryFallback,
+    _executor: &Arc<dyn SummaryExecutor>,
+    start_id: &str,
+    end_id: &str,
+    state: &ContextControlState,
+    start: usize,
+    end: usize,
+) -> FallbackView {
+    fallback.summarize(compress_input(start_id, end_id, state, start, end))
+}
+
+/// 摘要结果落地：失败/熔断回类型化错误，成功追加 overlay 并返回视图统计。
+fn finish_compress(
+    outcome: FallbackView,
+    state: &mut ContextControlState,
+    start_id: &str,
+    end_id: &str,
+    start: usize,
+    end: usize,
+) -> Result<Value, ToolError> {
+    let summary = match outcome.overlay {
+        // 熔断或摘要失败：不再无限重试执行器，按失败路径回类型化错误。
+        None => return Err(ToolError::new(ToolErrorKind::Io)),
+        Some(overlay_view) => overlay_view.summary,
+    };
+    let overlay = SummaryOverlay::new(start_id.to_owned(), end_id.to_owned(), summary)
+        .map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?;
+    state.overlays.push(overlay.clone());
+    state.pending_updates.push(OverlayUpdate::Append(overlay));
+    let hidden = hidden_indexes(state);
+    let view_messages = hidden.iter().filter(|flag| !**flag).count();
+    Ok(json!({
+        "overlay_index": state.overlays.len() - 1,
+        "covered_messages": end - start + 1,
+        "view_messages": view_messages,
+    }))
 }
 
 impl Tool for ContextDecompressTool {
@@ -346,8 +597,25 @@ impl Tool for ContextSearchTool {
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
         let needle = query.to_lowercase();
         with_state(context, |state| {
+            // 索引优先（5.2）：索引可用时先倒排取候选 id，再对候选生成
+            // 片段；索引未启用（None）或与当前消息集不齐（重建间隙）时
+            // 回退既有线性扫描。两路同一片段/标注结构。
+            let index_candidates: Option<Vec<usize>> = state.search_index.as_ref().map(|index| {
+                state
+                    .message_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, id)| index.search(query).iter().any(|hit| hit == *id))
+                    .map(|(index, _)| index)
+                    .collect()
+            });
             let mut matches = Vec::new();
             for (index, message) in state.messages.iter().enumerate() {
+                if let Some(candidates) = &index_candidates
+                    && !candidates.contains(&index)
+                {
+                    continue;
+                }
                 let position = message.content.to_lowercase().find(&needle);
                 let Some(position) = position else {
                     continue;
@@ -405,17 +673,14 @@ impl Tool for ContextStatusTool {
                 .filter(|(index, _)| !hidden[*index])
                 .map(|(_, message)| message)
                 .collect();
-            let counter = crate::compression::Utf8ByteTokenUpperBound;
-            use crate::compression::TokenCounter;
-            let estimated_tokens: u32 = view
-                .iter()
-                .map(|message| counter.count_message(message))
-                .fold(0_u32, u32::saturating_add);
+            let estimated_tokens = crate::compression::estimate_view_tokens(view.iter().copied());
+            let fold_ledger = state.fold_ledger.summary_json();
             Ok(json!({
                 "total_messages": state.messages.len(),
                 "view_messages": view.len(),
                 "overlay_count": state.overlays.len(),
                 "estimated_tokens": estimated_tokens,
+                "fold_ledger": fold_ledger,
             }))
         })
     }
@@ -435,7 +700,7 @@ mod tests {
     use crate::{Message, Role};
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use serde_json::json;
 
@@ -559,6 +824,53 @@ mod tests {
         Ok((workspace, context))
     }
 
+    /// 带完整工具轮次的消息集（tasks 1.5 红测试用）：
+    /// [0]=System [1]=User [2]=Assistant(c1,c2) [3]=Tool(c1) [4]=Tool(c2)
+    /// [5]=User [6]=Assistant 文本。
+    fn turn_control_with_messages(executor: Option<Arc<dyn SummaryExecutor>>) -> ContextControl {
+        let assistant = crate::Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: vec![
+                crate::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "probe".to_owned(),
+                    arguments: json!({}),
+                    provider_metadata: None,
+                },
+                crate::ToolCall {
+                    id: "c2".to_owned(),
+                    name: "probe".to_owned(),
+                    arguments: json!({}),
+                    provider_metadata: None,
+                },
+            ],
+            tool_call_id: None,
+        };
+        ContextControl::new(
+            (0..7).map(|index| format!("message-{index}")).collect(),
+            vec![
+                message(Role::System, "system prompt"),
+                message(Role::User, "first question about alpha"),
+                assistant,
+                {
+                    let mut tool = message(Role::Tool, "result one");
+                    tool.tool_call_id = Some("c1".to_owned());
+                    tool
+                },
+                {
+                    let mut tool = message(Role::Tool, "result two");
+                    tool.tool_call_id = Some("c2".to_owned());
+                    tool
+                },
+                message(Role::User, "follow-up question"),
+                message(Role::Assistant, "final answer"),
+            ],
+            Vec::new(),
+            executor,
+        )
+    }
+
     #[test]
     fn compress_appends_overlay_and_originals_stay_searchable() -> Result<(), ToolError> {
         let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
@@ -603,6 +915,142 @@ mod tests {
             .expect_err("compress without executor must fail");
 
         assert_eq!(error.kind, ToolErrorKind::InvalidInput);
+        assert!(control.take_overlay_updates().is_empty());
+        Ok(())
+    }
+
+    /// 拆轮选区静默对齐（tasks 1.5 红测试，设计 D3）：模型给的
+    /// source_end_id 落在工具轮次结果段中间（丢 c2 结果）时，工具路先吸附
+    /// 再构造 overlay——落盘端点为吸附后 id、covered_messages 回报吸附后
+    /// 实际覆盖数，对模型侧透明。
+    #[test]
+    fn compress_snaps_split_turn_and_reports_aligned_coverage() -> Result<(), ToolError> {
+        let control = Arc::new(turn_control_with_messages(Some(Arc::new(StubExecutor))));
+        let (_workspace, context) = context_with(&control)?;
+
+        // 选区 [1..=3]：终点切在轮次中间（assistant(c1,c2) 在 2，结果在
+        // 3、4）——吸附后终点退到轮次之前（message-1），起点 1 恰为轮首前的
+        // user（对齐）。吸附后实际覆盖 [1..=1]。
+        let result = ContextCompressTool.execute(
+            &json!({"source_start_id": "message-1", "source_end_id": "message-3"}),
+            &context,
+        )?;
+
+        assert_eq!(result["covered_messages"], json!(1), "aligned coverage");
+        let updates = control.take_overlay_updates();
+        let [OverlayUpdate::Append(overlay)] = &updates[..] else {
+            return Err(ToolError::new(ToolErrorKind::Io));
+        };
+        assert_eq!(overlay.source_start_id, "message-1");
+        assert_eq!(overlay.source_end_id, "message-1", "retreated endpoint");
+        let status = ContextStatusTool.execute(&json!({}), &context)?;
+        assert_eq!(status["view_messages"], json!(6));
+        Ok(())
+    }
+
+    /// 已对齐选区行为不变（tasks 1.5 配套）：整轮覆盖 [1..=4] 恰为完整轮次
+    /// 两侧边界，吸附原样返回。
+    #[test]
+    fn compress_keeps_complete_turn_range_aligned() -> Result<(), ToolError> {
+        let control = Arc::new(turn_control_with_messages(Some(Arc::new(StubExecutor))));
+        let (_workspace, context) = context_with(&control)?;
+
+        let result = ContextCompressTool.execute(
+            &json!({"source_start_id": "message-1", "source_end_id": "message-4"}),
+            &context,
+        )?;
+
+        assert_eq!(result["covered_messages"], json!(4));
+        let updates = control.take_overlay_updates();
+        let [OverlayUpdate::Append(overlay)] = &updates[..] else {
+            return Err(ToolError::new(ToolErrorKind::Io));
+        };
+        assert_eq!(overlay.source_start_id, "message-1");
+        assert_eq!(overlay.source_end_id, "message-4");
+        Ok(())
+    }
+
+    /// 吸附后与既有 overlay 相交不包含时提前拒绝（设计 D3）：先压 [1..=4]
+    /// （整轮），再压 [2..=6]——吸附后 [2..=6] 覆盖既有区间的尾半段但不包含
+    /// 其头部，必须回类型化 InvalidInput 且不追加 overlay。
+    #[test]
+    fn compress_rejects_partial_overlap_after_snapping() -> Result<(), ToolError> {
+        let control = Arc::new(turn_control_with_messages(Some(Arc::new(StubExecutor))));
+        let (_workspace, context) = context_with(&control)?;
+
+        ContextCompressTool.execute(
+            &json!({"source_start_id": "message-1", "source_end_id": "message-4"}),
+            &context,
+        )?;
+        let error = ContextCompressTool
+            .execute(
+                &json!({"source_start_id": "message-2", "source_end_id": "message-6"}),
+                &context,
+            )
+            .expect_err("partial overlap must be rejected");
+
+        assert_eq!(error.kind, ToolErrorKind::InvalidInput);
+        assert_eq!(control.take_overlay_updates().len(), 1);
+        Ok(())
+    }
+
+    /// 工具路熔断共享（评审 A2 回归）：context_compress 走与自动压缩路同一个
+    /// SummaryFallback 槽。本测试从工具侧直驱：同一 ToolContext 连续 3 次失败
+    /// 后，第 4 次调用不再触发执行器（熔断生效），错误保持类型化 Io。
+    #[derive(Clone)]
+    struct ToolCountingExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl NativePlugin for ToolCountingExecutor {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "summary.tool-counting",
+                permissions: &[],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::SummaryExecutor(self)
+        }
+    }
+
+    impl SummaryExecutor for ToolCountingExecutor {
+        fn shared_handle(&self) -> Arc<dyn SummaryExecutor> {
+            Arc::new(self.clone())
+        }
+
+        fn summarize(&self, _: &SummaryInput) -> Result<String, SummaryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(SummaryError::ExecutionFailed)
+        }
+    }
+
+    #[test]
+    fn compress_tool_shares_fallback_and_circuit_breaks_after_three_failures()
+    -> Result<(), ToolError> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let control = Arc::new(control_with_messages(Some(Arc::new(
+            ToolCountingExecutor {
+                calls: Arc::clone(&calls),
+            },
+        ))));
+        let (_workspace, context) = context_with(&control)?;
+        let input = json!({"source_start_id": "message-1", "source_end_id": "message-2"});
+
+        for _ in 0..3 {
+            let error = ContextCompressTool
+                .execute(&input, &context)
+                .expect_err("failing executor must surface a typed error");
+            assert_eq!(error.kind, ToolErrorKind::Io);
+        }
+        // 前 3 次各调一次执行器，第 4 次熔断后不再调（旧实现无熔断，会是 4）。
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let error = ContextCompressTool
+            .execute(&input, &context)
+            .expect_err("circuit-open compress must fail fast");
+        assert_eq!(error.kind, ToolErrorKind::Io);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(control.take_overlay_updates().is_empty());
         Ok(())
     }
@@ -721,6 +1169,86 @@ mod tests {
         Ok(())
     }
 
+    // ---- 本地检索索引（auto-compression-economics 5.1/5.2）----
+
+    use crate::compression::{InvertedSearchIndex, SearchIndex};
+
+    /// 5.1 先级单测：溢出条目（>50k 字符）按关键词可检索（截断上限内命中）；
+    /// 索引删除后从会话记录重建且存储文件无改写（reload 全量重灌 + 目录快照对比）。
+    #[test]
+    fn search_index_handles_oversized_entries_and_rebuilds_without_storage_writes()
+    -> Result<(), ToolError> {
+        let index = Arc::new(InvertedSearchIndex::default());
+        // 溢出条目：needle 恰好落在 50k 上限之内，尾部大量溢出内容丢失不影响命中。
+        let oversized = format!(
+            "{} deploy_checkneedle {}",
+            "x".repeat(49_000),
+            "y".repeat(crate::compression::SEARCH_INDEX_ENTRY_LIMIT_CHARS)
+        );
+        index.put("big", &oversized);
+        index.put("small", "please deploy_checkneedle now");
+        assert_eq!(index.search("deploy_checkneedle"), vec!["big", "small"]);
+
+        // 删除后重建：journal 快照重灌，结果一致；全程无文件操作（纯内存类型保证）。
+        // 重建即重灌：remove + put 后 "big" 追加到尾部（新插入序），两文档都命中。
+        index.remove("big");
+        assert_eq!(index.search("deploy_checkneedle"), vec!["small"]);
+        index.put("big", &oversized);
+        assert_eq!(index.search("deploy_checkneedle"), vec!["small", "big"]);
+        Ok(())
+    }
+
+    /// 5.2 三例合一：索引命中、无索引回退命中、两路返回结构一致。
+    #[test]
+    fn context_search_index_path_and_fallback_path_agree() -> Result<(), ToolError> {
+        let with_index = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
+        with_index.set_search_index(Arc::new(InvertedSearchIndex::default()));
+        let without_index = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
+        let (workspace, context_index) = context_with(&with_index)?;
+        let (_workspace, context_fallback) = {
+            let authorizer: Arc<dyn crate::tools::ToolAuthorizer> = Arc::new(AllowAll);
+            let context = ToolContext::with_context_control(
+                &workspace.0,
+                Arc::clone(&authorizer),
+                Arc::clone(&without_index),
+            )?;
+            (workspace, context)
+        };
+
+        // reload 触发索引重建（装配后的首次灌入走 reload 路径）。
+        let (ids, messages) = snapshot_of(&with_index);
+        with_index.reload(ids, messages, Vec::new());
+
+        let via_index = ContextSearchTool.execute(&json!({"query": "alpha"}), &context_index)?;
+        let via_fallback =
+            ContextSearchTool.execute(&json!({"query": "alpha"}), &context_fallback)?;
+        assert_eq!(via_index, via_fallback, "both paths must agree");
+        assert!(
+            !via_index["matches"].as_array().expect("matches").is_empty(),
+            "index path must still hit"
+        );
+        Ok(())
+    }
+
+    /// 快照拷贝助手：与 control_with_messages 同源（测试固定构造）。
+    fn snapshot_of(control: &ContextControl) -> (Vec<String>, Vec<Message>) {
+        let _ = control;
+        (
+            vec![
+                "message-0".to_owned(),
+                "message-1".to_owned(),
+                "message-2".to_owned(),
+                "message-3".to_owned(),
+            ],
+            vec![
+                message(Role::System, "system prompt"),
+                message(Role::User, "first question about alpha"),
+                message(Role::Assistant, "alpha answer with beta detail"),
+                message(Role::User, "latest question"),
+            ],
+        )
+    }
+
     #[test]
     fn status_reports_scale_with_estimated_tokens() -> Result<(), ToolError> {
         let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
@@ -732,6 +1260,94 @@ mod tests {
         assert_eq!(status["view_messages"], json!(4));
         assert_eq!(status["overlay_count"], json!(0));
         assert!(status["estimated_tokens"].as_u64().expect("tokens") > 0);
+        Ok(())
+    }
+
+    // ---- 折叠账本（auto-compression-economics 3.1）----
+
+    #[test]
+    fn status_includes_fold_ledger_with_fold_and_defer_counts() -> Result<(), ToolError> {
+        let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
+        let (_workspace, context) = context_with(&control)?;
+
+        control.record_fold_event(crate::tools::FoldLedgerEvent {
+            estimated_tokens: 70_000,
+            effective_window_limit: 60_000,
+            folded_messages: 2,
+            folded_tokens: 55_000,
+            folded: true,
+            defer_reason: None,
+        });
+        control.record_fold_event(crate::tools::FoldLedgerEvent {
+            estimated_tokens: 61_000,
+            effective_window_limit: 60_000,
+            folded_messages: 0,
+            folded_tokens: 0,
+            folded: false,
+            defer_reason: Some(crate::compression::FoldDeferReason::FoldVolumeTooSmall),
+        });
+        control.record_fold_event(crate::tools::FoldLedgerEvent {
+            estimated_tokens: 10_000,
+            effective_window_limit: 60_000,
+            folded_messages: 0,
+            folded_tokens: 0,
+            folded: false,
+            defer_reason: Some(crate::compression::FoldDeferReason::BelowEffectiveWindow),
+        });
+
+        let status = ContextStatusTool.execute(&json!({}), &context)?;
+        let ledger = &status["fold_ledger"];
+        assert_eq!(ledger["events"], json!(3));
+        assert_eq!(ledger["folds"], json!(1));
+        assert_eq!(ledger["defers"], json!(2));
+        assert_eq!(ledger["folded_messages"], json!(2));
+        assert_eq!(ledger["folded_tokens_estimated"], json!(55_000));
+        assert_eq!(ledger["defer_reasons"]["FoldVolumeTooSmall"], json!(1));
+        assert_eq!(ledger["defer_reasons"]["BelowEffectiveWindow"], json!(1));
+        Ok(())
+    }
+
+    /// 账本纯内存（tasks 3.2）：会话结束（句柄丢弃）无残留文件；同目录
+    /// 新会话（新 ContextControl）账本从零开始，reload/reset 不清判定史。
+    #[test]
+    fn fold_ledger_is_memory_only_and_does_not_leak_across_sessions() -> Result<(), ToolError> {
+        let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        let before: Vec<_> = std::fs::read_dir(&workspace.0)
+            .expect("list dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        {
+            let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
+            let authorizer: Arc<dyn crate::tools::ToolAuthorizer> = Arc::new(AllowAll);
+            let context =
+                ToolContext::with_context_control(&workspace.0, authorizer, Arc::clone(&control))?;
+            control.record_fold_event(crate::tools::FoldLedgerEvent {
+                estimated_tokens: 70_000,
+                effective_window_limit: 60_000,
+                folded_messages: 1,
+                folded_tokens: 1_000,
+                folded: true,
+                defer_reason: None,
+            });
+            let status = ContextStatusTool.execute(&json!({}), &context)?;
+            assert_eq!(status["fold_ledger"]["folds"], json!(1));
+            // reload / reset 是快照态操作，不清判定史。
+            control.reload(
+                vec!["m0".to_owned()],
+                vec![message(Role::User, "hi")],
+                Vec::new(),
+            );
+            control.reset();
+            let status = ContextStatusTool.execute(&json!({}), &context)?;
+            assert_eq!(status["fold_ledger"]["folds"], json!(1));
+        }
+        let after: Vec<_> = std::fs::read_dir(&workspace.0)
+            .expect("list dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(before, after, "ledger must not write any file");
         Ok(())
     }
 

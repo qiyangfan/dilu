@@ -9,6 +9,7 @@ use dilu_core::approval::{
     AiReviewer, AlwaysAskInterceptor, ApprovalInterceptor, CachingInterceptor, ReviewTransport,
     ReviewingInterceptor,
 };
+use dilu_core::compression::FoldGateConfig;
 use dilu_core::memory::{MemoryIndexTool, MemoryReadTool, MemoryWriteTool};
 use dilu_core::plugins::{PluginRegistry, PluginRegistryError};
 use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
@@ -45,6 +46,7 @@ pub enum ConfigError {
     InvalidApprovalMode,
     InvalidApprovalTimeout,
     InvalidSummaryExecutor,
+    InvalidCompressionGateConfig,
 }
 
 impl fmt::Display for ConfigError {
@@ -77,6 +79,9 @@ impl fmt::Display for ConfigError {
             Self::InvalidSummaryExecutor => {
                 formatter.write_str("DILU_SUMMARY_EXECUTOR must be provider or local")
             }
+            Self::InvalidCompressionGateConfig => formatter.write_str(
+                "DILU_COMPRESSION_* must be: ratio in (0, 1], min fold tokens and protect turns positive integers",
+            ),
         }
     }
 }
@@ -147,6 +152,9 @@ pub struct RuntimeConfig {
     review_provider: Option<ProviderId>,
     review_model: Option<String>,
     summary_executor: SummaryExecutorChoice,
+    /// 经济闸门参数（auto-compression-economics D7）：有效窗口比例、
+    /// 最小折叠量、保护区轮次。缺省 0.6 / 50000 / 2。
+    compression_gate: FoldGateConfig,
 }
 
 /// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
@@ -179,15 +187,9 @@ impl RuntimeConfig {
         optional_credentials: bool,
     ) -> Result<Self, ConfigError> {
         let provider_name = non_empty(variables, "DILU_PROVIDER").unwrap_or("gemini");
-        let provider_id = match provider_name {
-            "anthropic" => ProviderId::Anthropic,
-            "openai-chat" => ProviderId::OpenAiChat,
-            "openai-responses" => ProviderId::OpenAiResponses,
-            "gemini" => ProviderId::Gemini,
-            "openai-compatible" => ProviderId::OpenAiCompatible,
-            "deepseek" => ProviderId::DeepSeek,
-            _ => return Err(ConfigError::UnknownProvider),
-        };
+        let provider_id = ProviderSpec::by_name(provider_name)
+            .ok_or(ConfigError::UnknownProvider)?
+            .id;
         let model = match non_empty(variables, "DILU_MODEL") {
             Some(model) => model.to_owned(),
             None if provider_id == ProviderId::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
@@ -222,21 +224,19 @@ impl RuntimeConfig {
                 None => Err(ConfigError::MissingCredential(name)),
             }
         };
-        let (api_key, compatible_endpoint) = match provider_id {
-            ProviderId::Anthropic => (credential("ANTHROPIC_API_KEY")?, None),
-            ProviderId::OpenAiChat | ProviderId::OpenAiResponses => {
-                (credential("OPENAI_API_KEY")?, None)
-            }
-            ProviderId::Gemini => (credential("GEMINI_API_KEY")?, None),
-            ProviderId::DeepSeek => (credential("DEEPSEEK_API_KEY")?, None),
-            ProviderId::OpenAiCompatible => {
-                let endpoint = non_empty(variables, "DILU_OPENAI_COMPATIBLE_BASE_URL")
-                    .ok_or(ConfigError::MissingCompatibleEndpoint)?;
-                (
-                    non_empty(variables, "OPENAI_API_KEY").map(str::to_owned),
-                    Some(endpoint.to_owned()),
-                )
-            }
+        let (api_key, compatible_endpoint) = if provider_id == ProviderId::OpenAiCompatible {
+            // compatible 特例：endpoint 必填校验先于凭据读取（fail closed 顺序不变），
+            // key 允许缺省（部分兼容网关免鉴权）。
+            let endpoint = non_empty(variables, "DILU_OPENAI_COMPATIBLE_BASE_URL")
+                .ok_or(ConfigError::MissingCompatibleEndpoint)?;
+            (
+                non_empty(variables, "OPENAI_API_KEY").map(str::to_owned),
+                Some(endpoint.to_owned()),
+            )
+        } else {
+            let spec = ProviderSpec::by_id(provider_id).ok_or(ConfigError::UnknownProvider)?;
+            let env = spec.credential_env.ok_or(ConfigError::UnknownProvider)?;
+            (credential(env)?, None)
         };
         // LSP 语义缝（opt-in）：仅设 DILU_LSP_SERVER 才启用；缺省即关（spec 默认关）。
         let lsp_server = non_empty(variables, "DILU_LSP_SERVER").map(str::to_owned);
@@ -269,6 +269,9 @@ impl RuntimeConfig {
             Some("local") => SummaryExecutorChoice::Local,
             Some(_) => return Err(ConfigError::InvalidSummaryExecutor),
         };
+        // 经济闸门参数（auto-compression-economics D7）：缺省 0.6/50000/2；
+        // 任一非法拒绝启动（fail closed，不静默回落缺省）。
+        let compression_gate = parse_compression_gate(variables)?;
         // 询问超时：默认 120 秒，上限 3600（design D2）。
         let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -281,15 +284,11 @@ impl RuntimeConfig {
         // 未配的 provider 名报错（fail closed，防静默回落主 provider）。
         let review_provider = match non_empty(variables, "DILU_REVIEW_PROVIDER") {
             None => None,
-            Some(name) => Some(match name {
-                "anthropic" => ProviderId::Anthropic,
-                "openai-chat" => ProviderId::OpenAiChat,
-                "openai-responses" => ProviderId::OpenAiResponses,
-                "gemini" => ProviderId::Gemini,
-                "openai-compatible" => ProviderId::OpenAiCompatible,
-                "deepseek" => ProviderId::DeepSeek,
-                _ => return Err(ConfigError::UnknownProvider),
-            }),
+            Some(name) => Some(
+                ProviderSpec::by_name(name)
+                    .ok_or(ConfigError::UnknownProvider)?
+                    .id,
+            ),
         };
         let review_model = non_empty(variables, "DILU_REVIEW_MODEL").map(str::to_owned);
         let gemini_search_api_key = if provider_id == ProviderId::Gemini {
@@ -318,6 +317,7 @@ impl RuntimeConfig {
             review_provider,
             review_model,
             summary_executor,
+            compression_gate,
         })
     }
 
@@ -390,24 +390,12 @@ impl RuntimeConfig {
         &self,
         provider_id: ProviderId,
     ) -> Result<Arc<dyn Provider>, ProviderError> {
-        let provider: Arc<dyn Provider> = match provider_id {
-            ProviderId::Anthropic => {
-                Arc::new(AnthropicProvider::new(required_key(self.api_key())?)?)
-            }
-            ProviderId::OpenAiChat => {
-                Arc::new(OpenAiChatProvider::new(required_key(self.api_key())?)?)
-            }
-            ProviderId::OpenAiResponses => {
-                Arc::new(OpenAiResponsesProvider::new(required_key(self.api_key())?)?)
-            }
-            ProviderId::Gemini => Arc::new(GeminiProvider::new(required_key(self.api_key())?)?),
-            ProviderId::OpenAiCompatible => Arc::new(OpenAiCompatibleProvider::new(
-                self.compatible_endpoint.as_deref().unwrap_or_default(),
-                self.api_key.as_deref(),
-            )?),
-            ProviderId::DeepSeek => Arc::new(DeepSeekProvider::new(required_key(self.api_key())?)?),
-        };
-        Ok(provider)
+        // 注册表穷尽性由 tests::provider_registry_covers_all_ids 断言保证；
+        // find 落空仅发生在测试失约时，fail closed 而非静默。
+        let spec = ProviderSpec::by_id(provider_id).ok_or_else(|| {
+            ProviderError::new(dilu_core::ProviderErrorKind::UnsupportedCapability, None)
+        })?;
+        (spec.build)(self)
     }
 
     /// MCP 是增强面：连接失败不报错，降级为逐服务器警告（mcp-client D6）。
@@ -559,6 +547,11 @@ impl RuntimeConfig {
         self.summary_executor
     }
 
+    /// 经济闸门参数（auto-compression-economics D7）。
+    pub fn compression_gate(&self) -> FoldGateConfig {
+        self.compression_gate.clone()
+    }
+
     pub fn build_authorizer(&self) -> ApplicationAuthorizer {
         ApplicationAuthorizer::new(self.permission_tier)
     }
@@ -613,19 +606,8 @@ impl RuntimeConfig {
                 }
             }
         };
-        let mut caching = match shared_cache {
-            // 共享缓存代：宿主持同一 Arc，plugin_manager 启停即失效（场景 3）。
-            Some(cache) => CachingInterceptor::with_shared_cache(
-                workspace.to_path_buf(),
-                inner,
-                Arc::clone(cache),
-            ),
-            None => CachingInterceptor::new(workspace.to_path_buf(), inner),
-        };
-        if let Some(bus) = event_bus {
-            caching = caching.with_event_bus(bus);
-        }
-        Ok(Some(Box::new(caching)))
+        let wrapped = wrap_with_cache_and_events(workspace, inner, event_bus, shared_cache);
+        Ok(Some(wrapped))
     }
 
     /// 裁判不可用时的降级组装（design D4）：always_ask 语义 + 缓存/审计
@@ -638,21 +620,14 @@ impl RuntimeConfig {
         shared_cache: Option<&Arc<dilu_core::approval::ApprovalCacheState>>,
         warning: String,
     ) -> Result<Option<Box<dyn ApprovalInterceptor>>, RegistryBuildError> {
-        // 与主路径同一缓存/审计包装；告警文本由调用方打印（保持单一出口）。
-        let inner: Box<dyn ApprovalInterceptor> = Box::new(AlwaysAskInterceptor);
-        let mut caching = match shared_cache {
-            Some(cache) => CachingInterceptor::with_shared_cache(
-                workspace.to_path_buf(),
-                inner,
-                Arc::clone(cache),
-            ),
-            None => CachingInterceptor::new(workspace.to_path_buf(), inner),
-        };
-        if let Some(bus) = event_bus {
-            caching = caching.with_event_bus(bus);
-        }
+        let wrapped = wrap_with_cache_and_events(
+            workspace,
+            Box::new(AlwaysAskInterceptor),
+            event_bus,
+            shared_cache,
+        );
         eprintln!("warning: {warning}");
-        Ok(Some(Box::new(caching)))
+        Ok(Some(wrapped))
     }
 
     fn gemini_search_api_key(&self) -> Option<&str> {
@@ -668,16 +643,32 @@ impl RuntimeConfig {
     }
 }
 
+/// 审批拦截器的缓存/事件统一包装（C18 单源）：主路径与降级 always_ask
+/// 共用，保证缓存代际与事件总线接线一致。
+fn wrap_with_cache_and_events(
+    workspace: &Path,
+    inner: Box<dyn ApprovalInterceptor>,
+    event_bus: Option<Arc<dilu_core::events::EventBus>>,
+    shared_cache: Option<&Arc<dilu_core::approval::ApprovalCacheState>>,
+) -> Box<dyn ApprovalInterceptor> {
+    let mut caching = match shared_cache {
+        // 共享缓存代：宿主持同一 Arc，plugin_manager 启停即失效（场景 3）。
+        Some(cache) => {
+            CachingInterceptor::with_shared_cache(workspace.to_path_buf(), inner, Arc::clone(cache))
+        }
+        None => CachingInterceptor::new(workspace.to_path_buf(), inner),
+    };
+    if let Some(bus) = event_bus {
+        caching = caching.with_event_bus(bus);
+    }
+    Box::new(caching)
+}
+
 /// ProviderId 的插件注册名（provider_plugin_id 的动态版）。
 fn provider_plugin_id(provider_id: ProviderId) -> &'static str {
-    match provider_id {
-        ProviderId::Anthropic => "provider.anthropic",
-        ProviderId::OpenAiChat => "provider.openai_chat",
-        ProviderId::OpenAiResponses => "provider.openai_responses",
-        ProviderId::Gemini => "provider.gemini",
-        ProviderId::OpenAiCompatible => "provider.openai_compatible",
-        ProviderId::DeepSeek => "provider.deepseek",
-    }
+    // 注册表穷尽性由 tests::provider_registry_covers_all_ids 断言保证；
+    // 兜底名仅供测试失约时的静态路径不 panic（生产配置先经 by_name 校验）。
+    ProviderSpec::by_id(provider_id).map_or("provider.unknown", |spec| spec.plugin_id)
 }
 
 /// 裁判传输：把 Provider::complete 适配成 ReviewTransport。
@@ -739,6 +730,126 @@ pub struct McpConnectOutcome {
     pub failures: Vec<McpConnectFailure>,
 }
 
+/// Provider 静态注册表项（B4 单源）：新增 provider 只改这一行表。
+/// 五元组 = 配置名 / ID / 凭据环境变量 / 插件注册名 / 构造函数，与
+/// 改造前五处 match 逐项等价（穷尽断言见 tests::provider_registry_covers_all_ids）。
+struct ProviderSpec {
+    /// `DILU_PROVIDER` / `DILU_REVIEW_PROVIDER` 的配置名。
+    name: &'static str,
+    id: ProviderId,
+    /// 凭据环境变量；compatible 特例不适用（key 可缺省，见 from_env_map_opt）。
+    credential_env: Option<&'static str>,
+    /// 插件注册名（provider_plugin_id）。
+    plugin_id: &'static str,
+    /// 构造函数：读 config 的凭据/endpoint 字段组装实例。
+    build: fn(&RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError>,
+}
+
+impl ProviderSpec {
+    fn by_name(name: &str) -> Option<&'static Self> {
+        PROVIDERS.iter().find(|spec| spec.name == name)
+    }
+
+    fn by_id(id: ProviderId) -> Option<&'static Self> {
+        PROVIDERS.iter().find(|spec| spec.id == id)
+    }
+}
+
+const ANTHROPIC_SPEC: ProviderSpec = ProviderSpec {
+    name: "anthropic",
+    id: ProviderId::Anthropic,
+    credential_env: Some("ANTHROPIC_API_KEY"),
+    plugin_id: "provider.anthropic",
+    build: build_anthropic,
+};
+
+const OPENAI_CHAT_SPEC: ProviderSpec = ProviderSpec {
+    name: "openai-chat",
+    id: ProviderId::OpenAiChat,
+    credential_env: Some("OPENAI_API_KEY"),
+    plugin_id: "provider.openai_chat",
+    build: build_openai_chat,
+};
+
+const OPENAI_RESPONSES_SPEC: ProviderSpec = ProviderSpec {
+    name: "openai-responses",
+    id: ProviderId::OpenAiResponses,
+    credential_env: Some("OPENAI_API_KEY"),
+    plugin_id: "provider.openai_responses",
+    build: build_openai_responses,
+};
+
+const GEMINI_SPEC: ProviderSpec = ProviderSpec {
+    name: "gemini",
+    id: ProviderId::Gemini,
+    credential_env: Some("GEMINI_API_KEY"),
+    plugin_id: "provider.gemini",
+    build: build_gemini,
+};
+
+const OPENAI_COMPATIBLE_SPEC: ProviderSpec = ProviderSpec {
+    name: "openai-compatible",
+    id: ProviderId::OpenAiCompatible,
+    credential_env: Some("OPENAI_API_KEY"),
+    plugin_id: "provider.openai_compatible",
+    build: build_openai_compatible,
+};
+
+const DEEPSEEK_SPEC: ProviderSpec = ProviderSpec {
+    name: "deepseek",
+    id: ProviderId::DeepSeek,
+    credential_env: Some("DEEPSEEK_API_KEY"),
+    plugin_id: "provider.deepseek",
+    build: build_deepseek,
+};
+
+/// 表序即历史 match 序（unknown 名错误面与遍历顺序无关，保持可读对齐）。
+const PROVIDERS: &[ProviderSpec] = &[
+    ANTHROPIC_SPEC,
+    OPENAI_CHAT_SPEC,
+    OPENAI_RESPONSES_SPEC,
+    GEMINI_SPEC,
+    OPENAI_COMPATIBLE_SPEC,
+    DEEPSEEK_SPEC,
+];
+
+fn build_anthropic(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(AnthropicProvider::new(required_key(
+        config.api_key(),
+    )?)?))
+}
+
+fn build_openai_chat(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(OpenAiChatProvider::new(required_key(
+        config.api_key(),
+    )?)?))
+}
+
+fn build_openai_responses(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(OpenAiResponsesProvider::new(required_key(
+        config.api_key(),
+    )?)?))
+}
+
+fn build_gemini(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(GeminiProvider::new(required_key(
+        config.api_key(),
+    )?)?))
+}
+
+fn build_openai_compatible(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(OpenAiCompatibleProvider::new(
+        config.compatible_endpoint.as_deref().unwrap_or_default(),
+        config.api_key.as_deref(),
+    )?))
+}
+
+fn build_deepseek(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
+    Ok(Arc::new(DeepSeekProvider::new(required_key(
+        config.api_key(),
+    )?)?))
+}
+
 #[derive(Debug)]
 pub struct McpConnectFailure {
     pub server: String,
@@ -758,6 +869,42 @@ fn approved_shell_environment(variables: &HashMap<String, String>) -> Vec<(OsStr
     .collect()
 }
 
+/// 经济闸门参数解析（auto-compression-economics D7）：三个 env 各自可选；
+/// 出现即必须合法（(0,1] 比例、正整数），否则拒绝启动。
+fn parse_compression_gate(
+    variables: &HashMap<String, String>,
+) -> Result<FoldGateConfig, ConfigError> {
+    let mut config = FoldGateConfig::default();
+    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO") {
+        let ratio = raw
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ConfigError::InvalidCompressionGateConfig)?;
+        if !(ratio > 0.0 && ratio <= 1.0) {
+            return Err(ConfigError::InvalidCompressionGateConfig);
+        }
+        config.effective_window_ratio = ratio;
+    }
+    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_MIN_FOLD_TOKENS") {
+        let tokens = raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| ConfigError::InvalidCompressionGateConfig)?;
+        if tokens == 0 {
+            return Err(ConfigError::InvalidCompressionGateConfig);
+        }
+        config.min_fold_tokens = tokens;
+    }
+    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_PROTECT_RECENT_TURNS") {
+        let turns = raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| ConfigError::InvalidCompressionGateConfig)?;
+        config.protect_recent_turns = turns;
+    }
+    Ok(config)
+}
+
 fn non_empty<'a>(variables: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     variables
         .get(name)
@@ -772,6 +919,7 @@ fn required_key(api_key: Option<&str>) -> Result<&str, ProviderError> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1122,6 +1270,72 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn compression_gate_config_parses_with_defaults_and_rejects_invalid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 缺省：0.6 / 50000 / 2（design D7）。
+        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let gate = unset.compression_gate();
+        assert!((gate.effective_window_ratio - 0.6).abs() < f32::EPSILON);
+        assert_eq!(gate.min_fold_tokens, 50_000);
+        assert_eq!(gate.protect_recent_turns, 2);
+
+        // 合法显式值全部生效（含空白修剪）。
+        let configured = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", " 0.75 "),
+            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "8000"),
+            ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "4"),
+        ]))?;
+        let gate = configured.compression_gate();
+        assert!((gate.effective_window_ratio - 0.75).abs() < f32::EPSILON);
+        assert_eq!(gate.min_fold_tokens, 8_000);
+        assert_eq!(gate.protect_recent_turns, 4);
+
+        // 非法值拒绝启动（与 DILU_SUMMARY_EXECUTOR 同纪律）。
+        let bad_ratio = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "1.5"),
+        ]));
+        assert!(matches!(
+            bad_ratio,
+            Err(ConfigError::InvalidCompressionGateConfig)
+        ));
+        let zero_ratio = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "0"),
+        ]));
+        assert!(matches!(
+            zero_ratio,
+            Err(ConfigError::InvalidCompressionGateConfig)
+        ));
+        let zero_min_fold = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "0"),
+        ]));
+        assert!(matches!(
+            zero_min_fold,
+            Err(ConfigError::InvalidCompressionGateConfig)
+        ));
+        let not_a_number = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "many"),
+        ]));
+        assert!(matches!(
+            not_a_number,
+            Err(ConfigError::InvalidCompressionGateConfig)
+        ));
+        let negative_turns = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "-1"),
+        ]));
+        assert!(matches!(
+            negative_turns,
+            Err(ConfigError::InvalidCompressionGateConfig)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn context_token_limit_parses_and_validates() -> Result<(), Box<dyn std::error::Error>> {
         let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
         assert_eq!(unset.context_token_limit(), None);
@@ -1257,7 +1471,7 @@ for line in sys.stdin:
                 NEXT_SESSION_TEST.fetch_add(1, Ordering::Relaxed)
             ));
             let session_path = crate::runtime::new_session_path_in(&data_dir)?;
-            let _journal = crate::runtime::SessionJournal::open(
+            let _journal = crate::session_journal::SessionJournal::open(
                 &session_path,
                 config.provider_plugin_id(),
                 config.model(),
@@ -1450,5 +1664,43 @@ mod approval_config_tests {
         );
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    /// B4 注册表穷尽断言：每个 ProviderId 变体在表中恰一次，name/plugin_id
+    /// 全局唯一，非 compatible 项均有凭据环境变量。新增 provider 漏登表时
+    /// 在此红，而非在五处 match 各自漏一处。
+    #[test]
+    fn provider_registry_covers_all_ids() {
+        let all_ids = [
+            ProviderId::Anthropic,
+            ProviderId::OpenAiChat,
+            ProviderId::OpenAiResponses,
+            ProviderId::Gemini,
+            ProviderId::OpenAiCompatible,
+            ProviderId::DeepSeek,
+        ];
+        assert_eq!(PROVIDERS.len(), all_ids.len());
+        for id in all_ids {
+            let spec = ProviderSpec::by_id(id)
+                .unwrap_or_else(|| panic!("provider id {id:?} missing from registry"));
+            assert!(!spec.name.is_empty());
+            assert!(spec.plugin_id.starts_with("provider."));
+            if spec.id != ProviderId::OpenAiCompatible {
+                let env = spec
+                    .credential_env
+                    .unwrap_or_else(|| panic!("non-compatible provider {id:?} lacks env"));
+                assert!(env.ends_with("_API_KEY"), "unexpected env name {env}");
+            }
+        }
+        // name 与 plugin_id 全局唯一（配置面与注册面都不许重名）。
+        for (index, spec) in PROVIDERS.iter().enumerate() {
+            assert!(
+                PROVIDERS[..index]
+                    .iter()
+                    .all(|other| other.name != spec.name && other.plugin_id != spec.plugin_id),
+                "duplicate name/plugin_id for {}",
+                spec.name
+            );
+        }
     }
 }
