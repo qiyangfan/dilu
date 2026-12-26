@@ -28,7 +28,7 @@ serde = { version = "1.0", features = ["derive"] }
 # 依赖图变动即翻回 HashMap 序。声明后特性归口本仓（deny.toml 重复特性豁免见 GATES）。
 serde_json = { version = "1.0", features = ["preserve_order"] }
 sha2 = "=0.11.3"
-tree-sitter = "=0.25.10"
+tree-sitter = "=0.27.3"
 tree-sitter-language = "=0.1.9"
 tree-sitter-javascript = "=0.25.0"
 tree-sitter-python = "=0.25.0"
