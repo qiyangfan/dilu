@@ -33,6 +33,7 @@ fn actions() -> Vec<ToolAction> {
             prompt: "子任务".to_owned(),
             tier: None,
             background: false,
+            profile: None,
         },
     ]
 }

@@ -57,6 +57,10 @@
 - [x] 子代理后台化 + 后台任务完成回调：完成事件暂存 delegate 工具事件槽
       （`take_completed_events`），宿主取走后下回合注入主对话，硬打断不波及后台
       子代理（ADR-0018 最小形态；统一事件总线不在本条范围，M3 候选）
+- [x] 内置子代理角色（research/review/implement profile）：角色元数据表驱动
+      工具面/后台策略/提示词，审批缝与预算随链继承（后台路径同口径，评审
+      P0 审批旁路已修）；提示词目录覆盖 + 空文件类型化拒绝（built-in-subagent-roles
+      change 交付）
 - [x] 长期记忆最小形态：MEMORY.md 索引 + 主题文件 + 会话启动注入索引 + 模型自编辑
       （ADR-0008 二修：原 M3 提前；distill 自动沉淀闭环不排 M0–M2；
       memory-files change 交付，评审 P1 保留路径拦截已修 + P2 原子写已修）
@@ -128,10 +132,12 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
 
 ## M2 — 差异化三支柱立住（安全专项）
 
-- [ ] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
+- [x] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
       macOS Seatbelt 动态 SBPL；Linux 默认 Landlock + seccomp；Windows 受限令牌简版并明示弱点）
-      —— 代码与测试已全部落地（os-sandbox change 16/21，ADR-0020 Linux namespace egress）；
-      剩 Linux 真机复验 4 条（外部阻塞：需有 Linux 内核/外网的机器），归档待此项全绿
+      （2026-12-26 os-sandbox change 归档 2026-12-26-os-sandbox；Linux 裸机真机复验全绿
+      —— Ubuntu 26.04.1 + kernel 7.0.0-48，userns 放开后 16 测试全真跑；ADR-0020
+      Linux namespace egress；附带修复 ETXTBSY 瞬态（内核 7.0 close 后 i_writecount
+      释放延迟）单次重试）
 - [x] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
       （2026-12-23 egress-proxy change 归档 2026-12-23-egress-proxy；Linux 侧 ADR-0020 namespace+relay）
 - [x] hooks / 配置 / 技能哈希信任 + 项目信任闸（2026-12-23 project-trust change 归档
@@ -190,6 +196,7 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
       评审 P1 两项返工后通过）；长上下文基准三件套
       （RULER / LongMemEval / ContextBench）+ 无损 vs 有损对照
       （判尺 3；ADR-0007）—— 基准三件套待真实 API 凭据，标待确认
+      （headless-runner 已交付 dilu run 无交互入口，评测 runner 可直驱）
 
 **退出判据**：安全 P0 清单逐条核对 + OWASP Agentic Top 10 走查；
 三层效率框架第一份公开对比报告；安全模型文档发布（判尺 4）。

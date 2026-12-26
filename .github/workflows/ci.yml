@@ -21,16 +21,43 @@ env:
 jobs:
   gate:
     name: 门禁（fmt/lint/test/deny/doclink/tool-docs/spec-check）
-    runs-on: ubuntu-latest
+    # 24.04（kernel 6.8，Landlock 可用；26.04 镜像 GitHub 尚未开放标签）：
+    # Ubuntu 24.04+ 默认开 AppArmor 限制非特权 userns（setgroups: Permission denied），
+    # dilu-sandbox 的 namespace 端到端测试需要无限制的 unprivileged userns，
+    # 下方 sysctl 步骤关掉该限制（等价 22.04 的默认行为）。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          # 钉 SHA 后分支名不再隐式提供工具链名，必须显式传入（否则 action 报 'toolchain' is a required input）
+          toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: 安装 cargo-deny 与 actionlint
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      - name: 安装 cargo-deny
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-deny,actionlint
+          tool: cargo-deny
+      - name: 安装 actionlint
+        # install-action 不收录 actionlint（Go 工具），官方下载装发布产物并校验 SHA256
+        run: |
+          set -euo pipefail
+          version="1.7.12"
+          url="https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_linux_amd64.tar.gz"
+          expected=$(curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_checksums.txt" | grep "actionlint_${version}_linux_amd64.tar.gz" | awk '{print $1}')
+          curl -fsSL "$url" -o /tmp/actionlint.tgz
+          actual=$(sha256sum /tmp/actionlint.tgz | awk '{print $1}')
+          if [ "$expected" != "$actual" ]; then echo "checksum mismatch: expected $expected, got $actual" >&2; exit 1; fi
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          sudo mv /tmp/actionlint /usr/local/bin/actionlint
+          actionlint --version | head -1
+      - name: 关闭 AppArmor 非特权 userns 限制（沙箱 namespace 测试需要）
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: 安装 openspec（spec-check 门禁工具）
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 26
+      - name: 安装 openspec CLI
+        run: npm install -g @fission-ai/openspec@2.4.2
       - name: CI 侧门禁（secrets 由 security.yml 全历史承担）
         run: make fmt lint test deny doclink tool-docs spec-check ci-lint

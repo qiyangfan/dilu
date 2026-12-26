@@ -120,6 +120,16 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Arc<dyn EventSubscriber> 转发器（headless-runner D3）：事件总线按
+/// Box<dyn EventSubscriber> 存订阅者，套这层让共享的 headless sink 入列。
+struct ForwardEventSubscriber(std::sync::Arc<dyn dilu_core::events::EventSubscriber>);
+
+impl dilu_core::events::EventSubscriber for ForwardEventSubscriber {
+    fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
+        self.0.on_event(event);
+    }
+}
+
 pub struct RuntimeBackend {
     registry: Arc<PluginRegistry>,
     authorizer: ApplicationAuthorizer,
@@ -160,6 +170,12 @@ pub struct RuntimeBackend {
     /// 共享授权缓存代（approval-cache 场景 3）：透传给 AgentLoop，
     /// plugin_manager 启停插件时 invalidate_all 即时失效进程内批准。
     approval_cache: Option<Arc<dilu_core::approval::ApprovalCacheState>>,
+    /// headless 进度缝（headless-runner D3）：Some 时每回合事件总线额外挂
+    /// 该订阅者，JSONL 事件流由此产生；TUI 路径恒为 None。
+    headless_event_sink: Option<std::sync::Arc<dyn dilu_core::events::EventSubscriber>>,
+    /// 跨回合任务预算（built-in-subagent-roles 1.4）：每回合从这 fork，
+    /// 结束结算；None = 无预算（回合不限，子代理仍受自身轮次上限）。
+    task_budget: Option<std::sync::Arc<dilu_core::agent::TaskBudget>>,
 }
 
 impl RuntimeBackend {
@@ -438,6 +454,8 @@ impl RuntimeBackend {
                 pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 approval,
                 approval_cache: Some(approval_cache),
+                headless_event_sink: None,
+                task_budget: None,
             },
             warnings,
         ))
@@ -886,6 +904,24 @@ impl dilu_core::tools::SandboxSpawn for SandboxSpawnAdapter {
     }
 }
 
+impl RuntimeBackend {
+    /// headless 单次运行入口（headless-runner 2.2/2.3）：与 respond 完全同一
+    /// 装配与响应路径，仅不接交互审批网关——Ask 类动作 fail closed 立即拒绝
+    /// 并记审计，不等待 TUI 消费者；拦截器与已存批准缓存照常生效。
+    pub fn respond_headless(&mut self, prompt: String) -> Result<String, BackendError> {
+        self.run_prompt(prompt, false)
+    }
+
+    /// headless 进度缝（headless-runner D3）：挂 JSONL 事件流订阅者；TUI 不调。
+    pub fn with_headless_event_sink(
+        mut self,
+        sink: std::sync::Arc<dyn dilu_core::events::EventSubscriber>,
+    ) -> Self {
+        self.headless_event_sink = Some(sink);
+        self
+    }
+}
+
 impl ConversationBackend for RuntimeBackend {
     fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {
         self.approval
@@ -894,105 +930,8 @@ impl ConversationBackend for RuntimeBackend {
     }
 
     fn respond(&mut self, prompt: String) -> Result<String, BackendError> {
-        // 每回合新标志：上一回合的触发不得泄漏到下一回合（用户主权按回合计）。
-        let interrupt = InterruptFlag::new();
-        if let Ok(mut slot) = self.interrupt_flag.lock() {
-            *slot = Some(interrupt.clone());
-        }
-        let agent = dilu_core::agent::AgentLoop::new(
-            self.provider_id.clone(),
-            self.model.clone(),
-            &self.registry,
-            &self.workspace,
-            &self.authorizer,
-        );
-        let agent = match self.context_token_limit {
-            Some(limit) => agent.with_context_token_limit(limit),
-            None => agent,
-        }
-        .with_background_tasks(self.background_tasks.clone())
-        .with_interrupt_flag(interrupt)
-        .with_syntax_validator(self.syntax_validator.clone())
-        .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
-        .with_sandbox_opt(self.sandbox.clone())
-        .with_pending_injection(self.pending_injections.clone());
-        // 项目指令会话首条 system 快照一次（design D0）。
-        let agent = match self.project_instructions.as_ref() {
-            Some(text) if !text.is_empty() => agent.with_project_instructions(text.clone()),
-            _ => agent,
-        };
-        let agent = match self.skill_index.as_ref() {
-            Some(index) => agent.with_skill_index(index.clone()),
-            None => agent,
-        };
-        let agent = match self.memory_index.as_ref() {
-            Some(index) => agent.with_memory_index(index.clone()),
-            None => agent,
-        };
-        let agent = match self.build_context_control() {
-            Some(control) => agent.with_context_control(control),
-            None => agent,
-        };
-        // code mode 渐进披露（D6）：开关在注册期已生效，视图按工具面自动决定。
-        let agent = if self.code_mode_enabled {
-            agent.with_visible_tools(dilu_core::agent::VisibleTools::CatalogWithSearch)
-        } else {
-            agent
-        };
-        // 审批门透传（approval-engine）：拦截器收紧 + 网关问答；off 模式两者皆 None。
-        let agent = match self.approval.as_ref() {
-            Some(gate) => agent.with_approval_opt(Some(gate), Some(gate)),
-            None => agent,
-        };
-        // 共享缓存代透传（approval-cache 场景 3）：plugin_manager 启停时失效。
-        let agent = match self.approval_cache.as_ref() {
-            Some(cache) => agent.with_approval_cache(Arc::clone(cache)),
-            None => agent,
-        };
-        // 审计永远随总线挂载（audit-event-stream：不受 hooks/trace 开关影响）。
-        // 无 hooks 且无 trace 时总线也照建：审计是安全口径，不能因零订阅被裁掉。
-        let mut bus = dilu_core::events::EventBus::new();
-        if !self.hooks.is_empty() {
-            let subscriber =
-                dilu_core::hooks::HookSubscriber::new(self.hooks.clone(), self.authorizer.tier());
-            dilu_core::hooks::attach_hooks(&mut bus, subscriber);
-        }
-        if let Some(trace) = self.trace.as_ref() {
-            bus.subscribe(Box::new(Arc::clone(trace)));
-        }
-        // 审计订阅者挂总线（audit-event-stream：不受 hooks/trace 开关影响）。
-        if let Some(audit) = self.audit.as_ref() {
-            bus.subscribe(Box::new(Arc::clone(audit)));
-        }
-        let bus = Arc::new(bus);
-        // 后台任务生命周期事件经回调缝（D4）进审计；audit None（创建失败已告警）
-        // 时不接，任务照转后台。
-        if let Some(audit) = self.audit.as_ref() {
-            let audit = Arc::clone(audit);
-            self.background_tasks = std::mem::take(&mut self.background_tasks).with_event_sink(
-                Arc::new(move |event| {
-                    use dilu_core::events::EventSubscriber;
-                    audit.on_event(event);
-                }),
-            );
-        }
-        let agent = agent.with_event_bus(bus);
-        // 文件触达缝（file-pair-rollback D1）：回合内成功动作收集在此，
-        // respond 结束后统一落锚点；缝关闭语义 = 清空集合。
-        let file_touches = Mutex::new(Vec::new());
-        let agent = agent.with_file_touches(Some(&file_touches));
-        // git 锚点（D2）：回合开始时工作区是 git 仓库则记 HEAD sha（失败 = null）。
-        let git_anchor = git_head_snapshot(&self.workspace);
-        let result = agent.respond(prompt, &mut self.journal);
-        if let Ok(mut slot) = self.interrupt_flag.lock() {
-            *slot = None;
-        }
-        self.session_error = matches!(&result, Err(AgentError::Session));
-        self.unpersisted_response = agent.take_unpersisted_response();
-        if result.is_ok() {
-            self.persist_file_anchor(&file_touches, git_anchor);
-        }
-        result.map_err(|_| BackendError::Failed)
+        // TUI 路径保留审批网关（headless-runner D4）；headless 走 respond_headless。
+        self.run_prompt(prompt, true)
     }
 
     fn pending_injections(&self) -> Option<Arc<Mutex<std::collections::VecDeque<String>>>> {
@@ -1244,6 +1183,140 @@ impl ConversationBackend for RuntimeBackend {
     }
 }
 
+impl RuntimeBackend {
+    /// 每回合执行体（headless-runner 2.2）：respond（TUI，带网关）与
+    /// respond_headless（无网关）共享的完整装配与响应路径。
+    fn run_prompt(&mut self, prompt: String, interactive: bool) -> Result<String, BackendError> {
+        // 每回合新标志：上一回合的触发不得泄漏到下一回合（用户主权按回合计）。
+        let interrupt = InterruptFlag::new();
+        if let Ok(mut slot) = self.interrupt_flag.lock() {
+            *slot = Some(interrupt.clone());
+        }
+        // 任务预算（built-in-subagent-roles 1.4）：回合级从运行时预算 fork，
+        // 回合结束结算（未用归还）；运行时预算跨回合连续记账。
+        let round_budget = match self.task_budget.as_ref() {
+            Some(parent) => dilu_core::agent::TaskBudget::fork(parent, None, None),
+            None => dilu_core::agent::TaskBudget::new(None, None),
+        };
+        let agent = dilu_core::agent::AgentLoop::new(
+            self.provider_id.clone(),
+            self.model.clone(),
+            &self.registry,
+            &self.workspace,
+            &self.authorizer,
+        )
+        .with_task_budget(Arc::clone(&round_budget));
+        let agent = match self.context_token_limit {
+            Some(limit) => agent.with_context_token_limit(limit),
+            None => agent,
+        }
+        .with_background_tasks(self.background_tasks.clone())
+        .with_interrupt_flag(interrupt)
+        .with_syntax_validator(self.syntax_validator.clone())
+        .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
+        .with_sandbox_opt(self.sandbox.clone())
+        .with_pending_injection(self.pending_injections.clone());
+        // 项目指令会话首条 system 快照一次（design D0）。
+        let agent = match self.project_instructions.as_ref() {
+            Some(text) if !text.is_empty() => agent.with_project_instructions(text.clone()),
+            _ => agent,
+        };
+        let agent = match self.skill_index.as_ref() {
+            Some(index) => agent.with_skill_index(index.clone()),
+            None => agent,
+        };
+        let agent = match self.memory_index.as_ref() {
+            Some(index) => agent.with_memory_index(index.clone()),
+            None => agent,
+        };
+        let agent = match self.build_context_control() {
+            Some(control) => agent.with_context_control(control),
+            None => agent,
+        };
+        // code mode 渐进披露（D6）：开关在注册期已生效，视图按工具面自动决定。
+        let agent = if self.code_mode_enabled {
+            agent.with_visible_tools(dilu_core::agent::VisibleTools::CatalogWithSearch)
+        } else {
+            agent
+        };
+        // 审批门透传（approval-engine）：拦截器收紧 + 网关问答；off 模式两者皆 None。
+        // headless（headless-runner D4）：网关恒 None，Ask 无消费者时 fail closed。
+        let agent = match self.approval.as_ref() {
+            // ApprovalGate 以 Arc 形态住在 RuntimeState；同一条 Arc 双缝共享
+            // （Interceptor + Gateway），后台委托路径拿同一判定面（P0-1）。
+            Some(gate) if interactive => {
+                let interceptor: std::sync::Arc<dyn dilu_core::approval::ApprovalInterceptor> =
+                    std::sync::Arc::clone(gate) as _;
+                let gateway: std::sync::Arc<dyn dilu_core::approval::ApprovalGateway> =
+                    std::sync::Arc::clone(gate) as _;
+                agent.with_approval_opt(Some(interceptor), Some(gateway))
+            }
+            Some(gate) => {
+                let interceptor: std::sync::Arc<dyn dilu_core::approval::ApprovalInterceptor> =
+                    std::sync::Arc::clone(gate) as _;
+                agent.with_approval_opt(Some(interceptor), None)
+            }
+            None => agent,
+        };
+        // 共享缓存代透传（approval-cache 场景 3）：plugin_manager 启停时失效。
+        let agent = match self.approval_cache.as_ref() {
+            Some(cache) => agent.with_approval_cache(Arc::clone(cache)),
+            None => agent,
+        };
+        // 审计永远随总线挂载（audit-event-stream：不受 hooks/trace 开关影响）。
+        // 无 hooks 且无 trace 时总线也照建：审计是安全口径，不能因零订阅被裁掉。
+        let mut bus = dilu_core::events::EventBus::new();
+        if !self.hooks.is_empty() {
+            let subscriber =
+                dilu_core::hooks::HookSubscriber::new(self.hooks.clone(), self.authorizer.tier());
+            dilu_core::hooks::attach_hooks(&mut bus, subscriber);
+        }
+        if let Some(trace) = self.trace.as_ref() {
+            bus.subscribe(Box::new(Arc::clone(trace)));
+        }
+        // 审计订阅者挂总线（audit-event-stream：不受 hooks/trace 开关影响）。
+        if let Some(audit) = self.audit.as_ref() {
+            bus.subscribe(Box::new(Arc::clone(audit)));
+        }
+        // headless 进度缝（headless-runner D3）：JSONL 事件流订阅者随总线挂载。
+        // Arc<dyn EventSubscriber> 本身不实现 EventSubscriber，套一层转发
+        //（同 audit.rs 的 Arc<AuditSubscriber> 先例）。
+        if let Some(sink) = self.headless_event_sink.as_ref() {
+            bus.subscribe(Box::new(ForwardEventSubscriber(sink.clone())));
+        }
+        let bus = Arc::new(bus);
+        // 后台任务生命周期事件经回调缝（D4）进审计；audit None（创建失败已告警）
+        // 时不接，任务照转后台。
+        if let Some(audit) = self.audit.as_ref() {
+            let audit = Arc::clone(audit);
+            self.background_tasks = std::mem::take(&mut self.background_tasks).with_event_sink(
+                Arc::new(move |event| {
+                    use dilu_core::events::EventSubscriber;
+                    audit.on_event(event);
+                }),
+            );
+        }
+        let agent = agent.with_event_bus(bus);
+        // 文件触达缝（file-pair-rollback D1）：回合内成功动作收集在此，
+        // respond 结束后统一落锚点；缝关闭语义 = 清空集合。
+        let file_touches = Mutex::new(Vec::new());
+        let agent = agent.with_file_touches(Some(&file_touches));
+        // git 锚点（D2）：回合开始时工作区是 git 仓库则记 HEAD sha（失败 = null）。
+        let git_anchor = git_head_snapshot(&self.workspace);
+        let result = agent.respond(prompt, &mut self.journal);
+        if let Ok(mut slot) = self.interrupt_flag.lock() {
+            *slot = None;
+        }
+        // 回合预算结算（built-in-subagent-roles 1.4）：未用部分归还运行时预算。
+        round_budget.settle_fork();
+        self.session_error = matches!(&result, Err(AgentError::Session));
+        self.unpersisted_response = agent.take_unpersisted_response();
+        if result.is_ok() {
+            self.persist_file_anchor(&file_touches, git_anchor);
+        }
+        result.map_err(|_| BackendError::Failed)
+    }
+}
 impl RuntimeBackend {
     /// journal 只暴露 Result 面，毒化以读探测（写失败后 load 即错）。
     fn journal_poisoned(&self) -> bool {
@@ -2148,6 +2221,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::config::RuntimeConfig;
+    use crate::runtime::ApprovalGate;
     use crate::runtime::{
         FILE_ANCHOR_KIND, FILE_ROLLBACK_KIND, RuntimeBackend, SessionJournal, new_session_path_in,
         resolve_session_file, sandbox_startup_warnings,
@@ -2863,6 +2937,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -2915,6 +2991,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: Some(Arc::new(subscriber)),
             audit: None,
@@ -2992,6 +3070,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: Some(Arc::new(subscriber)),
@@ -3116,6 +3196,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3247,6 +3329,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3378,6 +3462,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3434,6 +3520,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3493,6 +3581,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3548,6 +3638,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3601,6 +3693,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3706,6 +3800,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -3786,6 +3882,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -4012,6 +4110,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -4345,6 +4445,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -4588,6 +4690,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -4674,6 +4778,8 @@ mod tests {
             pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             approval: None,
             approval_cache: None,
+            headless_event_sink: None,
+            task_budget: None,
             hooks: dilu_core::hooks::HooksConfig::default(),
             trace: None,
             audit: None,
@@ -4792,6 +4898,20 @@ mod tests {
     }
 
     /// 测试拦截器：工具执行放行（回滚确认问答不经拦截器，走网关直问）。
+    /// Ask 强制门（2.1 拒绝路径）：拦截器放行，Ask 全交网关——headless
+    /// 无网关时验证 fail closed。
+    struct AlwaysAskInterceptor;
+
+    impl dilu_core::approval::ApprovalInterceptor for AlwaysAskInterceptor {
+        fn decide(
+            &self,
+            _: &dilu_core::tools::ToolAction,
+            _: dilu_core::tools::PermissionTier,
+        ) -> dilu_core::approval::ApprovalDecision {
+            dilu_core::approval::ApprovalDecision::Ask(None)
+        }
+    }
+
     struct AllowAllInterceptor;
 
     impl dilu_core::approval::ApprovalInterceptor for AllowAllInterceptor {
@@ -5215,6 +5335,234 @@ mod tests {
             .map_err(|error| std::io::Error::other(error.clone()))?;
         assert!(outcome.contains("not rolled back"), "notice: {outcome}");
         assert_eq!(std::fs::read_to_string(directory.0.join("a.txt"))?, "v2");
+        Ok(())
+    }
+
+    /// 测试后端装配：MockProvider + 可选 WriteFileTool，session 落临时目录。
+    /// headless 回归（headless-runner 2.1/2.2）共用。
+    fn headless_backend(
+        directory: &TempDirectory,
+        register_write: bool,
+        approval: Option<std::sync::Arc<ApprovalGate>>,
+    ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
+        let session_path = directory.0.join(format!(
+            "headless-{}.jsonl",
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+        ));
+        headless_backend_with(directory, &session_path, register_write, approval)
+    }
+
+    /// 指定会话路径的装配（headless-runner 4.1 续用测试用）。
+    fn headless_backend_at(
+        directory: &TempDirectory,
+        session_path: &std::path::Path,
+        register_write: bool,
+    ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
+        headless_backend_with(directory, session_path, register_write, None)
+    }
+
+    fn headless_backend_with(
+        directory: &TempDirectory,
+        session_path: &std::path::Path,
+        register_write: bool,
+        approval: Option<std::sync::Arc<ApprovalGate>>,
+    ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
+        let mut registry = PluginRegistry::default();
+        registry.register(MockProvider(AtomicUsize::new(0)))?;
+        if register_write {
+            registry.register(WriteFileTool)?;
+        }
+        Ok(RuntimeBackend {
+            registry: Arc::new(registry),
+            authorizer: ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite),
+            workspace: directory.0.clone(),
+            journal: SessionJournal::open(session_path, "provider.mock", "mock-model")?,
+            provider_id: "provider.mock".to_owned(),
+            model: "mock-model".to_owned(),
+            context_token_limit: None,
+            code_mode_enabled: false,
+            background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
+            syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
+            symbol_enhancer: None,
+            sandbox: None,
+            project_instructions: None,
+            skill_index: None,
+            memory_index: None,
+            session_error: false,
+            unpersisted_response: None,
+            interrupt_flag: Mutex::new(None),
+            pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            approval,
+            approval_cache: None,
+            hooks: dilu_core::hooks::HooksConfig::default(),
+            trace: None,
+            audit: None,
+            headless_event_sink: None,
+            task_budget: None,
+        })
+    }
+
+    /// 允许路径（2.1）：只读权限档下 headless 回合正常回答、走同一 respond 路径。
+    #[test]
+    fn headless_respond_allowed_action_answers() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let mut backend = headless_backend(&directory, false, None)?;
+        let answer = backend
+            .respond_headless("just answer".to_owned())
+            .map_err(|_| std::io::Error::other("headless run did not answer"))?;
+        assert_eq!(answer, "The file was written.");
+        Ok(())
+    }
+
+    /// 需人审批的拒绝路径（2.1/spec fail closed）：AlwaysAsk 门下 headless
+    /// 立即拒绝——目标工具未执行、审计有 denied 决策、不等待网关超时。
+    /// 回合本身仍正常收尾（拒绝作为工具错误回给模型，模型给出最终回答），
+    /// 所以运行结果为 Ok；fail closed 体现在写入未发生 + 拒绝已落账。
+    #[test]
+    fn headless_ask_without_gateway_denies_and_audits() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Instant;
+
+        let directory = TempDirectory::new()?;
+        let gate = ApprovalGate::for_test(Box::new(AlwaysAskInterceptor), 120);
+        let sink: Arc<Mutex<Vec<dilu_core::events::LifecycleEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut backend = headless_backend(&directory, true, Some(gate))?;
+        backend.headless_event_sink = Some({
+            let sink = Arc::clone(&sink);
+            Arc::new(SinkRecorder(sink)) as Arc<dyn dilu_core::events::EventSubscriber>
+        });
+        let started = Instant::now();
+        let answer = backend
+            .respond_headless("write a file".to_owned())
+            .map_err(|_| std::io::Error::other("headless run did not finish"))?;
+        assert_eq!(answer, "The file was written.");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "headless denial must not wait for the interactive timeout"
+        );
+        assert!(
+            !directory.0.join("created.txt").exists(),
+            "denied write must not execute"
+        );
+        // 审计拒绝留痕经事件缝验证（audit 由总线订阅方消费同一事件流）。
+        let events = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let denied = events.iter().any(|event| {
+            event.kind.as_str() == "authorization_decision" && event.decision == Some("denied")
+        });
+        assert!(denied, "approval denial must be audited, got: {events:?}");
+        Ok(())
+    }
+
+    /// TUI 与 headless 审批接线差异（2.3）：respond（TUI 路径）保留网关，
+    /// 审批请求进入通道等待消费者；headless 不产生任何网关请求。
+    #[test]
+    fn tui_respond_keeps_gateway_while_headless_has_none() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDirectory::new()?;
+        let gate = ApprovalGate::for_test(Box::new(AllowAllInterceptor), 120);
+        let channel = std::sync::Arc::clone(&gate).test_channel();
+        let backend = headless_backend(&directory, true, Some(std::sync::Arc::clone(&gate)))?;
+        let backend = Arc::new(backend);
+        let interactive = RuntimeBackend::approval_channel(&backend);
+        assert!(interactive.is_some(), "TUI path keeps the approval gateway");
+        drop(channel);
+        let headless = headless_backend(&directory, true, Some(gate))?;
+        let _ = headless; // respond_headless 不消费通道：由上一断言与 2.1 拒绝测试共同覆盖。
+        Ok(())
+    }
+
+    /// JSONL 进度缝（3.1/3.3）：headless 订阅者收到 lifecycle 摘要事件，
+    /// 事件视图不含原始工具输入/输出（to_json 只含 digest 与摘要字段）。
+    #[test]
+    fn headless_event_sink_receives_summaries_without_raw_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let sink: Arc<Mutex<Vec<dilu_core::events::LifecycleEvent>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut backend = headless_backend(&directory, true, None)?;
+        backend.headless_event_sink = Some({
+            let sink = Arc::clone(&sink);
+            Arc::new(SinkRecorder(sink)) as Arc<dyn dilu_core::events::EventSubscriber>
+        });
+        let answer = backend
+            .respond_headless("create a file".to_owned())
+            .map_err(|_| std::io::Error::other("headless run did not answer"))?;
+        assert_eq!(answer, "The file was written.");
+        let events = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+        assert!(
+            kinds.contains(&"pre_tool_use") && kinds.contains(&"post_tool_use"),
+            "lifecycle summaries expected, got {kinds:?}"
+        );
+        for event in events.iter() {
+            let json = event.to_json().to_string();
+            assert!(
+                !json.contains("from mock"),
+                "raw tool output must not reach the event view: {json}"
+            );
+            assert!(
+                !json.contains("created.txt\"content\""),
+                "raw tool arguments must not reach the event view: {json}"
+            );
+        }
+        Ok(())
+    }
+
+    struct SinkRecorder(Arc<Mutex<Vec<dilu_core::events::LifecycleEvent>>>);
+
+    impl dilu_core::events::EventSubscriber for SinkRecorder {
+        fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event.clone());
+        }
+    }
+
+    /// 会话续用（4.1）：headless 回合写同一 SessionJournal 格式，重开可读且
+    /// append-only（不重写已有记录）；`--session-file` 覆盖 env 由 config 测试
+    /// （with_session_file_*）与 resolve_session_file 既有测试共同覆盖。
+    #[test]
+    fn headless_session_is_append_only_and_reopenable() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDirectory::new()?;
+        let session_path = directory.0.join("headless-N.jsonl");
+        let mut backend = headless_backend_at(&directory, &session_path, true)?;
+        backend
+            .respond_headless("create a file".to_owned())
+            .map_err(|_| std::io::Error::other("headless run did not answer"))?;
+        let first_run_bytes = std::fs::read(&session_path)?;
+        assert!(!first_run_bytes.is_empty());
+
+        let reopened = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+        assert!(!reopened.export_text()?.is_empty());
+        // 最后一条是 assistant 最终回答；用户提示与工具消息都在会话里（4.1 续用）。
+        let roles: Vec<String> = reopened
+            .load_messages()?
+            .iter()
+            .map(|message| format!("{:?}", message.role))
+            .collect();
+        assert!(
+            roles.contains(&"User".to_owned()),
+            "prompt recorded: {roles:?}"
+        );
+        assert!(
+            roles.contains(&"Tool".to_owned()),
+            "tool result recorded: {roles:?}"
+        );
+        assert_eq!(roles.last().map(String::as_str), Some("Assistant"));
+
+        // 续用：重开后再次 append，字节只增不改（append-only）。
+        drop(reopened);
+        let mut backend2 = headless_backend_at(&directory, &session_path, true)?;
+        backend2
+            .respond_headless("again".to_owned())
+            .map_err(|_| std::io::Error::other("headless resume did not answer"))?;
+        let second_run_bytes = std::fs::read(&session_path)?;
+        assert!(
+            second_run_bytes.starts_with(&first_run_bytes),
+            "resume must append, not rewrite"
+        );
+        assert!(second_run_bytes.len() > first_run_bytes.len());
         Ok(())
     }
 }

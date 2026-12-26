@@ -3,10 +3,10 @@
 ## 1. 测试先行
 
 - [x] 1.1 验证默认策略为工作区可写、网络关闭；SBPL 断言含默认拒绝与工作区规则。
-- [ ] 1.2 Linux 主机上验证 user namespace、Landlock 或只读 mount 不可用时拒绝启动（helper 任意一步失败即 exit 非零且目标不执行——代码路径已有；需要人为禁用 userns 的真机用例待补）。
+- [x] 1.2 Linux 主机上验证 user namespace、Landlock 或只读 mount 不可用时拒绝启动（helper 任意一步失败即 exit 非零且目标不执行）。2026-12-26 Ubuntu 26.04 裸机（AppArmor 默认禁非特权 userns）验证：`userns_blocked_fails_closed_target_never_runs` 真断言分支全绿——launch 返回 Setup 错误（含 "helper"）、目标 marker 未落盘。
 - [x] 1.3 macOS 真机验证默认拒网和代理开口；真实用例证明经代理可达、绕过代理直连失败。
-- [ ] 1.4 Linux 真机先写红测试：workspace 可写、`.git` 与 worktree Git 元数据只读、namespace 失败时目标命令未运行（已有端到端「写外失败」；`.git` 只读与 namespace 失败注入用例待补）。
-- [ ] 1.5 Linux 真机先写红测试：放行域名经 UDS relay 成功，同端口直连外部 IP 失败，io_uring 与 VSOCK 入口不可用（relay 链路已有 egress 侧绿证据；直连绕过与 io_uring/VSOCK 运行时断言需有外网 Linux 主机，记外部阻塞）。
+- [x] 1.4 Linux 真机先写红测试：workspace 可写、`.git` 与 worktree Git 元数据只读、namespace 失败时目标命令未运行。2026-12-26 Ubuntu 裸机全绿：`setup_injections_fail_closed_target_never_runs`（workspace 非目录、`.git` 符号链接诱骗）、`git_metadata_readonly_workspace_writable`、`child_is_restricted_without_restricting_parent`。
+- [x] 1.5 Linux 真机先写红测试：放行域名经 UDS relay 成功，同端口直连外部 IP 失败，io_uring 与 VSOCK 入口不可用。2026-12-26 有外网 Ubuntu 裸机全绿：`egress_relay_tunnels_allowlist_and_blocks_bypass` 一测覆盖四断言 + relay 随目标退出清理；期间修复两个真机暴露缺陷（见 red-record.md 2026-12-26 节）。
 
 ## 2. 实现
 
@@ -26,8 +26,8 @@
 ## 3. 验证与收尾
 
 - [x] 3.1 `cargo test -p dilu-egress -p dilu-sandbox -p dilu --locked`（105 绿 0 红，2026-12-23 macOS）+ Linux target `cargo check --tests`（x86_64-unknown-linux-gnu 通过）+ clippy -D warnings 与 fmt 复验通过。
-- [ ] 3.2 Linux 主机集成测试覆盖 `.git`、namespace fail closed、代理放行与直连绕过、relay 清理。**外部阻塞：本机 macOS 无 Linux 内核**；red-record.md 已记 11 绿为 Docker 真机历史证据，剩余 io_uring/VSOCK 运行时断言与 namespace-fail 注入需 Linux 主机。
+- [x] 3.2 Linux 主机集成测试覆盖 `.git`、namespace fail closed、代理放行与直连绕过、relay 清理。2026-12-26 Ubuntu 26.04.1 LTS 裸机（kernel 7.0.0-48-generic，外网可达）：`cargo test -p dilu-sandbox --locked` 15 绿 0 红（userns 放开时全链路真跑）；全仓 490 绿 0 红；clippy -D warnings 干净。
 - [x] 3.3 独立评审当前完整实现（只读 scout，覆盖默认拒绝、子代理继承、路径与网络边界、降级提示）：无 P0/P1，6 条 P2；注释级两条已修，spec 字面偏差已补显式豁免条目，其余 3 条为本地同 UID 威胁模型外的记录级结论。
-- [ ] 3.4 修复评审问题、严格校验 OpenSpec（已过 strict）；**归档与 ROADMAP 回写待 Linux 内核运行验证完成后执行**（外部阻塞同 3.2）。
+- [x] 3.4 修复评审问题、严格校验 OpenSpec（已过 strict）；Linux 内核运行验证已完成（tasks 1.2/1.4/1.5/3.2 全绿，2026-12-26 Ubuntu 裸机）；2026-12-26 归档 + ROADMAP 回写。
 
 旧阶段红绿记录保留在 `red-record.md`。交叉编译不计作 Linux 内核运行通过。

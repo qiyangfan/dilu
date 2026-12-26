@@ -21,6 +21,7 @@ use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
 
 use crate::tools::delegate::DelegateTool;
+
 pub use background::{BackgroundStatusTool, BackgroundTaskTable};
 pub use codemode::{CodeModeLimits, CodeModeTool};
 pub use context::{
@@ -69,10 +70,12 @@ pub enum ToolAction {
     },
     ReadBackgroundTasks,
     /// 委托子代理：prompt + 请求档位（只能比父会话严）+ 是否后台。
+    /// profile：可选内置角色 id（built-in-subagent-roles）；审计透传角色标识。
     Delegate {
         prompt: String,
         tier: Option<PermissionTier>,
         background: bool,
+        profile: Option<&'static str>,
     },
     ReadContextControl,
     /// 插件热启停（plugin_manager，ADR-0016 决策 3/7）：改模型可见工具面，
@@ -175,6 +178,13 @@ impl fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
+/// 审批缝（built-in-subagent-roles 1.5）：拦截器 + 网关的成对快照，
+/// delegate 组装子代理时整体继承；后台线程 clone Arc 跨线程重建（P0-1）。
+pub struct ApprovalSeam {
+    pub interceptor: Option<Arc<dyn ApprovalInterceptor>>,
+    pub gateway: Option<Arc<dyn ApprovalGateway>>,
+}
+
 pub struct ToolContext<'a> {
     workspace: Dir,
     workspace_path: PathBuf,
@@ -197,12 +207,20 @@ pub struct ToolContext<'a> {
     event_bus: Option<Arc<crate::events::EventBus>>,
     /// 审批拦截器缝（approval-engine）：None = 缝关闭，档位放行即执行。
     /// 拦截器只能收紧：被档位拒绝的动作不会到达这里。
-    approval: Option<&'a dyn ApprovalInterceptor>,
+    /// Arc 而非 &dyn：后台委托线程要 clone 缝跨线程重建 context（built-in-subagent-roles P0-1）。
+    approval: Option<Arc<dyn ApprovalInterceptor>>,
     /// Ask 升级的用户询问网关；None 时 Ask 直接拒绝（fail closed，headless 语义）。
-    approval_gateway: Option<&'a dyn ApprovalGateway>,
+    approval_gateway: Option<Arc<dyn ApprovalGateway>>,
     /// 读禁区策略（read-zones）：构造期无条件装载（缺省 = 凭据 ∪ .dilu/**）。
     /// 非 Option：安全默认不依赖接线，任何构造路径行为一致（fail closed）。
     read_policy: crate::tools::read_policy::ReadPolicy,
+    /// 父任务预算（built-in-subagent-roles 1.4）：子代理从这 fork 子预算。
+    /// Option：缝关闭 = 子代理自建受限预算（行为可预期，不依赖接线）。
+    task_budget: Option<Arc<crate::agent::TaskBudget>>,
+    /// 父项目指令（P2-3）：None = 父未装，子代理不注入。
+    project_instructions: Option<String>,
+    /// 继承的上下文压缩阈值（1.6）：Some 时子代理同口径压缩自己的模型视图。
+    context_token_limit: Option<u32>,
     file_touch_capture: bool,
     file_touch_prior: std::sync::Mutex<Option<crate::tools::file::FileTouchPrior>>,
 }
@@ -227,6 +245,9 @@ impl<'a> ToolContext<'a> {
             event_bus: None,
             approval: None,
             approval_gateway: None,
+            task_budget: None,
+            project_instructions: None,
+            context_token_limit: None,
             file_touch_capture: false,
         }
     }
@@ -254,6 +275,9 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            task_budget: None,
+            project_instructions: None,
+            context_token_limit: None,
             file_touch_capture: false,
             file_touch_prior: std::sync::Mutex::new(None),
         })
@@ -284,6 +308,9 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            task_budget: None,
+            project_instructions: None,
+            context_token_limit: None,
             file_touch_capture: false,
             file_touch_prior: std::sync::Mutex::new(None),
         })
@@ -314,6 +341,9 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            task_budget: None,
+            project_instructions: None,
+            context_token_limit: None,
             file_touch_capture: false,
             file_touch_prior: std::sync::Mutex::new(None),
         })
@@ -344,6 +374,9 @@ impl<'a> ToolContext<'a> {
             delegation_depth: 0,
             event_bus: None,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
+            task_budget: None,
+            project_instructions: None,
+            context_token_limit: None,
             file_touch_capture: false,
             file_touch_prior: std::sync::Mutex::new(None),
         })
@@ -351,6 +384,16 @@ impl<'a> ToolContext<'a> {
 
     pub fn background_tasks(&self) -> Option<&BackgroundTaskTable> {
         self.background_tasks.as_ref()
+    }
+
+    /// 审批缝读取（built-in-subagent-roles 1.5）：delegate 组装子代理时
+    /// 继承父代理的拦截器与网关，审批策略不因委托丢失。
+    /// Arc 返回：后台委托线程 clone 后跨线程重建子 context（P0-1）。
+    pub fn approval(&self) -> ApprovalSeam {
+        ApprovalSeam {
+            interceptor: self.approval.clone(),
+            gateway: self.approval_gateway.clone(),
+        }
     }
 
     pub fn context_control(&self) -> Option<&ContextControl> {
@@ -425,15 +468,35 @@ pub struct ToolContextBuilder<'a> {
     delegation_depth: usize,
     /// 事件总线引用（audit-event-stream）：None = 不发射决策事件（测试构造）。
     event_bus: Option<Arc<crate::events::EventBus>>,
-    /// 审批缝（approval-engine）：None = 关闭。
-    approval: Option<&'a dyn ApprovalInterceptor>,
-    approval_gateway: Option<&'a dyn ApprovalGateway>,
+    /// 审批缝（approval-engine）：None = 关闭。Arc：后台委托跨线程共享（P0-1）。
+    approval: Option<Arc<dyn ApprovalInterceptor>>,
+    approval_gateway: Option<Arc<dyn ApprovalGateway>>,
+    task_budget: Option<Arc<crate::agent::TaskBudget>>,
+    /// 继承的上下文压缩阈值（1.6）。
+    context_token_limit: Option<u32>,
     file_touch_capture: bool,
+    /// 父项目指令（P2-3）：delegate 组装子代理时同面注入。
+    project_instructions: Option<String>,
 }
 
 impl<'a> ToolContext<'a> {
     pub fn workspace(&self) -> &Dir {
         &self.workspace
+    }
+
+    /// 父任务预算读取（built-in-subagent-roles 1.4）：子代理 fork 用。
+    pub fn task_budget(&self) -> Option<Arc<crate::agent::TaskBudget>> {
+        self.task_budget.clone()
+    }
+
+    /// 父项目指令读取（P2-3，design D9）：delegate 组装子代理时同面注入。
+    pub fn project_instructions(&self) -> Option<String> {
+        self.project_instructions.clone()
+    }
+
+    /// 继承的上下文压缩阈值（1.6）：delegate 组装子代理时同口径注入。
+    pub fn context_token_limit(&self) -> Option<u32> {
+        self.context_token_limit
     }
 
     /// 审计事件总线注入（测试直构造路径）：不调 = 不发射。
@@ -541,13 +604,14 @@ impl<'a> ToolContext<'a> {
     }
 
     /// 接入审批拦截器（approval-engine，只收紧）：不调 = 缝关闭。
-    pub fn with_approval(mut self, interceptor: &'a dyn ApprovalInterceptor) -> Self {
+    /// Arc 入参：缝要被后台委托线程跨线程共享（built-in-subagent-roles P0-1）。
+    pub fn with_approval(mut self, interceptor: Arc<dyn ApprovalInterceptor>) -> Self {
         self.approval = Some(interceptor);
         self
     }
 
     /// 接入 Ask 升级的用户询问网关；不调时 Ask 直接拒绝（fail closed）。
-    pub fn with_gateway(mut self, gateway: &'a dyn ApprovalGateway) -> Self {
+    pub fn with_gateway(mut self, gateway: Arc<dyn ApprovalGateway>) -> Self {
         self.approval_gateway = Some(gateway);
         self
     }
@@ -555,7 +619,7 @@ impl<'a> ToolContext<'a> {
     /// 审批拦截点（approval-engine design D2）：档位判定之后、工具执行之前。
     /// Deny 带理由进错误 detail；Ask 无网关 / 拒绝 / 超时一律拒绝（fail closed）。
     fn enforce_approval(&self, action: &ToolAction) -> Result<(), ToolError> {
-        let Some(interceptor) = self.approval else {
+        let Some(interceptor) = self.approval.as_deref() else {
             return Ok(());
         };
         match interceptor.decide(action, self.authorizer.tier()) {
@@ -566,7 +630,7 @@ impl<'a> ToolContext<'a> {
                 self.emit_approval_denial(action, "approval_interceptor");
                 Err(ToolError::new(ToolErrorKind::AuthorizationDenied).with_message(reason))
             }
-            ApprovalDecision::Ask(rationale) => match self.approval_gateway {
+            ApprovalDecision::Ask(rationale) => match self.approval_gateway.as_deref() {
                 Some(gateway) => {
                     let mut request = prompt_request(action);
                     request.rationale = rationale;
@@ -575,7 +639,7 @@ impl<'a> ToolContext<'a> {
                     self.emit_prompt_decision(action, decision);
                     match outcome {
                         PromptOutcome::Approved => {
-                            if let Some(interceptor) = self.approval {
+                            if let Some(interceptor) = self.approval.as_deref() {
                                 interceptor.note_approval(action, self.authorizer.tier());
                             }
                             Ok(())
@@ -823,15 +887,33 @@ impl<'a> ToolContextBuilder<'a> {
         self
     }
 
-    /// 审批拦截器注入（approval-engine）：不调 = 缝关闭。
-    pub fn with_approval_opt(mut self, interceptor: Option<&'a dyn ApprovalInterceptor>) -> Self {
+    /// 审批拦截器注入（approval-engine）：不调 = 缝关闭。Arc 直接入缝。
+    pub fn with_approval_opt(mut self, interceptor: Option<Arc<dyn ApprovalInterceptor>>) -> Self {
         self.approval = interceptor;
         self
     }
 
-    /// Ask 升级网关注入（approval-engine）：不调 = Ask 直接拒绝。
-    pub fn with_approval_gateway_opt(mut self, gateway: Option<&'a dyn ApprovalGateway>) -> Self {
+    /// Ask 升级网关注入（approval-engine）：不调 = Ask 直接拒绝。Arc 直接入缝。
+    pub fn with_approval_gateway_opt(mut self, gateway: Option<Arc<dyn ApprovalGateway>>) -> Self {
         self.approval_gateway = gateway;
+        self
+    }
+
+    /// 父任务预算注入（built-in-subagent-roles 1.4）：不调 = 缝关闭。
+    pub fn with_task_budget_opt(mut self, budget: Option<Arc<crate::agent::TaskBudget>>) -> Self {
+        self.task_budget = budget;
+        self
+    }
+
+    /// 父项目指令注入（P2-3，design D9）：不调 = 子代理不注入项目指令。
+    pub fn with_project_instructions_opt(mut self, instructions: Option<String>) -> Self {
+        self.project_instructions = instructions;
+        self
+    }
+
+    /// 上下文压缩阈值注入（1.6）：宿主把继承值传给 delegate，子代理同口径。
+    pub fn with_context_token_limit(mut self, limit: Option<u32>) -> Self {
+        self.context_token_limit = limit;
         self
     }
 
@@ -861,6 +943,9 @@ impl<'a> ToolContextBuilder<'a> {
             event_bus: self.event_bus,
             approval: self.approval,
             approval_gateway: self.approval_gateway,
+            task_budget: self.task_budget,
+            context_token_limit: self.context_token_limit,
+            project_instructions: self.project_instructions,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
             file_touch_capture: self.file_touch_capture,
             file_touch_prior: std::sync::Mutex::new(None),

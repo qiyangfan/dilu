@@ -140,7 +140,7 @@ Report message counts, overlay count, and estimated view tokens.
 
 ### delegate
 
-Delegate a self-contained subtask to a sandboxed subagent; returns only the final summary.
+Delegate a self-contained subtask to a sandboxed subagent; returns only the final summary. Optional built-in roles via `profile`: research (read-only investigation, background allowed), review (read-only defect review), implement (write/edit/bash within parent permissions); unknown or empty ids are rejected before startup. Role prompts are embedded by default and overridable via DILU_AGENT_PROMPTS_DIR.
 
 ```json
 {
@@ -148,6 +148,15 @@ Delegate a self-contained subtask to a sandboxed subagent; returns only the fina
     "background": {
       "description": "Run in background and notify later",
       "type": "boolean"
+    },
+    "profile": {
+      "description": "Built-in subagent role; unknown or empty values are rejected before startup",
+      "enum": [
+        "research",
+        "review",
+        "implement"
+      ],
+      "type": "string"
     },
     "prompt": {
       "description": "Self-contained subtask prompt",
@@ -161,6 +170,11 @@ Delegate a self-contained subtask to a sandboxed subagent; returns only the fina
         "command_execution"
       ],
       "type": "string"
+    },
+    "token_budget": {
+      "description": "Optional token cap for this delegation; forked from the parent task budget (pre-charged, unused returned)",
+      "minimum": 1,
+      "type": "integer"
     }
   },
   "required": [

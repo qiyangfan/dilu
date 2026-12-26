@@ -17,11 +17,169 @@ use crate::tools::{
 };
 use crate::{Message, ModelRequest, ProviderError, Role};
 
+#[allow(dead_code)] // 保留：外部 crate 曾引用的公共常量，删除会破坏兼容
 pub const MAX_TOOL_CALLS_PER_TURN: usize = 16;
 
 const SYSTEM_PROMPT: &str = "You are a coding agent working in the selected workspace. Use the available tools to inspect and change files. Follow tool permissions. Do not claim an action succeeded unless its tool result confirms it.";
 const BUDGET_EXHAUSTED_MESSAGE: &str =
-    "The tool-call budget for this turn is exhausted. Continue with a new prompt.";
+    "The task budget is exhausted. Stop here and report the completed work.";
+
+/// 任务预算（built-in-subagent-roles 1.4 / design D6）：按 token 与模型轮次熔断，
+/// 不按工具次数截断。父任务建一份，子代理共享同一 Arc（消耗计入同一预算）；
+/// 显式子预算 = fork 出更小的独立预算，剩余部分结算时归还父预算。
+#[derive(Debug, Default)]
+pub struct TaskBudget {
+    inner: Mutex<TaskBudgetInner>,
+}
+
+#[derive(Debug, Default)]
+struct TaskBudgetInner {
+    /// 剩余 token 上限；None = 本层不限（跟随父链向上查找）。
+    remaining_tokens: Option<u64>,
+    /// 剩余模型轮次上限；None = 本层不限。
+    remaining_rounds: Option<u64>,
+    /// 显式 fork 的子预算基数：结算时把未用部分归还父预算。
+    forked_base: Option<ForkedBase>,
+}
+
+#[derive(Debug)]
+struct ForkedBase {
+    parent: Arc<TaskBudget>,
+    tokens: u64,
+    rounds: u64,
+}
+
+impl TaskBudget {
+    /// 主任务预算：None 字段 = 不限该项（只按另一项熔断）。
+    pub fn new(max_tokens: Option<u64>, max_rounds: Option<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(TaskBudgetInner {
+                remaining_tokens: max_tokens,
+                remaining_rounds: max_rounds,
+                forked_base: None,
+            }),
+        })
+    }
+
+    /// 从父预算 fork 显式子预算：预扣父预算对应额度（父额度不足按剩余全额扣），
+    /// 子预算耗尽或委托结束时由 settle_fork 把未用部分归还父预算。
+    pub fn fork(parent: &Arc<Self>, max_tokens: Option<u64>, max_rounds: Option<u64>) -> Arc<Self> {
+        let mut parent_inner = parent
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let take =
+            |parent_remaining: &mut Option<u64>, requested: Option<u64>| -> (Option<u64>, u64) {
+                match (parent_remaining, requested) {
+                    // 父不限：子预算按请求数发放，基数记 0（无预扣）。
+                    (None, requested) => (requested, 0),
+                    // 父有限且子不限：子预扣父全部剩余。
+                    (Some(parent_value), None) => {
+                        let taken = *parent_value;
+                        *parent_value = 0;
+                        (Some(taken), taken)
+                    }
+                    // 双方有限：预扣 min(请求, 父剩余)。
+                    (Some(parent_value), Some(requested_value)) => {
+                        let taken = requested_value.min(*parent_value);
+                        *parent_value -= taken;
+                        (Some(taken), taken)
+                    }
+                }
+            };
+        let (child_tokens, base_tokens) = take(&mut parent_inner.remaining_tokens, max_tokens);
+        let (child_rounds, base_rounds) = take(&mut parent_inner.remaining_rounds, max_rounds);
+        Arc::new(Self {
+            inner: Mutex::new(TaskBudgetInner {
+                remaining_tokens: child_tokens,
+                remaining_rounds: child_rounds,
+                forked_base: Some(ForkedBase {
+                    parent: Arc::clone(parent),
+                    tokens: base_tokens,
+                    rounds: base_rounds,
+                }),
+            }),
+        })
+    }
+
+    /// 回合预算检查：任一项耗尽即 Some（调用方停止后续模型与工具执行）。
+    pub fn exhausted(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.remaining_tokens == Some(0) || inner.remaining_rounds == Some(0)
+    }
+
+    /// 记账一次模型回合的消耗（usage 缺失按 0 token 计，只扣轮次）。
+    pub fn record_round(&self, usage: Option<crate::TokenUsage>) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(remaining) = inner.remaining_rounds.as_mut() {
+            *remaining = remaining.saturating_sub(1);
+        }
+        if let Some(usage) = usage {
+            let used = usage.input_tokens.saturating_add(usage.output_tokens);
+            if let Some(remaining) = inner.remaining_tokens.as_mut() {
+                *remaining = remaining.saturating_sub(used);
+            }
+        }
+    }
+
+    /// 委托结束结算：fork 子预算未用部分归还父预算（只归还，不追加）。
+    /// 测试读取剩余额用 `remaining()`（inner 私有）。
+    pub fn remaining(&self) -> (Option<u64>, Option<u64>) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (inner.remaining_tokens, inner.remaining_rounds)
+    }
+
+    pub fn settle_fork(&self) {
+        let base = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.forked_base.take()
+        };
+        let Some(base) = base else { return };
+        let (return_tokens, return_rounds) = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let tokens = match inner.remaining_tokens {
+                Some(remaining) => remaining.min(base.tokens),
+                None => base.tokens,
+            };
+            let rounds = match inner.remaining_rounds {
+                Some(remaining) => remaining.min(base.rounds),
+                None => base.rounds,
+            };
+            (tokens, rounds)
+        };
+        let mut parent_inner = base
+            .parent
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parent_remaining) = parent_inner.remaining_tokens.as_mut() {
+            *parent_remaining = parent_remaining.saturating_add(return_tokens);
+        }
+        if let Some(parent_remaining) = parent_inner.remaining_rounds.as_mut() {
+            *parent_remaining = parent_remaining.saturating_add(return_rounds);
+        }
+        drop(parent_inner);
+        // 归还后子预算基数清零，防重复结算。
+        if let Some(inner) = self.inner.lock().ok().as_mut() {
+            inner.forked_base = None;
+        }
+    }
+}
 
 /// 硬打断标志：TUI/后端持有句柄触发，agent 循环在自然边界轮询。
 /// 用户主权，内核保证不被拦截；工具/模型请求内部不可中断，秒级延迟可接受。
@@ -117,6 +275,9 @@ pub struct AgentLoop<'a> {
     registry: &'a PluginRegistry,
     workspace: PathBuf,
     authorizer: &'a dyn ToolAuthorizer,
+    /// 工具白名单（built-in-subagent-roles 1.3）：Some 时 provider 可见面与
+    /// 实际执行都只允许名单内工具；None = 不限（父会话默认）。只能收紧。
+    tool_allowlist: Option<Vec<String>>,
     unpersisted_response: Mutex<Option<String>>,
     context_token_limit: Option<u32>,
     background_tasks: Option<BackgroundTaskTable>,
@@ -128,8 +289,12 @@ pub struct AgentLoop<'a> {
     project_instructions: Option<String>,
     skill_index: Option<String>,
     memory_index: Option<String>,
-    /// 工具次数上限（主会话 16；子代理 8）。None 用默认。
+    /// 工具次数上限（观测用；不再作为独立硬停止条件，1.4 起按任务预算熔断）。
+    /// None 用默认。保留字段只为统计与旧测试兼容。
     tool_call_limit: Option<usize>,
+    /// 任务预算（built-in-subagent-roles 1.4）：Some 时按 token/轮次熔断；
+    /// None = 无预算（交互主会话默认，行为同旧的无预算路径）。
+    task_budget: Option<Arc<TaskBudget>>,
     /// 委托深度：本会话作为潜在父会话的深度（父 0 → 子代理会话 1）。
     delegation_depth: usize,
     /// 生命周期事件总线（hooks 等订阅者挂在上面；空总线发射成本趋零）。
@@ -139,9 +304,10 @@ pub struct AgentLoop<'a> {
     /// Provider 可见工具面（code-mode 渐进披露；默认全量）。
     visible_tools: VisibleTools,
     /// 审批拦截器（approval-engine）：Some 时执行类动作经其收紧；None = 缝关闭。
-    approval_interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
+    /// Arc 而非 &dyn：后台委托线程要 clone 缝进子代理（built-in-subagent-roles P0-1）。
+    approval_interceptor: Option<Arc<dyn crate::approval::ApprovalInterceptor>>,
     /// Ask 升级的用户询问网关；None = Ask 直接拒绝（fail closed）。
-    approval_gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
+    approval_gateway: Option<Arc<dyn crate::approval::ApprovalGateway>>,
     /// 共享授权缓存代（approval-cache 场景 3）：plugin_manager 停用/启用插件时
     /// 调 invalidate_all，让已批准动作立即重新询问；None = 缓存不接进程内失效。
     approval_cache: Option<Arc<crate::approval::ApprovalCacheState>>,
@@ -176,10 +342,12 @@ impl<'a> AgentLoop<'a> {
             skill_index: None,
             memory_index: None,
             tool_call_limit: None,
+            task_budget: None,
             delegation_depth: 0,
             event_bus: Arc::new(crate::events::EventBus::new()),
             pending_injections: None,
             visible_tools: VisibleTools::All,
+            tool_allowlist: None,
             approval_interceptor: None,
             approval_gateway: None,
             approval_cache: None,
@@ -197,10 +365,11 @@ impl<'a> AgentLoop<'a> {
     }
 
     /// 审批拦截器与询问网关（approval-engine）：None = 缝关闭（off 模式）。
+    /// Arc 入参：缝要被后台委托线程跨线程共享（built-in-subagent-roles P0-1）。
     pub fn with_approval_opt(
         mut self,
-        interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
-        gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
+        interceptor: Option<Arc<dyn crate::approval::ApprovalInterceptor>>,
+        gateway: Option<Arc<dyn crate::approval::ApprovalGateway>>,
     ) -> Self {
         self.approval_interceptor = interceptor;
         self.approval_gateway = gateway;
@@ -240,10 +409,22 @@ impl<'a> AgentLoop<'a> {
         self
     }
 
+    /// 工具白名单（built-in-subagent-roles 1.3）：子代理按 profile 交集收紧。
+    /// 只影响模型可见面与注册工具执行；tool_catalog/tool_search 纯只读目录查询
+    /// 不受名单限制；plugin_manager 受限（名单不含即拒，见 execute_plugin_manager_tool）。
+    pub fn with_tool_allowlist(mut self, allowlist: Option<Vec<String>>) -> Self {
+        self.tool_allowlist = allowlist;
+        self
+    }
+
     /// 按可见面组装发给 provider 的工具定义；目录模式且达阈值时收窄为
     /// tool_catalog / tool_search / code_mode / plugin_manager 四个完整定义（遮蔽而非删）。
+    /// 工具白名单（built-in-subagent-roles 1.3）先于目录收窄：名单外注册工具不进面。
     fn visible_tool_definitions(&self) -> Vec<crate::ToolDefinition> {
         let mut all = self.registry.tool_definitions();
+        if let Some(allowlist) = self.tool_allowlist.as_ref() {
+            all.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
+        }
         // plugin_manager 与 tool_catalog/tool_search 同型：AgentLoop 层虚拟工具，
         // 不进注册表，但定义必须进 provider 工具面（ADR-0016 决策 3）。
         all.push(crate::ToolDefinition {
@@ -327,9 +508,15 @@ impl<'a> AgentLoop<'a> {
         self
     }
 
-    /// 子代理专用：收紧本回合工具次数上限（默认 `MAX_TOOL_CALLS_PER_TURN`）。
+    /// 子代理专用：观测用工具次数统计上限（不再独立硬停止；1.4 起按任务预算熔断）。
     pub fn with_tool_call_limit(mut self, limit: usize) -> Self {
         self.tool_call_limit = Some(limit);
+        self
+    }
+
+    /// 挂任务预算（built-in-subagent-roles 1.4）：Some 时按 token/轮次熔断。
+    pub fn with_task_budget(mut self, budget: Arc<TaskBudget>) -> Self {
+        self.task_budget = Some(budget);
         self
     }
 
@@ -454,11 +641,29 @@ impl<'a> AgentLoop<'a> {
             return self.finish_interrupted(Vec::new(), journal);
         }
 
-        let mut tool_calls_used = 0;
         loop {
             // 模型请求前的自然边界：打断即收尾，不再发请求。
             if self.interrupted() {
                 return self.finish_interrupted(Vec::new(), journal);
+            }
+            // 任务预算熔断（1.4）：token/轮次耗尽即停，不再发起模型请求；
+            // 工具次数只统计，不构成独立停止条件（design D6）。
+            if self
+                .task_budget
+                .as_ref()
+                .is_some_and(|budget| budget.exhausted())
+            {
+                let final_message = Message {
+                    role: Role::Assistant,
+                    content: BUDGET_EXHAUSTED_MESSAGE.to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                };
+                if let Err(error) = journal.append_message(&final_message) {
+                    self.preserve_unpersisted_response(&final_message.content);
+                    return Err(error);
+                }
+                return Ok(final_message.content);
             }
             // 自然边界注入（ADR-0017）：上一轮工具消息已落盘、下一轮请求未发起。
             // 打断优先于注入：打断触发已在循环顶收尾，到不了这里；首轮请求前
@@ -520,6 +725,10 @@ impl<'a> AgentLoop<'a> {
                     started.elapsed().as_millis() as u64,
                     response.usage.as_ref().map(|usage| usage.output_tokens),
                 ));
+            // 任务预算记账（1.4）：每个模型回合的 token 与轮次都计入同一预算。
+            if let Some(budget) = self.task_budget.as_ref() {
+                budget.record_round(response.usage);
+            }
             let assistant = Message {
                 role: Role::Assistant,
                 content: response.text,
@@ -549,19 +758,22 @@ impl<'a> AgentLoop<'a> {
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id),
                     }
-                } else if tool_calls_used >= self.tool_call_limit.unwrap_or(MAX_TOOL_CALLS_PER_TURN)
+                } else if self
+                    .task_budget
+                    .as_ref()
+                    .is_some_and(|budget| budget.exhausted())
                 {
+                    // 任务预算在回合中途耗尽：跳过剩余工具调用（不执行），
+                    // 循环顶的下一次模型请求也会被同一判定拦住。
                     budget_exhausted = true;
                     Message {
                         role: Role::Tool,
-                        content:
-                            json!({"error": "Tool-call budget exhausted; this call was not run."})
-                                .to_string(),
+                        content: json!({"error": "Task budget exhausted; this call was not run."})
+                            .to_string(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id),
                     }
                 } else {
-                    tool_calls_used += 1;
                     // PreToolUse 生命周期点：hook deny 即拦截（扩展只收紧的唯一通道）。
                     let pre_event = crate::events::LifecycleEvent::pre_tool_use(
                         &call.name,
@@ -613,7 +825,14 @@ impl<'a> AgentLoop<'a> {
                 return self.finish_interrupted(interrupt_skipped, journal);
             }
 
-            if budget_exhausted {
+            // 预算在回合内耗尽（含最后一个工具执行后）：不再回到循环顶发起新
+            // 模型请求，直接记录预算答案收尾（spec 场景：停止后续模型与工具执行）。
+            let budget_gone = budget_exhausted
+                || self
+                    .task_budget
+                    .as_ref()
+                    .is_some_and(|budget| budget.exhausted());
+            if budget_gone {
                 let final_message = Message {
                     role: Role::Assistant,
                     content: BUDGET_EXHAUSTED_MESSAGE.to_owned(),
@@ -735,6 +954,13 @@ impl<'a> AgentLoop<'a> {
         let Some(tool) = self.registry.tool(name) else {
             return tool_error_message(call_id, "Tool is not registered.");
         };
+        // 工具白名单执行面（built-in-subagent-roles 1.3）：可见面被目录模式遮蔽时，
+        // 模型仍可能凭目录文本调用名单外工具；执行点同口径拦截，双面一致。
+        if let Some(allowlist) = self.tool_allowlist.as_ref()
+            && !allowlist.iter().any(|allowed| allowed == name)
+        {
+            return tool_error_message(call_id, "Tool is outside the delegated tool scope.");
+        }
         let builder = ToolContext::build(&self.workspace, self.authorizer)
             // 红线：委托深度必须随 ToolContext 传入，否则子代理内恒视为第 0 层，
             // 封顶判定被构造性绕过（评审 P1）。
@@ -763,9 +989,17 @@ impl<'a> AgentLoop<'a> {
         // 决策事件在 run_authorized / read_authorized 内发射。
         let builder = builder.with_event_bus_opt(Some(self.event_bus.clone()));
         let builder = builder.with_file_touch_capture(self.file_touches.is_some());
+        // 任务预算缝（built-in-subagent-roles 1.4）：agent 预算传给工具上下文，
+        // delegate 再从这 fork 子预算；无预算时子代理自建受限预算。
+        let builder = builder.with_task_budget_opt(self.task_budget.clone());
+        // 上下文阈值随链继承（1.6）：agent 的压缩阈值传给工具上下文，
+        // delegate 组装子代理时同口径注入。
+        let builder = builder.with_context_token_limit(self.context_token_limit);
+        // 项目指令透传（P2-3，design D9）：delegate 从这读父指令同面注入子代理。
+        let builder = builder.with_project_instructions_opt(self.project_instructions.clone());
         let builder = builder
-            .with_approval_opt(self.approval_interceptor)
-            .with_approval_gateway_opt(self.approval_gateway);
+            .with_approval_opt(self.approval_interceptor.clone())
+            .with_approval_gateway_opt(self.approval_gateway.clone());
         let context = match builder.finish() {
             Ok(context) => context,
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
@@ -838,6 +1072,13 @@ impl<'a> AgentLoop<'a> {
     /// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
     /// list 虽只读，但同一动作面统一审批，避免策略双轨（plugin-manager D0）。
     fn execute_plugin_manager_tool(&self, call_id: &str, arguments: &Value) -> Message {
+        // 名单与注册工具同口径（P1-3）：plugin_manager 能改能力面并清审批缓存，
+        // 不足「目录查询无危害」类；profile 子代理名单不含它即拒，通用委托不受影响。
+        if let Some(allowlist) = self.tool_allowlist.as_ref()
+            && !allowlist.iter().any(|allowed| allowed == "plugin_manager")
+        {
+            return tool_error_message(call_id, "Tool is outside the delegated tool scope.");
+        }
         let payload = (|| -> Result<Value, String> {
             let action = arguments
                 .get("action")
@@ -854,7 +1095,7 @@ impl<'a> AgentLoop<'a> {
             // 批准不入缓存（动作面自身就是缓存控制面），不调 note_approval。
             // 拒绝路径与 tools.rs 同口径补记审计（source=approval_interceptor），
             // 保证同一拦截语义两缝账面一致。
-            if let Some(interceptor) = self.approval_interceptor {
+            if let Some(interceptor) = self.approval_interceptor.as_deref() {
                 match interceptor.decide(&ToolAction::ManagePlugins, self.authorizer.tier()) {
                     crate::approval::ApprovalDecision::Allow => {}
                     crate::approval::ApprovalDecision::Deny(reason) => {
@@ -862,7 +1103,7 @@ impl<'a> AgentLoop<'a> {
                         return Err(format!("approval denied: {reason}"));
                     }
                     crate::approval::ApprovalDecision::Ask(_) => {
-                        if let Some(gateway) = self.approval_gateway {
+                        if let Some(gateway) = self.approval_gateway.as_deref() {
                             let mut request =
                                 crate::approval::prompt_request(&ToolAction::ManagePlugins);
                             request.rationale = None;
@@ -920,9 +1161,13 @@ impl<'a> AgentLoop<'a> {
     }
 
     /// 虚拟工具执行：tool_catalog 返回目录 JSON；tool_search 子串匹配
-    /// 名称与描述，命中返回完整定义数组。纯只读查询，不走授权动作。
+    /// 名称与描述，命中返回完整定义数组。纯只读查询，不走授权动作；
+    /// 定义面按名单过滤（P2-1）：与模型可见面一致，名单外定义不泄露。
     fn execute_virtual_tool(&self, call_id: &str, name: &str, arguments: &Value) -> Message {
-        let definitions = self.registry.tool_definitions();
+        let mut definitions = self.registry.tool_definitions();
+        if let Some(allowlist) = self.tool_allowlist.as_ref() {
+            definitions.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
+        }
         let payload = if name == "tool_catalog" {
             serde_json::to_value(&definitions).unwrap_or_else(|_| Value::Array(vec![]))
         } else {
@@ -1017,7 +1262,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{AgentJournal, AgentLoop, MAX_TOOL_CALLS_PER_TURN};
+    use super::{AgentJournal, AgentLoop, TaskBudget};
     use crate::compression::{SummaryError, SummaryExecutor, SummaryInput};
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
@@ -2300,17 +2545,32 @@ mod tests {
         Ok(())
     }
 
+    /// 无预算时不设工具次数上限（1.4）：16 次硬截断已移除，循环只在预算/
+    /// 打断/模型自然收尾时停止。未配预算的调用面由调用方自担（宿主默认
+    /// 1.4 总预算，见 runtime 装配测试）。
     #[test]
-    fn stops_after_sixteen_tool_calls_and_records_a_budget_answer()
+    fn runs_past_sixteen_tool_calls_without_budget_until_provider_ends()
     -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
         let tool_calls = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let responses = (0..MAX_TOOL_CALLS_PER_TURN + 1)
-            .map(|index| ModelResponse {
-                text: String::new(),
-                tool_calls: vec![tool_call(&format!("call-{index}"), "probe_tool")],
-                usage: None,
+        let rounds: usize = 18;
+        let responses = (0..rounds)
+            .map(|index| {
+                let is_last = index == rounds - 1;
+                ModelResponse {
+                    text: if is_last {
+                        "done".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    tool_calls: if is_last {
+                        Vec::new()
+                    } else {
+                        vec![tool_call(&format!("call-{index}"), "probe_tool")]
+                    },
+                    usage: None,
+                }
             })
             .collect();
         let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
@@ -2326,16 +2586,181 @@ mod tests {
 
         let answer = agent.respond("keep working".to_owned(), &mut journal)?;
 
+        assert_eq!(answer, "done");
+        assert_eq!(tool_calls.load(Ordering::SeqCst), rounds - 1);
+        Ok(())
+    }
+
+    /// 任务预算按轮次熔断（1.4）：预算内工具调用不再受 16 次硬截断，
+    /// 预算耗尽即停并记录预算答案（design D6）。
+    #[test]
+    fn stops_when_round_budget_is_exhausted_and_records_a_budget_answer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let rounds: usize = 5;
+        let responses = (0..rounds + 1)
+            .map(|index| ModelResponse {
+                text: String::new(),
+                tool_calls: vec![tool_call(&format!("call-{index}"), "probe_tool")],
+                usage: None,
+            })
+            .collect();
+        let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
+        let authorizer = AllowAll;
+        let budget = TaskBudget::new(None, Some(rounds as u64));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_task_budget(budget);
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("keep working".to_owned(), &mut journal)?;
+
+        // 第 5 次记账后轮次归零，该轮已发出的工具调用被拦截不执行（安全优先），
+        // 回合尾直接收预算答案，不再发起第 6 次模型请求。
         assert_eq!(answer, super::BUDGET_EXHAUSTED_MESSAGE);
-        assert_eq!(tool_calls.load(Ordering::SeqCst), MAX_TOOL_CALLS_PER_TURN);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), rounds - 1);
         assert_eq!(
             requests.lock().map(|items| items.len()).unwrap_or_default(),
-            MAX_TOOL_CALLS_PER_TURN + 1
+            rounds
         );
         assert_eq!(
             journal.messages.last().map(|message| message.role.clone()),
             Some(Role::Assistant)
         );
+        Ok(())
+    }
+
+    /// 超过旧 16 次硬截断后继续执行（1.4）：只要轮次预算有余量，
+    /// 工具调用次数不构成停止条件（spec 场景：超 8 次继续）。
+    #[test]
+    fn keeps_running_past_sixteen_tool_calls_while_round_budget_remains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let rounds: usize = 20;
+        let responses = (0..rounds)
+            .map(|index| {
+                let is_last = index == rounds - 1;
+                ModelResponse {
+                    text: if is_last {
+                        "done".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    tool_calls: if is_last {
+                        Vec::new()
+                    } else {
+                        vec![tool_call(&format!("call-{index}"), "probe_tool")]
+                    },
+                    usage: None,
+                }
+            })
+            .collect();
+        let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
+        let authorizer = AllowAll;
+        let budget = TaskBudget::new(None, Some(rounds as u64));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_task_budget(budget);
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("keep working".to_owned(), &mut journal)?;
+
+        // 最后一轮不再带工具调用时，respond 正常收尾而非预算熔断。
+        assert_eq!(tool_calls.load(Ordering::SeqCst), rounds - 1);
+        assert_eq!(
+            requests.lock().map(|items| items.len()).unwrap_or_default(),
+            rounds
+        );
+        assert_ne!(answer, super::BUDGET_EXHAUSTED_MESSAGE);
+        Ok(())
+    }
+
+    /// token 预算耗尽即停（1.4）：usage 累计超限后不再发起新模型请求。
+    #[test]
+    fn stops_when_token_budget_is_exhausted() -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responses: Vec<ModelResponse> = (0..3)
+            .map(|index| ModelResponse {
+                text: String::new(),
+                tool_calls: vec![tool_call(&format!("call-{index}"), "probe_tool")],
+                usage: Some(crate::TokenUsage {
+                    input_tokens: 700,
+                    output_tokens: 400,
+                }),
+            })
+            .collect();
+        let registry = registry_with(responses, tool_calls.clone(), requests.clone())?;
+        let authorizer = AllowAll;
+        // 预算 2000 token：两次回合耗 2200，第三次请求前即被拦住。
+        let budget = TaskBudget::new(Some(2_000), None);
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            &registry,
+            &workspace.0,
+            &authorizer,
+        )
+        .with_task_budget(budget);
+        let mut journal = MemoryJournal::default();
+
+        let answer = agent.respond("keep working".to_owned(), &mut journal)?;
+
+        assert_eq!(answer, super::BUDGET_EXHAUSTED_MESSAGE);
+        assert_eq!(
+            requests.lock().map(|items| items.len()).unwrap_or_default(),
+            2
+        );
+        Ok(())
+    }
+
+    /// fork 子预算：显式更小子预算耗尽即停，未用部分归还父预算（1.4）。
+    #[test]
+    fn forked_child_budget_stops_and_returns_unused_to_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = TaskBudget::new(Some(1_000), Some(10));
+        // 子预算 400 token / 4 轮：fork 即从父预扣，父仍有余量不熔断。
+        let child = TaskBudget::fork(&parent, Some(400), Some(4));
+        {
+            let inner = parent.inner.lock().unwrap();
+            assert_eq!(inner.remaining_tokens, Some(600));
+            assert_eq!(inner.remaining_rounds, Some(6));
+        }
+        assert!(!parent.exhausted());
+
+        // 三轮各花 100 token（子剩 100），第四轮把轮次耗光 → 轮次熔断。
+        for _ in 0..3 {
+            child.record_round(Some(crate::TokenUsage {
+                input_tokens: 60,
+                output_tokens: 40,
+            }));
+        }
+        assert!(!child.exhausted());
+        child.record_round(None);
+        assert!(child.exhausted());
+
+        child.settle_fork();
+        // 子未花完的 100 token 归还父：600+100=700；轮次全部用完归还 0：6 不变。
+        {
+            let inner = parent.inner.lock().unwrap();
+            assert_eq!(inner.remaining_tokens, Some(700));
+            assert_eq!(inner.remaining_rounds, Some(6));
+        }
         Ok(())
     }
 
@@ -2806,7 +3231,7 @@ mod tests {
             }
         }
 
-        let run = |gateway: Option<&dyn ApprovalGateway>,
+        let run = |gateway: Option<Arc<dyn ApprovalGateway>>,
                    bus: Option<Arc<crate::events::EventBus>>|
          -> bool {
             let workspace = TempWorkspace::new().expect("workspace");
@@ -2832,7 +3257,7 @@ mod tests {
                 .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
                 .expect("registry ok");
             let authorizer = ApplicationAuthorizer::new(PermissionTier::CommandExecution);
-            let interceptor = AskOnce;
+            let interceptor: Arc<dyn ApprovalInterceptor> = Arc::new(AskOnce);
             let builder = AgentLoop::new(
                 "provider.test",
                 "test-model",
@@ -2840,7 +3265,7 @@ mod tests {
                 &workspace.0,
                 &authorizer,
             )
-            .with_approval_opt(Some(&interceptor), gateway)
+            .with_approval_opt(Some(interceptor), gateway)
             .with_event_bus(match bus {
                 Some(bus) => bus,
                 None => std::sync::Arc::new(crate::events::EventBus::new()),
@@ -2855,9 +3280,8 @@ mod tests {
         // 无网关（headless）→ fail closed 拒绝，插件保持启用。
         assert!(!run(None, None), "headless ask must not disable plugin");
         // 拒绝网关 → 同样不生效（审计断言在下方捕获块内跑同场景）。
-        let declined = ApproveGate(false);
         assert!(
-            !run(Some(&declined), None),
+            !run(Some(Arc::new(ApproveGate(false))), None),
             "declined prompt must not disable plugin"
         );
         // 拒绝路径审计（两缝同口径）：拒绝场景经带捕获总线的 run 验证
@@ -2876,8 +3300,10 @@ mod tests {
             let rows = Arc::new(Mutex::new(Vec::new()));
             let mut bus = EventBus::new();
             bus.subscribe(Box::new(DenialCapture(rows.clone())));
-            let declined = ApproveGate(false);
-            assert!(!run(Some(&declined), Some(Arc::new(bus))));
+            assert!(!run(
+                Some(Arc::new(ApproveGate(false))),
+                Some(Arc::new(bus))
+            ));
             let rows = rows.lock().expect("rows lock").clone();
             assert!(
                 rows.contains(&("denied".to_owned(), "approval_interceptor".to_owned())),
@@ -2885,9 +3311,8 @@ mod tests {
             );
         }
         // 批准网关 → 停用生效。
-        let approved = ApproveGate(true);
         assert!(
-            run(Some(&approved), None),
+            run(Some(Arc::new(ApproveGate(true))), None),
             "approved prompt must disable plugin"
         );
         Ok(())
