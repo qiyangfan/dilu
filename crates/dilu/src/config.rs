@@ -9,7 +9,7 @@ use dilu_core::approval::{
     AiReviewer, AlwaysAskInterceptor, ApprovalInterceptor, CachingInterceptor, ReviewTransport,
     ReviewingInterceptor,
 };
-use dilu_core::compression::FoldGateConfig;
+use dilu_core::compression::{FoldGateConfig, GuardTierConfig};
 use dilu_core::memory::{MemoryIndexTool, MemoryReadTool, MemoryWriteTool};
 use dilu_core::plugins::{PluginRegistry, PluginRegistryError};
 use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
@@ -47,6 +47,7 @@ pub enum ConfigError {
     InvalidApprovalTimeout,
     InvalidSummaryExecutor,
     InvalidCompressionGateConfig,
+    InvalidGuardTierConfig,
 }
 
 impl fmt::Display for ConfigError {
@@ -81,6 +82,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidCompressionGateConfig => formatter.write_str(
                 "DILU_COMPRESSION_* must be: ratio in (0, 1], min fold tokens and protect turns positive integers",
+            ),
+            Self::InvalidGuardTierConfig => formatter.write_str(
+                "DILU_GUARD_*_RATIO must be: trigger and target ratios in (0, 1) with target < trigger",
             ),
         }
     }
@@ -155,6 +159,7 @@ pub struct RuntimeConfig {
     /// 经济闸门参数（auto-compression-economics D7）：有效窗口比例、
     /// 最小折叠量、保护区轮次。缺省 0.6 / 50000 / 2。
     compression_gate: FoldGateConfig,
+    guard_tier: GuardTierConfig,
 }
 
 /// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
@@ -272,6 +277,8 @@ impl RuntimeConfig {
         // 经济闸门参数（auto-compression-economics D7）：缺省 0.6/50000/2；
         // 任一非法拒绝启动（fail closed，不静默回落缺省）。
         let compression_gate = parse_compression_gate(variables)?;
+        // 守护层参数（context-guard-tier D1）：缺省 0.9/0.8；非法拒绝启动。
+        let guard_tier = parse_guard_tier(variables)?;
         // 询问超时：默认 120 秒，上限 3600（design D2）。
         let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -318,6 +325,7 @@ impl RuntimeConfig {
             review_model,
             summary_executor,
             compression_gate,
+            guard_tier,
         })
     }
 
@@ -550,6 +558,11 @@ impl RuntimeConfig {
     /// 经济闸门参数（auto-compression-economics D7）。
     pub fn compression_gate(&self) -> FoldGateConfig {
         self.compression_gate.clone()
+    }
+
+    /// 守护层参数（context-guard-tier）。
+    pub fn guard_tier(&self) -> GuardTierConfig {
+        self.guard_tier.clone()
     }
 
     pub fn build_authorizer(&self) -> ApplicationAuthorizer {
@@ -911,6 +924,37 @@ fn non_empty<'a>(variables: &'a HashMap<String, String>, name: &str) -> Option<&
         .map(String::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+/// 守护层参数解析（context-guard-tier spec：Guard tier configuration
+/// rejects invalid ratios）：两个 env 各自可选；出现即必须合法——
+/// (0,1) 比例且目标线严格小于触发线，否则拒绝启动。
+fn parse_guard_tier(variables: &HashMap<String, String>) -> Result<GuardTierConfig, ConfigError> {
+    let mut config = GuardTierConfig::default();
+    if let Some(raw) = non_empty(variables, "DILU_GUARD_TRIGGER_RATIO") {
+        let ratio = raw
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ConfigError::InvalidGuardTierConfig)?;
+        if !(ratio > 0.0 && ratio < 1.0) {
+            return Err(ConfigError::InvalidGuardTierConfig);
+        }
+        config.guard_trigger_ratio = ratio;
+    }
+    if let Some(raw) = non_empty(variables, "DILU_GUARD_TARGET_RATIO") {
+        let ratio = raw
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| ConfigError::InvalidGuardTierConfig)?;
+        if !(ratio > 0.0 && ratio < 1.0) {
+            return Err(ConfigError::InvalidGuardTierConfig);
+        }
+        config.guard_target_ratio = ratio;
+    }
+    if config.guard_target_ratio >= config.guard_trigger_ratio {
+        return Err(ConfigError::InvalidGuardTierConfig);
+    }
+    Ok(config)
 }
 
 fn required_key(api_key: Option<&str>) -> Result<&str, ProviderError> {
@@ -1332,6 +1376,57 @@ for line in sys.stdin:
             negative_turns,
             Err(ConfigError::InvalidCompressionGateConfig)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn guard_tier_config_parses_with_defaults_and_rejects_invalid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 缺省：0.9 / 0.8（ADR-0025 D1）。
+        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let guard = unset.guard_tier();
+        assert!((guard.guard_trigger_ratio - 0.9).abs() < f32::EPSILON);
+        assert!((guard.guard_target_ratio - 0.8).abs() < f32::EPSILON);
+
+        // 合法显式值全部生效（含空白修剪）。
+        let configured = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_GUARD_TRIGGER_RATIO", " 0.95 "),
+            ("DILU_GUARD_TARGET_RATIO", "0.7"),
+        ]))?;
+        let guard = configured.guard_tier();
+        assert!((guard.guard_trigger_ratio - 0.95).abs() < f32::EPSILON);
+        assert!((guard.guard_target_ratio - 0.7).abs() < f32::EPSILON);
+
+        // 非法值拒绝启动：超出 (0,1)、目标 ≥ 触发、非数字。
+        for (name, raw) in [
+            ("DILU_GUARD_TRIGGER_RATIO", "1.2"),
+            ("DILU_GUARD_TRIGGER_RATIO", "0"),
+            ("DILU_GUARD_TRIGGER_RATIO", "many"),
+            ("DILU_GUARD_TARGET_RATIO", "1.0"),
+            ("DILU_GUARD_TARGET_RATIO", "-0.5"),
+            ("DILU_GUARD_TARGET_RATIO", "many"),
+        ] {
+            let rejected =
+                RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key"), (name, raw)]));
+            assert!(
+                matches!(rejected, Err(ConfigError::InvalidGuardTierConfig)),
+                "{name}={raw} must be rejected"
+            );
+        }
+        // 目标 ≥ 触发组合拒绝。
+        let equal = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
+            ("DILU_GUARD_TARGET_RATIO", "0.8"),
+        ]));
+        assert!(matches!(equal, Err(ConfigError::InvalidGuardTierConfig)));
+        let inverted = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "test-key"),
+            ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
+            ("DILU_GUARD_TARGET_RATIO", "0.9"),
+        ]));
+        assert!(matches!(inverted, Err(ConfigError::InvalidGuardTierConfig)));
         Ok(())
     }
 

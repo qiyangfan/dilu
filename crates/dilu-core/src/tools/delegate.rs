@@ -191,6 +191,8 @@ pub struct SubagentRunSpec<'a> {
     pub context_token_limit: Option<u32>,
     /// 经济闸门参数（auto-compression-economics D7）：子代理与父同口径。
     pub fold_gate_config: crate::compression::FoldGateConfig,
+    /// 守护层参数（context-guard-tier）：子代理与父同口径。
+    pub guard_tier_config: crate::compression::GuardTierConfig,
     /// 委托入参的显式子预算（P1-2）：Some 时从父预算 fork 该 token 上限
     /// （预扣归还）；None 时 fork 默认子预算。
     pub token_budget: Option<u64>,
@@ -236,6 +238,7 @@ impl SubagentRunner {
             profile,
             context_token_limit,
             fold_gate_config,
+            guard_tier_config,
             token_budget,
         } = spec;
         if parent_depth + 1 > MAX_DELEGATION_DEPTH {
@@ -341,6 +344,8 @@ impl SubagentRunner {
         };
         // 经济闸门参数随链继承（auto-compression-economics D7）。
         let agent = agent.with_fold_gate_config(fold_gate_config);
+        // 守护层参数随链继承（context-guard-tier）：子代理同口径移出超线视图。
+        let agent = agent.with_guard_tier_config(guard_tier_config);
 
         let mut journal = MemoryJournal::default();
         let answer = agent
@@ -608,6 +613,7 @@ impl Tool for DelegateTool {
             // 上下文阈值随链继承（1.6）：后台路径同样同口径。
             let inherited_context_limit = context.context_token_limit();
             let inherited_fold_gate = context.fold_gate_config.clone();
+            let inherited_guard_tier = context.guard_tier_config.clone();
             // 动作级审批/审计在 spawn 前（P0-1）：后台委托与同步路径同样经
             // run_authorized，拒绝/Ask 不启动线程，审计账本两路径一致。
             context.run_authorized(&action, || -> Result<(), ToolError> { Ok(()) })?;
@@ -659,6 +665,7 @@ impl Tool for DelegateTool {
                     profile: profile_id.and_then(SubagentProfile::resolve_find),
                     context_token_limit: inherited_context_limit,
                     fold_gate_config: inherited_fold_gate.clone(),
+                    guard_tier_config: inherited_guard_tier.clone(),
                     // 预算已在线程内 fork 进 agent_context；入参置 None 避免重复 fork。
                     token_budget: None,
                 });
@@ -705,6 +712,7 @@ impl Tool for DelegateTool {
                 profile,
                 context_token_limit: context.context_token_limit(),
                 fold_gate_config: context.fold_gate_config.clone(),
+                guard_tier_config: context.guard_tier_config.clone(),
                 token_budget: requested_token_budget,
             })
         }) {
@@ -799,6 +807,7 @@ mod tests {
             profile: None,
             context_token_limit: None,
             fold_gate_config: Default::default(),
+            guard_tier_config: Default::default(),
             token_budget: None,
         });
         assert!(result.is_err());
@@ -875,6 +884,7 @@ mod tests {
                 profile: SubagentProfile::resolve("research").ok(),
                 context_token_limit: None,
                 fold_gate_config: Default::default(),
+                guard_tier_config: Default::default(),
                 token_budget: None,
             })
             .expect_err("empty override must fail before start");
@@ -916,6 +926,7 @@ mod tests {
                 profile: None,
                 context_token_limit: None,
                 fold_gate_config: Default::default(),
+                guard_tier_config: Default::default(),
                 token_budget: None,
             })
             .expect_err("missing registry must fail");
@@ -1040,6 +1051,7 @@ mod tests {
             profile: None,
             context_token_limit: None,
             fold_gate_config: Default::default(),
+            guard_tier_config: Default::default(),
             token_budget: None,
         });
         assert!(result.is_err());

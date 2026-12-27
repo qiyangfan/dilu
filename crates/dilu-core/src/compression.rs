@@ -255,6 +255,26 @@ impl Default for FoldGateConfig {
     }
 }
 
+/// 守护层配置（context-guard-tier）：触发线 / 目标线占显式阈值的比例。
+/// 缺省 0.9 / 0.8（目标线低于触发线 10%，死区防逐轮蚕食）；非法值（区间
+/// 外、目标 ≥ 触发）在配置解析层拒绝启动。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuardTierConfig {
+    /// 守护触发线 = 显式阈值 × 此比例，(0,1)；估算超过它才移出。
+    pub guard_trigger_ratio: f32,
+    /// 守护目标线 = 显式阈值 × 此比例，(0,1) 且小于触发线；移出至估算降到线下。
+    pub guard_target_ratio: f32,
+}
+
+impl Default for GuardTierConfig {
+    fn default() -> Self {
+        Self {
+            guard_trigger_ratio: 0.9,
+            guard_target_ratio: 0.8,
+        }
+    }
+}
+
 /// 闸门判定输出：Fold（执行折叠，携带对齐后的候选区间）或 Defer（挂起，
 /// 原因供账本与调试输出）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -392,6 +412,106 @@ fn protect_recent_turn_boundary(view: &[Message], end_index: usize, turns: usize
             .unwrap_or(end_index);
     }
     tool_turn_heads[protected_start].saturating_sub(1)
+}
+
+/// 守护层判定输出：Evict（执行移出，区间收在完整工具轮次边界）或
+/// StandDown（不动视图，原因供账本与调试输出）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardDecision {
+    Evict {
+        start_index: usize,
+        end_index: usize,
+    },
+    StandDown {
+        reason: GuardStandDownReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardStandDownReason {
+    /// 估算未超守护触发线（含死区：移出后未重新越过触发线）。
+    BelowGuardLine,
+    /// 无可移单元（只剩系统提示、保护区轮次、最新消息与锚定散消息）。
+    NothingEvictable,
+}
+
+/// 守护层判定（context-guard-tier）：摘要折叠路未执行（闸门挂起 / 熔断 /
+/// 无执行器）且估算超过守护触发线时，给出最老优先的移出区间。纯函数，
+/// 与 `fold_decision` 同风格：触发线 / 目标线由调用方按
+/// `context_token_limit × ratio` 预先算好传入，估算口径同为字节上界
+/// （`estimate_view_tokens`，天然保守）。
+///
+/// 移出粒度是完整工具轮次（`snap_range_to_tool_turns` 同一吸附语义）——
+/// 配对破坏是厂商拒收请求的直接原因，不为腾挪空间拆散轮次。保护区（最近
+/// `protect_recent_turns` 个完整轮次，`protect_recent_turn_boundary` 同一
+/// 计数）与最新一条消息永不移出。移出量就小不就大：取使剩余估算降到目标
+/// 线以下的最小前缀；全量移出仍超线也照移（调用方下一轮再判），仅当无
+/// 任何可移单元时 StandDown，由调用方显式报错终止本轮。
+pub fn guard_decision(
+    view: &[Message],
+    guard_trigger_limit: u32,
+    guard_target_limit: u32,
+    protect_recent_turns: usize,
+) -> GuardDecision {
+    if estimate_view_tokens(view.iter()) <= guard_trigger_limit {
+        return GuardDecision::StandDown {
+            reason: GuardStandDownReason::BelowGuardLine,
+        };
+    }
+    let start_index = usize::from(
+        view.first()
+            .is_some_and(|message| message.role == Role::System),
+    );
+    let tail_reserve = usize::from(view.len() >= 2); // 最新一条消息永不移出
+    let end_index = view.len().saturating_sub(1 + tail_reserve);
+    if end_index < start_index {
+        return GuardDecision::StandDown {
+            reason: GuardStandDownReason::NothingEvictable,
+        };
+    }
+    let (_, bounded_end) = snap_range_to_tool_turns(view, start_index, end_index);
+    let protected_end = protect_recent_turn_boundary(view, bounded_end, protect_recent_turns);
+
+    // 候选移出单元：完整工具轮次。视图存在工具轮次时，轮间的散消息（如
+    // 锚定任务的首条 user）不单独构成移出单元（留在视图里随区间带走与否
+    // 由区间连续性决定）；纯对话视图退化为逐条消息单元。
+    let has_tool_turns = view.iter().any(opens_tool_turn);
+    let mut units: Vec<(usize, usize)> = Vec::new(); // (轮首, 轮末)
+    let mut index = start_index;
+    while index <= protected_end {
+        if opens_tool_turn(&view[index]) {
+            match turn_tail_of(view, index) {
+                Some(tail) if tail <= protected_end => {
+                    units.push((index, tail));
+                    index = tail + 1;
+                }
+                _ => break, // 轮次越过保护边界：其后无可移单元
+            }
+        } else if has_tool_turns {
+            index += 1;
+        } else {
+            units.push((index, index));
+            index += 1;
+        }
+    }
+    let Some(&(evict_start, _)) = units.first() else {
+        return GuardDecision::StandDown {
+            reason: GuardStandDownReason::NothingEvictable,
+        };
+    };
+    // 就小不就大：取降到目标线下的最小单元前缀；全移仍超线也全移。
+    let head_tokens = estimate_view_tokens(view[..evict_start].iter());
+    let end_index = units
+        .iter()
+        .map(|&(_, tail)| tail)
+        .find(|&tail| {
+            head_tokens + estimate_view_tokens(view[tail + 1..].iter()) <= guard_target_limit
+        })
+        .unwrap_or_else(|| units.last().map_or(evict_start, |&(_, tail)| tail));
+    GuardDecision::Evict {
+        start_index: evict_start,
+        end_index,
+    }
 }
 
 pub fn apply_summary_overlays(
@@ -1136,10 +1256,10 @@ mod tests {
 
     use crate::compression::{
         ContextItem, ContextRestoration, FoldDecision, FoldDeferReason, FoldGateConfig,
-        LocalSummaryExecutor, SummaryError, SummaryExecutor, SummaryFallback, SummaryInput,
-        SummaryOverlay, TokenCounter, ToolResultOffloader, apply_summary_overlays,
-        estimate_view_tokens, fold_decision, prepare_context, snap_range_to_tool_turns,
-        view_pair_gaps,
+        GuardDecision, GuardStandDownReason, LocalSummaryExecutor, SummaryError, SummaryExecutor,
+        SummaryFallback, SummaryInput, SummaryOverlay, TokenCounter, ToolResultOffloader,
+        apply_summary_overlays, estimate_view_tokens, fold_decision, guard_decision,
+        prepare_context, snap_range_to_tool_turns, view_pair_gaps,
     };
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry, PluginRegistryError,
@@ -2129,6 +2249,115 @@ mod tests {
                 assert_eq!(end_index, 5, "fold ends at second tool turn tail");
             }
             other => panic!("expected Fold for single-user-turn tool loop, got {other:?}"),
+        }
+    }
+
+    // ---- 守护层判定（context-guard-tier tasks 1.1，测试先行）----
+
+    /// 构造「系统提示 + 首条 user + N 个完整工具轮次 + 最新消息」视图：
+    /// 每轮 assistant(带 tool_calls) + tool 结果（`tokens` 字节控制大小）。
+    fn guard_view(turns: &[String], latest: &str) -> Vec<Message> {
+        let mut view = vec![message("system prompt"), user_message("one long task")];
+        for (turn, content) in turns.iter().enumerate() {
+            view.push(assistant_with_calls(&[(
+                Box::leak(format!("g{turn}").into_boxed_str()),
+                "read_file",
+            )]));
+            view.push(Message {
+                role: Role::Tool,
+                content: content.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(format!("g{turn}")),
+            });
+        }
+        view.push(assistant_message(latest));
+        view
+    }
+
+    #[test]
+    fn guard_decision_evicts_oldest_turn_below_target_line() {
+        // 3 个大工具轮次：保护区（最近 2 轮）吞掉后两轮，只有最老 1 轮可移出。
+        let view = guard_view(
+            &["x".repeat(1_000), "y".repeat(1_000), "z".repeat(1_000)],
+            "final",
+        );
+        let total = estimate_view_tokens(view.iter());
+        let remaining_after_oldest = total - estimate_view_tokens(view[1..=3].iter());
+        let trigger = total - 10; // 超 trigger：estimated > trigger
+        let target = remaining_after_oldest + 5; // 移出最老一轮即降到目标线下
+        match guard_decision(&view, trigger, target, 2) {
+            GuardDecision::Evict {
+                start_index,
+                end_index,
+            } => {
+                assert_eq!(start_index, 2, "eviction starts at oldest tool turn head");
+                assert_eq!(end_index, 3, "eviction stops at oldest turn tail");
+                // 配对完整：区间收在完整工具轮次边界（轮首 call + 轮末 result）。
+                assert!(!view[start_index].tool_calls.is_empty());
+                assert_eq!(view[end_index].role, Role::Tool);
+            }
+            other => panic!("expected Evict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guard_decision_stands_down_below_trigger_line() {
+        let view = vec![message("s"), user_message("u"), assistant_message("a")];
+        let total = estimate_view_tokens(view.iter());
+        assert_eq!(
+            guard_decision(&view, total, total, 2),
+            GuardDecision::StandDown {
+                reason: GuardStandDownReason::BelowGuardLine
+            }
+        );
+    }
+
+    #[test]
+    fn guard_decision_stand_down_when_only_protected_turns_remain() {
+        // 只剩系统提示 + 2 个受保护轮次 + 最新消息：保护区吞掉全部候选。
+        let view = guard_view(&["x".repeat(1_000), "y".repeat(1_000)], "live");
+        assert_eq!(
+            guard_decision(&view, 10, 5, 2),
+            GuardDecision::StandDown {
+                reason: GuardStandDownReason::NothingEvictable
+            }
+        );
+    }
+
+    #[test]
+    fn guard_decision_accumulates_until_target_line() {
+        // 4 轮、保护区 1 轮：移出最老 1 轮仍在目标线上，2 轮才降下去 →
+        // 移出区间恰好累积到第 2 轮轮末，不越界多移。
+        let view = guard_view(
+            &[
+                "a".repeat(1_000),
+                "b".repeat(1_000),
+                "c".repeat(1_000),
+                "d".repeat(1_000),
+            ],
+            "live",
+        );
+        let total = estimate_view_tokens(view.iter());
+        let remaining_after_one = total - estimate_view_tokens(view[1..=3].iter());
+        let remaining_after_two = total - estimate_view_tokens(view[1..=5].iter());
+        let trigger = total - 10;
+        let target = remaining_after_one - 1; // 移 1 轮不够，必须累积到第 2 轮
+        assert!(
+            remaining_after_two < target,
+            "fixture: two turns must cross target"
+        );
+        match guard_decision(&view, trigger, target, 1) {
+            GuardDecision::Evict {
+                start_index,
+                end_index,
+            } => {
+                assert_eq!(start_index, 2);
+                assert_eq!(
+                    end_index, 5,
+                    "must stop at second turn tail, not evict more"
+                );
+            }
+            other => panic!("expected Evict, got {other:?}"),
         }
     }
 }

@@ -200,6 +200,14 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
       （RULER / LongMemEval / ContextBench）+ 无损 vs 有损对照
       （判尺 3；ADR-0007）—— 基准三件套待真实 API 凭据，标待确认
       （headless-runner 已交付 dilu run 无交互入口，评测 runner 可直驱）
+- [x] 上下文守护层：硬窗口前的确定性移出（ADR-0025，
+      2026-12-27-context-guard-tier 归档：specs/context-compression +2 MODIFIED 1；
+      摘要路优先、熔断/无执行器/闸门挂起后补位；移出粒度对齐完整工具轮次；
+      DILU_GUARD_TRIGGER_RATIO / DILU_GUARD_TARGET_RATIO 缺省 0.9/0.8 非法拒启；
+      无可移时 AgentError::ContextOverflow 显式终止不发请求，
+      TUI/headless 均展示估算与触发线；runtime 配置注入断链与错误文本
+      被吞两处缺陷评审返工后修复；guard 测试 11 过、dilu 119+7 过、
+      clippy -D warnings、strict 35/35、make check 全绿）
 
 **退出判据**：安全 P0 清单逐条核对 + OWASP Agentic Top 10 走查；
 三层效率框架第一份公开对比报告；安全模型文档发布（判尺 4）。

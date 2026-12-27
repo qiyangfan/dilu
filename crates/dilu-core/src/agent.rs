@@ -82,6 +82,12 @@ const INTERRUPTED_NOTICE: &str =
 pub enum AgentError {
     Provider,
     Session,
+    /// 守护层移出耗尽仍超线（context-guard-tier D4）：不发注定被拒收的
+    /// 请求，本轮显式终止；携带估算占用与触发线供用户自行减负。
+    ContextOverflow {
+        estimated_tokens: u32,
+        guard_trigger_limit: u32,
+    },
 }
 
 impl fmt::Display for AgentError {
@@ -89,6 +95,15 @@ impl fmt::Display for AgentError {
         match self {
             Self::Provider => formatter.write_str("provider request failed"),
             Self::Session => formatter.write_str("session could not be read or written"),
+            Self::ContextOverflow {
+                estimated_tokens,
+                guard_trigger_limit,
+            } => write!(
+                formatter,
+                "context exceeds the hard window limit even after guard eviction \
+                 (estimated {estimated_tokens} tokens, trigger line {guard_trigger_limit}); \
+                 start a new session or shorten the input"
+            ),
         }
     }
 }
@@ -148,6 +163,8 @@ pub struct AgentLoop {
     /// 经济闸门参数（auto-compression-economics D7）：决定自动压缩的
     /// 触发线、最小折叠量与保护区轮次。
     fold_gate_config: crate::compression::FoldGateConfig,
+    /// 守护层参数（context-guard-tier）：守护触发线与目标线比例。
+    guard_tier_config: crate::compression::GuardTierConfig,
     background_tasks: Option<BackgroundTaskTable>,
     interrupt_flag: Option<InterruptFlag>,
     context_control: Option<Arc<ContextControl>>,
@@ -204,6 +221,7 @@ impl AgentLoop {
             unpersisted_response: Mutex::new(None),
             context_token_limit: None,
             fold_gate_config: crate::compression::FoldGateConfig::default(),
+            guard_tier_config: crate::compression::GuardTierConfig::default(),
             background_tasks: None,
             interrupt_flag: None,
             context_control: None,
@@ -399,6 +417,13 @@ impl AgentLoop {
     /// （0.6/50000/2），调用方可经 RuntimeConfig 覆盖。
     pub fn with_fold_gate_config(mut self, config: crate::compression::FoldGateConfig) -> Self {
         self.fold_gate_config = config;
+        self
+    }
+
+    /// 守护层参数（context-guard-tier）；缺省即 spec 缺省（0.9/0.8），
+    /// 调用方可经 RuntimeConfig 覆盖。
+    pub fn with_guard_tier_config(mut self, config: crate::compression::GuardTierConfig) -> Self {
+        self.guard_tier_config = config;
         self
     }
 
@@ -796,7 +821,8 @@ impl AgentLoop {
         let effective_window_limit = (limit as f32 * self.fold_gate_config.effective_window_ratio)
             .floor()
             .max(1.0) as u32;
-        let (view, (start_index, end_index)) = match crate::compression::fold_decision(
+        let estimated = crate::compression::estimate_view_tokens(view.iter());
+        let (view, fold_range) = match crate::compression::fold_decision(
             &view,
             effective_window_limit,
             &self.fold_gate_config,
@@ -804,25 +830,73 @@ impl AgentLoop {
             FoldDecision::Fold {
                 start_index,
                 end_index,
-            } => (view, (start_index, end_index)),
+            } => (view, Some((start_index, end_index))),
             FoldDecision::Defer { reason } => {
                 // 账本记账（3.1）：挂起事件也入账（估算口径），status 可观测
                 // 「为什么没折」。内存追加，无落盘路径。
                 if let Some(control) = self.context_control.as_ref() {
                     control.record_fold_event(crate::tools::FoldLedgerEvent {
-                        estimated_tokens: crate::compression::estimate_view_tokens(view.iter()),
+                        estimated_tokens: estimated,
                         effective_window_limit,
                         folded_messages: 0,
                         folded_tokens: 0,
                         folded: false,
+                        guard: false,
                         defer_reason: Some(reason),
                     });
                 }
-                return Ok(view);
+                (view, None)
             }
         };
+        // 摘要路（D5 优先）：闸门 Fold 且执行器可用时执行；未发生则进守护路。
+        let summarized = match fold_range {
+            Some((start_index, end_index)) => self.run_summary_fold(
+                &view,
+                &view_sources,
+                start_index,
+                end_index,
+                source_ids,
+                source_messages,
+                snapshot_overlays,
+                effective_window_limit,
+                journal,
+            )?,
+            None => None,
+        };
+        if let Some(new_view) = summarized {
+            return Ok(new_view);
+        }
+        // 守护路（context-guard-tier）：只补摘要路的位——摘要未发生（Defer/
+        // 无执行器/覆盖层应用失败）且估算超守护线才到这；同轮不与摘要路竞争。
+        self.run_guard_evict(
+            &view,
+            &view_sources,
+            source_ids,
+            source_messages,
+            limit,
+            journal,
+        )
+    }
+
+    /// 摘要路：闸门候选区间执行摘要折叠（熔断器/嵌套摘要/账本记账，原逻辑
+    /// 搬移）。返回 None = 摘要未发生（无执行器或执行失败），调用方进守护路。
+    /// view 仅为签名对称保留（与 run_guard_evict 同参序），折叠坐标全部来自
+    /// view_sources 折算后的源区间。
+    #[allow(clippy::too_many_arguments)]
+    fn run_summary_fold(
+        &self,
+        _view: &[Message],
+        view_sources: &[(usize, usize)],
+        start_index: usize,
+        end_index: usize,
+        source_ids: &[String],
+        source_messages: &[Message],
+        snapshot_overlays: &[crate::compression::SummaryOverlay],
+        effective_window_limit: u32,
+        journal: &mut dyn AgentJournal,
+    ) -> Result<Option<Vec<Message>>, AgentError> {
         let Some(summary_executor) = self.registry.first_summary_executor() else {
-            return Ok(view);
+            return Ok(None);
         };
 
         // 覆盖范围来自闸门 Fold 判定（2.4）：已跳过系统提示、最新一条与
@@ -882,7 +956,7 @@ impl AgentLoop {
             prior_overlays,
         });
         let Some(overlay) = outcome.overlay else {
-            return Ok(view);
+            return Ok(None);
         };
         // 账本记账（3.1）：折叠成功事件（估算口径）。内存追加，无落盘路径。
         if let Some(control) = self.context_control.as_ref() {
@@ -894,10 +968,97 @@ impl AgentLoop {
                     source_messages[source_start_index..=source_end_index].iter(),
                 ),
                 folded: true,
+                guard: false,
                 defer_reason: None,
             });
         }
         journal.append_summary_overlay(&overlay)?;
+        let reloaded = journal.load_context()?;
+        Ok(Some(
+            apply_summary_overlays_with_projection(
+                &reloaded.message_ids,
+                &reloaded.messages,
+                &reloaded.overlays,
+            )
+            .map_err(|_| AgentError::Session)?
+            .view,
+        ))
+    }
+
+    /// 守护路（context-guard-tier 2.2）：估算超守护线时把最老完整工具轮次
+    /// 以确定性占位覆盖层移出模型视图。产出是普通 SummaryOverlay：审计留痕、
+    /// 坐标投影、配对校验、context_search / context_decompress 检索还原
+    /// 全部免费复用（design D2：落盘而非内存态）。移出耗尽仍超线 →
+    /// `AgentError::ContextOverflow` 显式终止本轮，不发注定被拒收的请求。
+    fn run_guard_evict(
+        &self,
+        view: &[Message],
+        view_sources: &[(usize, usize)],
+        source_ids: &[String],
+        source_messages: &[Message],
+        limit: u32,
+        journal: &mut dyn AgentJournal,
+    ) -> Result<Vec<Message>, AgentError> {
+        let guard_trigger_limit = (limit as f32 * self.guard_tier_config.guard_trigger_ratio)
+            .floor()
+            .max(1.0) as u32;
+        let guard_target_limit = (limit as f32 * self.guard_tier_config.guard_target_ratio)
+            .floor()
+            .max(1.0) as u32;
+        let estimated = crate::compression::estimate_view_tokens(view.iter());
+        let crate::compression::GuardDecision::Evict {
+            start_index,
+            end_index,
+        } = crate::compression::guard_decision(
+            view,
+            guard_trigger_limit,
+            guard_target_limit,
+            self.fold_gate_config.protect_recent_turns,
+        )
+        else {
+            // 移出耗尽仍超线：显式终止本轮，不发注定被拒收的请求（D4）。
+            // 触发线下已在 guard_decision 内 StandDown，不会到这分支的误报。
+            if estimated > guard_trigger_limit {
+                return Err(AgentError::ContextOverflow {
+                    estimated_tokens: estimated,
+                    guard_trigger_limit,
+                });
+            }
+            return Ok(view.to_vec());
+        };
+        // 视图坐标投影折算回源坐标（与摘要路同一折算），端点再按源吸附兜底。
+        let (source_start_index, _) = view_sources[start_index];
+        let (_, source_end_index) = view_sources[end_index];
+        let (source_start_index, source_end_index) = crate::compression::snap_range_to_tool_turns(
+            source_messages,
+            source_start_index,
+            source_end_index,
+        );
+        let source_start_id = source_ids[source_start_index].clone();
+        let source_end_id = source_ids[source_end_index].clone();
+        // 确定性占位说明：列移出范围与找回方式（spec：占位文本指明检索还原）。
+        let placeholder = format!(
+            "[Context guard] Oldest tool turns ({}, {}) were evicted from this view to stay under the context window. Their full text remains in the session record: use context_search to retrieve the original content and context_decompress to restore it into the view.",
+            source_start_id, source_end_id
+        );
+        let overlay =
+            crate::compression::SummaryOverlay::new(source_start_id, source_end_id, placeholder)
+                .map_err(|_| AgentError::Session)?;
+        journal.append_summary_overlay(&overlay)?;
+        // 账本记守护事件（spec：status 输出可区分于摘要折叠）。
+        if let Some(control) = self.context_control.as_ref() {
+            control.record_fold_event(crate::tools::FoldLedgerEvent {
+                estimated_tokens: estimated,
+                effective_window_limit: guard_trigger_limit,
+                folded_messages: source_end_index - source_start_index + 1,
+                folded_tokens: crate::compression::estimate_view_tokens(
+                    source_messages[source_start_index..=source_end_index].iter(),
+                ),
+                folded: true,
+                guard: true,
+                defer_reason: None,
+            });
+        }
         let reloaded = journal.load_context()?;
         apply_summary_overlays_with_projection(
             &reloaded.message_ids,
@@ -971,6 +1132,8 @@ impl AgentLoop {
         // 经济闸门参数随链继承（auto-compression-economics D7）：子代理
         // 与父会话同口径。
         let builder = builder.with_fold_gate_config_param(self.fold_gate_config.clone());
+        // 守护层参数随链继承（context-guard-tier）：子代理与父会话同口径。
+        let builder = builder.with_guard_tier_config_param(self.guard_tier_config.clone());
         // 熔断器共享槽穿线（评审 A2）：context_compress 工具路与自动压缩路
         // 共用同一 SummaryFallback（跨轮失败计数 + 熔断）。
         let builder = builder.with_summary_fallback_opt(Some(self.summary_fallback_slot()));
@@ -2322,8 +2485,17 @@ mod tests {
         // 前 3 轮各调一次失败执行器（计数 3 → 熔断）；第 4 轮熔断生效，
         // 不再调用（旧实现这里会是 4）。
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        // 四轮原文全部保留，覆盖层一条没写（摘要全失败）。
-        assert_eq!(journal.load_context()?.overlays.len(), 0);
+        // 熔断后摘要不再写覆盖层；视图超守护线由守护层接管移出（D6 三态），
+        // 占位覆盖层落盘，原文一条不删（Article 4）：2 条种子 + 4 轮×2 条。
+        assert_eq!(journal.load_messages()?.len(), 10);
+        assert!(
+            journal
+                .load_context()?
+                .overlays
+                .iter()
+                .all(|overlay| overlay.summary.contains("context_search")),
+            "only guard placeholders, no summary overlays"
+        );
         Ok(())
     }
 
@@ -2407,9 +2579,32 @@ mod tests {
             .lock()
             .map_err(|_| std::io::Error::other("request lock poisoned"))?;
         let sent = &captured[0].messages;
-        // 摘要失败时原视图照发，不阻塞对话。
-        assert!(sent.iter().any(|message| message.content == "x".repeat(64)));
-        assert_eq!(journal.load_context()?.overlays.len(), 0);
+        // 摘要失败不再原样照发（D6 三态）：守护移出超线的老消息，视图
+        // 换成占位，回合照常应答；原文仍在会话记录，未删（Article 4）。
+        assert!(
+            !sent.iter().any(|message| message.content == "x".repeat(64)),
+            "evicted content must leave the view"
+        );
+        assert!(
+            sent.iter()
+                .any(|message| message.content.contains("context_search")),
+            "sent view must contain the guard placeholder"
+        );
+        assert!(
+            journal
+                .load_messages()?
+                .iter()
+                .any(|message| message.content == "x".repeat(64)),
+            "raw session record must keep the original"
+        );
+        assert!(
+            journal
+                .load_context()?
+                .overlays
+                .iter()
+                .all(|overlay| overlay.summary.contains("context_search")),
+            "only guard placeholders, no summary overlays"
+        );
         Ok(())
     }
 
@@ -3758,6 +3953,310 @@ mod tests {
             .lock()
             .map_err(|_| std::io::Error::other("touches poisoned"))?;
         assert!(rows.is_empty(), "failed calls must not record touches");
+        Ok(())
+    }
+
+    // ---- 守护层集成（context-guard-tier 2.1）----
+
+    /// 闸门挂起且估算超守护线 → 守护占位覆盖层落盘、视图缩短、原文可检索。
+    #[test]
+    fn guard_tier_evicts_when_gate_suspends_and_view_exceeds_trigger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "answered under guard".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        // 注册可用执行器：守护触发不是「无执行器」歧义路径，而是闸门挂起（D5）。
+        registry.register(SummarizingExecutor)?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(1000)
+        // 折叠量门槛远超视图：摘要路必挂起（FoldVolumeTooSmall），
+        // 守护层接管（D5：摘要路优先，守护路只补位）。
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 0.6,
+            min_fold_tokens: 100_000,
+            protect_recent_turns: 0,
+        });
+        let mut journal = MemoryJournal::default();
+        for index in 0..12 {
+            journal.append_message(&Message {
+                role: if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: "x".repeat(2_000),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            })?;
+        }
+
+        let answer = agent.respond("continue".to_owned(), &mut journal)?;
+        assert_eq!(answer, "answered under guard");
+
+        // 占位覆盖层落盘（普通覆盖层语义），原文保留在会话记录中。
+        let overlays = journal.load_context()?.overlays;
+        assert_eq!(overlays.len(), 1, "guard eviction must persist one overlay");
+        assert!(overlays[0].summary.contains("context_search"));
+        assert!(overlays[0].summary.contains("context_decompress"));
+
+        // 视图缩短：最老内容被占位替换；原文与最新提问仍可达。
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        let sent = &captured[0].messages;
+        assert!(
+            !sent
+                .iter()
+                .any(|message| message.content == "x".repeat(2_000))
+        );
+        assert!(
+            sent.iter()
+                .any(|message| message.content.contains("context_search")),
+            "sent view must contain the guard placeholder"
+        );
+        assert!(sent.iter().any(|message| message.content == "continue"));
+        // 会话原始记录一条不少（Article 4：守护只写覆盖层，不删原文）。
+        // 12 条种子 + user 提问 + assistant 回复；journal 非空不追加系统提示。
+        assert_eq!(journal.load_messages()?.len(), 14);
+        Ok(())
+    }
+
+    /// 熔断开且超守护线 → 守护层接管（D6：熔断语义三态修订）。
+    /// 大提示词让每轮视图都超窗口：第 2-4 轮各调一次失败执行器（计数 3 →
+    /// 熔断），第 5 轮熔断生效、摘要不再被调，视图超守护线由守护移出。
+    #[test]
+    fn guard_tier_takes_over_when_summary_circuit_opens() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![
+                ModelResponse {
+                    text: "round 1".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 2".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 3".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 4".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "round 5 under guard".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        registry.register(CountingFailingExecutor {
+            calls: Arc::clone(&calls),
+        })?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(400)
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
+        let mut journal = MemoryJournal::default();
+        let big_prompt = "x".repeat(2_000);
+
+        // 第 1 轮：视图 = 系统 + 提示，不足 3 条消息不触发压缩。
+        assert_eq!(agent.respond(big_prompt.clone(), &mut journal)?, "round 1");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // 第 2-4 轮：视图超窗口 → 每轮调一次失败执行器；守护移出防超窗。
+        assert_eq!(agent.respond(big_prompt.clone(), &mut journal)?, "round 2");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.respond(big_prompt.clone(), &mut journal)?, "round 3");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(agent.respond(big_prompt.clone(), &mut journal)?, "round 4");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "circuit opens after 3 tries"
+        );
+        // 第 5 轮：熔断生效不再调执行器；视图超守护线 → 守护接管，回合不失败。
+        let answer = agent.respond(big_prompt.clone(), &mut journal)?;
+        assert_eq!(answer, "round 5 under guard");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "circuit stays open");
+
+        let overlays = journal.load_context()?.overlays;
+        assert!(
+            !overlays.is_empty(),
+            "guard takeover must persist eviction overlays"
+        );
+        assert!(
+            overlays
+                .iter()
+                .any(|overlay| overlay.summary.contains("context_search")),
+            "eviction placeholder must direct retrieval"
+        );
+        Ok(())
+    }
+
+    /// 无可移内容仍超线 → 类型化错误终止本轮，provider 请求不发出。
+    #[test]
+    fn guard_tier_fails_explicitly_when_eviction_is_exhausted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "never reached".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(SummarizingExecutor)?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(500)
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 0.6,
+            min_fold_tokens: 100_000,
+            protect_recent_turns: 100,
+        });
+        let mut journal = MemoryJournal::default();
+        // 工具轮次形态（assistant 带 tool_calls + tool 结果）：保护区把全部
+        // 已完结轮次划入保护，可移单元为空 → NothingEvictable → 显式报错。
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "anchor task".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        for turn in 0..3 {
+            journal.append_message(&Message {
+                role: Role::Assistant,
+                content: "x".repeat(2_000),
+                tool_calls: vec![tool_call(&format!("t{turn}"), "read_file")],
+                tool_call_id: None,
+            })?;
+            journal.append_message(&Message {
+                role: Role::Tool,
+                content: "x".repeat(2_000),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(format!("t{turn}")),
+            })?;
+        }
+
+        let result = agent.respond("continue".to_owned(), &mut journal);
+        let Err(error) = result else {
+            panic!("oversized un-evictable view must fail the turn")
+        };
+        let crate::agent::AgentError::ContextOverflow {
+            estimated_tokens,
+            guard_trigger_limit,
+        } = &error
+        else {
+            panic!("expected ContextOverflow, got {error:?}")
+        };
+        assert!(*estimated_tokens > *guard_trigger_limit);
+        // provider 请求不发出。
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert!(captured.is_empty());
+        Ok(())
+    }
+
+    /// 未配置 context_token_limit → 守护层不运行，视图原样发送。
+    #[test]
+    fn guard_tier_is_inert_without_a_configured_token_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "answered raw".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(SummarizingExecutor)?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        );
+        let mut journal = MemoryJournal::default();
+        for index in 0..12 {
+            journal.append_message(&Message {
+                role: if index % 2 == 0 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: "x".repeat(64),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            })?;
+        }
+
+        let answer = agent.respond("continue".to_owned(), &mut journal)?;
+        assert_eq!(answer, "answered raw");
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        let sent = &captured[0].messages;
+        assert!(sent.iter().any(|message| message.content == "x".repeat(64)));
+        assert_eq!(journal.load_context()?.overlays.len(), 0);
         Ok(())
     }
 }

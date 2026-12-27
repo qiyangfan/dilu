@@ -9,6 +9,7 @@ use cap_std::fs::Dir;
 
 use dilu_core::agent::{AgentError, AgentJournal, InterruptFlag};
 use dilu_core::compression::FoldGateConfig;
+use dilu_core::compression::GuardTierConfig;
 use dilu_core::compression::apply_summary_overlays;
 use dilu_core::plugins::PluginRegistry;
 use dilu_core::tools::{ApplicationAuthorizer, ContextControl};
@@ -130,6 +131,8 @@ pub struct RuntimeBackend {
     context_token_limit: Option<u32>,
     /// 压缩经济闸门参数（config 解析 DILU_COMPRESSION_*，缺省 0.6/50000/2）。
     compression_gate: FoldGateConfig,
+    /// 守护层参数（config 解析 DILU_GUARD_*，缺省 0.9/0.8；context-guard-tier）。
+    guard_tier: GuardTierConfig,
     /// code mode 开关（config 决定注册与视图，runtime 只透传）。
     code_mode_enabled: bool,
     background_tasks: dilu_core::tools::BackgroundTaskTable,
@@ -422,6 +425,7 @@ impl RuntimeBackend {
                 model: config.model().to_owned(),
                 context_token_limit: config.context_token_limit(),
                 compression_gate: config.compression_gate(),
+                guard_tier: config.guard_tier(),
                 code_mode_enabled: config.code_mode_enabled(),
                 background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
                 syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
@@ -788,6 +792,7 @@ impl RuntimeBackend {
             None => agent,
         }
         .with_fold_gate_config(self.compression_gate.clone())
+        .with_guard_tier_config(self.guard_tier.clone())
         .with_background_tasks(self.background_tasks.clone())
         .with_interrupt_flag(interrupt)
         .with_syntax_validator(self.syntax_validator.clone())
@@ -906,7 +911,12 @@ impl RuntimeBackend {
                 audit.as_ref(),
             );
         }
-        result.map_err(|_| BackendError::Failed)
+        // 守护超限（context-guard-tier D4）：类型化错误透传用户可见英文文本；
+        // 其余错误保持旧口径，不区分 Provider/内部失败。
+        result.map_err(|error| match error {
+            AgentError::ContextOverflow { .. } => BackendError::ContextOverflow(error.to_string()),
+            _ => BackendError::Failed,
+        })
     }
 }
 #[derive(Debug)]
@@ -1053,6 +1063,7 @@ mod tests {
             model: "mock-model".to_owned(),
             context_token_limit: None,
             compression_gate: dilu_core::compression::FoldGateConfig::default(),
+            guard_tier: dilu_core::compression::GuardTierConfig::default(),
             code_mode_enabled: false,
             background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
             syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),

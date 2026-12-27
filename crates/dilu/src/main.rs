@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use dilu::config::RuntimeConfig;
 use dilu::runtime::RuntimeBackend;
-use dilu::tui::run_tui;
+use dilu::tui::{BackendError, run_tui};
 
 /// 环境变量快照（C18 单源）：main/run/tool-docs 三处入口共用同一收集
 /// 规则——仅收 UTF-8 可无损转换的键值（OsString 非法字节直接丢弃）。
@@ -256,6 +256,10 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                 println!("{answer}");
                 Ok(())
             }
+            Err(BackendError::ContextOverflow(text)) => {
+                eprintln!("dilu run: {text}");
+                std::process::exit(1);
+            }
             Err(_) => {
                 eprintln!("dilu run: agent run failed");
                 std::process::exit(1);
@@ -275,6 +279,16 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                         "response": answer,
                     }));
                     Ok(())
+                }
+                Err(BackendError::ContextOverflow(text)) => {
+                    // run.failed 不复制 provider/工具错误原文（D3）；守护超限是
+                    // 用户输入自身问题，文本照 design D4 展示；诊断走 stderr。
+                    write_jsonl_line(&serde_json::json!({
+                        "schema_version": 1,
+                        "type": "run.failed",
+                    }));
+                    eprintln!("dilu run: {text}");
+                    std::process::exit(1);
                 }
                 Err(_) => {
                     // run.failed 不复制 provider/工具错误原文（D3）；诊断走 stderr。

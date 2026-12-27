@@ -224,6 +224,8 @@ pub struct ToolContext {
     context_token_limit: Option<u32>,
     /// 经济闸门参数（auto-compression-economics D7）：子代理同口径。
     fold_gate_config: crate::compression::FoldGateConfig,
+    /// 守护层参数（context-guard-tier）：子代理同口径。
+    guard_tier_config: crate::compression::GuardTierConfig,
     /// 回退摘要熔断器共享槽（评审 A2）：与 AgentLoop 自动压缩路共用同一
     /// SummaryFallback；None = 工具路首次压缩时自建（行为同前，无共享计数）。
     summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
@@ -254,6 +256,7 @@ impl ToolContext {
             project_instructions: None,
             context_token_limit: None,
             fold_gate_config: crate::compression::FoldGateConfig::default(),
+            guard_tier_config: crate::compression::GuardTierConfig::default(),
             summary_fallback: None,
             file_touch_capture: false,
         }
@@ -394,6 +397,8 @@ pub struct ToolContextBuilder {
     /// 经济闸门参数（auto-compression-economics D7）：delegate 组装子代理
     /// 时同面注入。
     fold_gate_config: crate::compression::FoldGateConfig,
+    /// 守护层参数（context-guard-tier）：delegate 组装子代理时同面注入。
+    guard_tier_config: crate::compression::GuardTierConfig,
     /// 回退摘要熔断器共享槽（评审 A2）。
     summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
     file_touch_capture: bool,
@@ -425,6 +430,7 @@ impl ToolContextBuilder {
             task_budget: self.task_budget,
             context_token_limit: self.context_token_limit,
             fold_gate_config: self.fold_gate_config,
+            guard_tier_config: self.guard_tier_config,
             project_instructions: self.project_instructions,
             summary_fallback: self.summary_fallback,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -864,6 +870,15 @@ impl ToolContextBuilder {
         config: crate::compression::FoldGateConfig,
     ) -> Self {
         self.fold_gate_config = config;
+        self
+    }
+
+    /// 守护层参数注入（context-guard-tier）。
+    pub fn with_guard_tier_config_param(
+        mut self,
+        config: crate::compression::GuardTierConfig,
+    ) -> Self {
+        self.guard_tier_config = config;
         self
     }
 

@@ -49,6 +49,9 @@ pub struct FoldLedgerEvent {
     pub(crate) folded_tokens: u32,
     /// 是否执行了折叠（false = 闸门挂起）。
     pub(crate) folded: bool,
+    /// 守护移出事件（context-guard-tier 3.3）：status 摘要单列，与摘要
+    /// 折叠可区分。guard=true 时 folded 必为 true（移出即生效）。
+    pub(crate) guard: bool,
     /// 挂起原因；folded=true 时为 None。
     pub(crate) defer_reason: Option<crate::compression::FoldDeferReason>,
 }
@@ -68,8 +71,13 @@ impl FoldLedger {
 
     fn summary_json(&self) -> Value {
         let total = self.events.len();
-        let folds = self.events.iter().filter(|event| event.folded).count();
-        let defers = total - folds;
+        let guards = self.events.iter().filter(|event| event.guard).count();
+        let folds = self
+            .events
+            .iter()
+            .filter(|event| event.folded && !event.guard)
+            .count();
+        let defers = total - folds - guards;
         let folded_messages: usize = self
             .events
             .iter()
@@ -80,6 +88,12 @@ impl FoldLedger {
             .events
             .iter()
             .filter(|event| event.folded)
+            .map(|event| event.folded_tokens)
+            .sum();
+        let guard_tokens: u32 = self
+            .events
+            .iter()
+            .filter(|event| event.guard)
             .map(|event| event.folded_tokens)
             .sum();
         let mut defer_counts = BTreeMap::new();
@@ -95,6 +109,8 @@ impl FoldLedger {
         json!({
             "events": total,
             "folds": folds,
+            "guard_evictions": guards,
+            "guard_tokens_estimated": guard_tokens,
             "defers": defers,
             "folded_messages": folded_messages,
             "folded_tokens_estimated": folded_tokens,
@@ -1266,6 +1282,42 @@ mod tests {
     // ---- 折叠账本（auto-compression-economics 3.1）----
 
     #[test]
+    fn status_ledger_distinguishes_guard_evictions_from_summary_folds() -> Result<(), ToolError> {
+        let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
+        let (_workspace, context) = context_with(&control)?;
+
+        // 一条摘要折叠 + 一条守护移出（context-guard-tier 3.3）：folds 只算
+        // 摘要，守护单列 guard_evictions，两者互不混入。
+        control.record_fold_event(crate::tools::FoldLedgerEvent {
+            estimated_tokens: 70_000,
+            effective_window_limit: 60_000,
+            folded_messages: 2,
+            folded_tokens: 55_000,
+            folded: true,
+            guard: false,
+            defer_reason: None,
+        });
+        control.record_fold_event(crate::tools::FoldLedgerEvent {
+            estimated_tokens: 58_000,
+            effective_window_limit: 54_000,
+            folded_messages: 4,
+            folded_tokens: 12_000,
+            folded: true,
+            guard: true,
+            defer_reason: None,
+        });
+
+        let status = ContextStatusTool.execute(&json!({}), &context)?;
+        let ledger = &status["fold_ledger"];
+        assert_eq!(ledger["events"], json!(2));
+        assert_eq!(ledger["folds"], json!(1));
+        assert_eq!(ledger["guard_evictions"], json!(1));
+        assert_eq!(ledger["guard_tokens_estimated"], json!(12_000));
+        assert_eq!(ledger["defers"], json!(0));
+        Ok(())
+    }
+
+    #[test]
     fn status_includes_fold_ledger_with_fold_and_defer_counts() -> Result<(), ToolError> {
         let control = Arc::new(control_with_messages(Some(Arc::new(StubExecutor))));
         let (_workspace, context) = context_with(&control)?;
@@ -1276,6 +1328,7 @@ mod tests {
             folded_messages: 2,
             folded_tokens: 55_000,
             folded: true,
+            guard: false,
             defer_reason: None,
         });
         control.record_fold_event(crate::tools::FoldLedgerEvent {
@@ -1284,6 +1337,7 @@ mod tests {
             folded_messages: 0,
             folded_tokens: 0,
             folded: false,
+            guard: false,
             defer_reason: Some(crate::compression::FoldDeferReason::FoldVolumeTooSmall),
         });
         control.record_fold_event(crate::tools::FoldLedgerEvent {
@@ -1292,6 +1346,7 @@ mod tests {
             folded_messages: 0,
             folded_tokens: 0,
             folded: false,
+            guard: false,
             defer_reason: Some(crate::compression::FoldDeferReason::BelowEffectiveWindow),
         });
 
@@ -1328,6 +1383,7 @@ mod tests {
                 folded_messages: 1,
                 folded_tokens: 1_000,
                 folded: true,
+                guard: false,
                 defer_reason: None,
             });
             let status = ContextStatusTool.execute(&json!({}), &context)?;

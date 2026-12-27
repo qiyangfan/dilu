@@ -20,10 +20,13 @@ use dilu_core::agent::InterruptFlag;
 
 use crate::runtime::SESSION_ERROR_TEXT;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendError {
     Unavailable,
     Failed,
+    /// 守护层移出耗尽仍超线（context-guard-tier D4）：携带用户可见的
+    /// 英文说明（估算占用、触发线与建议），TUI 原样展示。
+    ContextOverflow(String),
 }
 
 pub trait ConversationBackend: Send + 'static {
@@ -726,9 +729,10 @@ impl AppState {
                     }
                 }
                 let message = match error {
-                    BackendError::Unavailable => "Backend unavailable.",
-                    BackendError::Failed if session_error => SESSION_ERROR_TEXT,
-                    BackendError::Failed => "Request failed.",
+                    BackendError::Unavailable => "Backend unavailable.".to_owned(),
+                    BackendError::Failed if session_error => SESSION_ERROR_TEXT.to_owned(),
+                    BackendError::Failed => "Request failed.".to_owned(),
+                    BackendError::ContextOverflow(text) => text,
                 };
                 self.messages.push(UiMessage {
                     role: MessageRole::Error,
@@ -1330,6 +1334,24 @@ mod tests {
         assert!(!app.busy);
         assert_eq!(app.messages[3].role, MessageRole::Error);
         assert_eq!(app.messages[3].content, "Request failed.");
+    }
+
+    #[test]
+    fn context_overflow_error_is_shown_verbatim() {
+        let mut app = app_with_input("huge");
+        app.submit();
+        let text = "Context exceeds the hard window limit even after guard eviction \
+                    (estimated 123456 tokens, trigger line 90000); start a new session \
+                    or shorten the input."
+            .to_owned();
+        app.finish(
+            Err(BackendError::ContextOverflow(text.clone())),
+            false,
+            None,
+        );
+        assert!(!app.busy);
+        assert_eq!(app.messages[1].role, MessageRole::Error);
+        assert_eq!(app.messages[1].content, text);
     }
 
     #[test]
