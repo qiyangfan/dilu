@@ -12,7 +12,7 @@
 | 1 | 格式 | `make fmt`（cargo fmt --all --check） | 本地 + CI | ✅ 已验红（2026-12-22，坏格式注入 exit 1） |
 | 2 | 静态检查 | `make lint`（clippy -D warnings；unwrap/expect deny） | 本地 + CI | ✅ 已验红（2026-12-22，unwrap 注入出 2 个 error） |
 | 3 | 测试 | `make test`（cargo test --workspace --locked） | 本地 + CI | ✅ 已验红（2026-12-22，断言反转 1 failed，还原后绿） |
-| 4 | 供应链 | `make deny`（cargo-deny：许可证白名单 + RustSec + 来源） | 本地 + CI | ✅ 已验红 + 绿（2026-12-22：ureq 3.5.2 的 CDLA 根证书许可被拒；改用白名单内的 ureq 2.12.1 后通过；再加入 cap-std 4.0.3、sha2 0.11.3、ratatui 0.30.2 与 crossterm 0.29.0 后 `cargo deny check` 仍通过；MIT 已在许可白名单中。存在重复依赖及未用许可项警告） |
+| 4 | 供应链 | `make deny`（cargo-deny：许可证白名单 + RustSec + 来源） | 本地 + CI | ✅ 已验红 + 绿（2026-12-22：ureq 3.5.2 的 CDLA 根证书许可被拒；改用白名单内的 ureq 2.12.1 后通过；再加入 cap-std 4.0.3、sha2 0.11.3、ratatui 0.30.2 与 crossterm 0.29.0 后 `cargo deny check` 仍通过；MIT 已在许可白名单中。2026-12-28：4 组上游重复版本在 deny.toml 精确豁免，4 个未命中许可证项已移除，`cargo deny check` 无警告） |
 | 5 | 密钥泄露 | `make secrets`（gitleaks 扫工作区）/ security.yml 扫全历史 | 本地 + CI | ✅ 已验红（2026-12-22，随机令牌注入 exit 1，清理后绿） |
 | 6 | 文档死链 | `make doclink`（scripts/linkcheck.py） | 本地 + CI | ✅ 已验红（2026-12-22，注入死链 exit 1；顺带抓到真死链一处） |
 | 7 | 规格校验 | `make spec-check`（openspec validate --all --strict） | 本地 + CI | 绿已验（空仓 exit 0）；⬜ 红待首个含缺陷 change |
