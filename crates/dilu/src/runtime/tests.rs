@@ -2549,6 +2549,39 @@ fn turn_with_file_touches_writes_anchor_and_snapshot() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[test]
+fn file_touch_anchor_is_saved_when_the_following_provider_call_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let file = directory.0.join("a.txt");
+    std::fs::write(&file, "before")?;
+    let mut backend = rollback_backend(
+        &directory,
+        VecDeque::from(vec![scripted_tool_response(
+            "edit-call",
+            "write_file",
+            json!({"path": "a.txt", "content": "after"}),
+        )]),
+    )?;
+
+    assert!(backend.respond("change a.txt".to_owned()).is_err());
+    assert_eq!(std::fs::read_to_string(file)?, "after");
+    let anchor = backend
+        .journal
+        .snapshot_records()
+        .iter()
+        .find(|record| record.kind == FILE_ANCHOR_KIND)
+        .ok_or_else(|| std::io::Error::other("file touch anchor was not persisted"))?;
+    let snapshot = directory
+        .0
+        .join(".dilu")
+        .join("rollback")
+        .join(&anchor.id)
+        .join("touch-0.bin");
+    assert_eq!(std::fs::read_to_string(snapshot)?, "before");
+    Ok(())
+}
+
 /// 测试拦截器：工具执行放行（回滚确认问答不经拦截器，走网关直问）。
 /// Ask 强制门（2.1 拒绝路径）：拦截器放行，Ask 全交网关——headless
 /// 无网关时验证 fail closed。

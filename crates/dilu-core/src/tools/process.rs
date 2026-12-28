@@ -47,6 +47,31 @@ impl NativePlugin for BashTool {
 }
 
 impl Tool for BashTool {
+    fn execute_for_code_mode(
+        &self,
+        input: &serde_json::Value,
+        context: &ToolContext,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, ToolError> {
+        let remaining_seconds = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .min(600);
+        if remaining_seconds == 0 {
+            return Err(ToolError::new(ToolErrorKind::CommandTimeout));
+        }
+        let requested_seconds = match input.get("timeout_seconds") {
+            None => DEFAULT_FOREGROUND_TIMEOUT_SECONDS,
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| (1..=600).contains(seconds))
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
+        };
+        let mut bounded_input = input.clone();
+        bounded_input["timeout_seconds"] = json!(requested_seconds.min(remaining_seconds).max(1));
+        self.execute(&bounded_input, context)
+    }
+
     fn name(&self) -> &'static str {
         "bash"
     }
@@ -138,39 +163,42 @@ impl Tool for BashTool {
                     .spawn()
                     .map_err(|_| ToolError::new(ToolErrorKind::CommandUnavailable))?,
             };
+            let (stdout, stderr) =
+                super::background::start_output_readers(&mut child)?;
             let started = Instant::now();
             loop {
                 if let Some(status) = child
                     .try_wait()
                     .map_err(|_| ToolError::new(ToolErrorKind::Io))?
                 {
-                    let mut stdout = Vec::new();
-                    let mut stderr = Vec::new();
-                    if let Some(mut pipe) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = pipe.read_to_end(&mut stdout);
-                    }
-                    if let Some(mut pipe) = child.stderr.take() {
-                        use std::io::Read;
-                        let _ = pipe.read_to_end(&mut stderr);
-                    }
+                    stdout.wait_finished(Duration::from_millis(100));
+                    stderr.wait_finished(Duration::from_millis(100));
                     return Ok(json!({
                         "exit_code": status.code(),
-                        "stdout": String::from_utf8_lossy(&stdout),
-                        "stderr": String::from_utf8_lossy(&stderr)
+                        "stdout": String::from_utf8_lossy(&super::background::BackgroundTaskTable::output_snapshot(&stdout)),
+                        "stderr": String::from_utf8_lossy(&super::background::BackgroundTaskTable::output_snapshot(&stderr))
                     }));
                 }
                 if started.elapsed() >= Duration::from_secs(timeout_seconds) {
                     return match context.background_tasks() {
                         Some(table) => {
-                            let task_id = table.insert(command_text.to_owned(), child)?;
+                            let task_id = table.insert_with_output(
+                                command_text.to_owned(),
+                                child,
+                                stdout,
+                                stderr,
+                            )?;
                             Ok(json!({
                                 "backgrounded": true,
                                 "task_id": task_id,
                                 "timeout_seconds": timeout_seconds
                             }))
                         }
-                        None => Err(ToolError::new(ToolErrorKind::CommandTimeout)),
+                        None => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            Err(ToolError::new(ToolErrorKind::CommandTimeout))
+                        }
                     };
                 }
                 std::thread::sleep(POLL_INTERVAL);

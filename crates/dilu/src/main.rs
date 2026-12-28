@@ -182,22 +182,32 @@ pub(crate) fn read_prompt(options: &RunOptions) -> Result<String, String> {
 
 /// JSONL 事件输出缝（headless-runner D3/3.3）：把 lifecycle 摘要包装成
 /// `{"schema_version":1,"type":"lifecycle","event":...}` 写 stdout。
-struct JsonlEventForwarder;
+struct JsonlEventForwarder {
+    output_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl dilu_core::events::EventSubscriber for JsonlEventForwarder {
     fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
-        write_jsonl_line(&serde_json::json!({
+        let result = write_jsonl_line(&serde_json::json!({
             "schema_version": 1,
             "type": "lifecycle",
             "event": event.to_json(),
         }));
+        if result.is_err() {
+            self.output_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
-fn write_jsonl_line(value: &serde_json::Value) {
-    let mut stdout = std::io::stdout();
-    let _ = writeln!(stdout, "{value}");
-    let _ = stdout.flush();
+fn write_jsonl_line(value: &serde_json::Value) -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    write_jsonl_line_to(&mut stdout.lock(), value)
+}
+
+fn write_jsonl_line_to(writer: &mut impl Write, value: &serde_json::Value) -> std::io::Result<()> {
+    writeln!(writer, "{value}")?;
+    writer.flush()
 }
 
 /// `dilu run`：单次运行入口（headless-runner 2.1–3.3）。与 TUI 完全同一装配
@@ -269,15 +279,22 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
             write_jsonl_line(&serde_json::json!({
                 "schema_version": 1,
                 "type": "run.started",
+            }))?;
+            let output_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            backend = backend.with_headless_event_sink(std::sync::Arc::new(JsonlEventForwarder {
+                output_failed: std::sync::Arc::clone(&output_failed),
             }));
-            backend = backend.with_headless_event_sink(std::sync::Arc::new(JsonlEventForwarder));
-            match backend.respond_headless(prompt) {
+            let result = backend.respond_headless(prompt);
+            if output_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("failed to write JSONL event stream").into());
+            }
+            match result {
                 Ok(answer) => {
                     write_jsonl_line(&serde_json::json!({
                         "schema_version": 1,
                         "type": "run.completed",
                         "response": answer,
-                    }));
+                    }))?;
                     Ok(())
                 }
                 Err(BackendError::ContextOverflow(text)) => {
@@ -286,7 +303,7 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                     write_jsonl_line(&serde_json::json!({
                         "schema_version": 1,
                         "type": "run.failed",
-                    }));
+                    }))?;
                     eprintln!("dilu run: {text}");
                     std::process::exit(1);
                 }
@@ -295,7 +312,7 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
                     write_jsonl_line(&serde_json::json!({
                         "schema_version": 1,
                         "type": "run.failed",
-                    }));
+                    }))?;
                     eprintln!("dilu run: agent run failed");
                     std::process::exit(1);
                 }
@@ -360,6 +377,33 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed output",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed output",
+            ))
+        }
+    }
+
+    #[test]
+    fn jsonl_writer_propagates_closed_output() {
+        let result = write_jsonl_line_to(&mut FailingWriter, &serde_json::json!({"type": "test"}));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe
+        ));
     }
 
     /// 位置参数与开关混排、格式解析（headless-runner 1.1）。

@@ -4,15 +4,16 @@ use std::thread::{self, JoinHandle};
 
 pub fn serve_once(
     status: &'static str,
-    body: &'static str,
+    body: impl Into<String>,
 ) -> io::Result<(String, JoinHandle<io::Result<String>>)> {
+    let body = body.into();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let worker = thread::spawn(move || {
         let (stream, _) = listener.accept()?;
         let mut reader = BufReader::new(stream);
         let request = read_request(&mut reader)?;
-        write_response(&mut reader, status, body)?;
+        write_response(&mut reader, status, &body)?;
         Ok(request)
     });
 

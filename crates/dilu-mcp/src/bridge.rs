@@ -5,7 +5,8 @@
 //! （`McpError` Display 已保证）。`is_error=true` 的结果映射为 `Ok(json)`
 //! 带错误标记，不抛错（spec：结果原样投影）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -15,13 +16,17 @@ use dilu_core::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 use crate::{McpConnection, McpError, McpErrorKind, McpServerConfig};
 
+const MAX_INTERNED_TOOL_IDS: usize = 4096;
+const MAX_TOOL_ID_BYTES: usize = 512;
+static TOOL_IDS: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+
 #[derive(Debug, Clone)]
 /// 一个 MCP 服务器工具的原生投影；同一服务器的多个桥共享一条连接。
 pub struct McpBridge {
     connection: Arc<McpConnection>,
     descriptor: PluginDescriptor,
-    /// 泄漏静态化：descriptor.id 是 `&'static str`，工具名来自服务器且桥注册后
-    /// 不可改名，生命周期等同进程。数量受服务器工具数上限约束。
+    /// `Tool::name` 与 `PluginDescriptor::id` 要求静态字符串，因此工具 id
+    /// 由进程内有上限的 interner 持有；同名桥复用同一份字符串。
     definition: ToolDefinition,
     server: String,
     tool: String,
@@ -44,7 +49,7 @@ impl McpBridge {
             if tool.name.contains('.') {
                 continue;
             }
-            let id = leak_tool_id(&config.name, &tool.name);
+            let id = intern_tool_id(&config.name, &tool.name)?;
             bridges.push(Self {
                 connection: Arc::clone(&connection),
                 descriptor: PluginDescriptor {
@@ -64,9 +69,24 @@ impl McpBridge {
     }
 }
 
-fn leak_tool_id(server: &str, tool: &str) -> &'static str {
+fn intern_tool_id(server: &str, tool: &str) -> Result<&'static str, ToolError> {
     let id = format!("{}{}.{}", crate::MCP_TOOL_PREFIX, server, tool);
-    Box::leak(id.into_boxed_str())
+    if id.len() > MAX_TOOL_ID_BYTES {
+        return Err(ToolError::new(ToolErrorKind::McpUnavailable));
+    }
+    let ids = TOOL_IDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut ids = ids
+        .lock()
+        .map_err(|_| ToolError::new(ToolErrorKind::McpUnavailable))?;
+    if let Some(existing) = ids.get(&id) {
+        return Ok(*existing);
+    }
+    if ids.len() >= MAX_INTERNED_TOOL_IDS {
+        return Err(ToolError::new(ToolErrorKind::McpUnavailable));
+    }
+    let leaked: &'static str = Box::leak(id.clone().into_boxed_str());
+    ids.insert(id, leaked);
+    Ok(leaked)
 }
 
 /// McpError → ToolError 投影；McpError Display 只含类别与服务器名，无参数泄漏。
@@ -189,6 +209,13 @@ mod tests {
 
         let fail = find(&bridges, "mcp.echo.fail_echo");
         assert_eq!(fail.definition().input_schema["type"], "object");
+    }
+
+    #[test]
+    fn interner_reuses_the_same_static_id_for_repeated_bridges() {
+        let first = super::intern_tool_id("interner-test", "echo").expect("first id");
+        let second = super::intern_tool_id("interner-test", "echo").expect("second id");
+        assert!(std::ptr::eq(first, second));
     }
 
     #[test]

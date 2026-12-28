@@ -7,6 +7,7 @@ pub(crate) mod read_policy;
 mod search;
 mod web;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,58 @@ use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
 
 use crate::tools::delegate::DelegateTool;
+
+thread_local! {
+    static PREAUTHORIZED_ACTIONS: RefCell<Vec<(usize, ToolAction)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct PreauthorizedActionScope {
+    context_id: usize,
+    action: ToolAction,
+}
+
+impl PreauthorizedActionScope {
+    fn new(context: &ToolContext, action: &ToolAction) -> Self {
+        let context_id = context as *const ToolContext as usize;
+        PREAUTHORIZED_ACTIONS.with(|actions| {
+            actions.borrow_mut().push((context_id, action.clone()));
+        });
+        Self {
+            context_id,
+            action: action.clone(),
+        }
+    }
+}
+
+impl Drop for PreauthorizedActionScope {
+    fn drop(&mut self) {
+        PREAUTHORIZED_ACTIONS.with(|actions| {
+            let mut actions = actions.borrow_mut();
+            if let Some(index) = actions.iter().rposition(|(context_id, action)| {
+                *context_id == self.context_id && action == &self.action
+            }) {
+                actions.remove(index);
+            }
+        });
+    }
+}
+
+fn consume_preauthorized_action(context: &ToolContext, action: &ToolAction) -> bool {
+    let context_id = context as *const ToolContext as usize;
+    PREAUTHORIZED_ACTIONS.with(|actions| {
+        let mut actions = actions.borrow_mut();
+        let Some(index) = actions
+            .iter()
+            .rposition(|(authorized_context, authorized_action)| {
+                *authorized_context == context_id && authorized_action == action
+            })
+        else {
+            return false;
+        };
+        actions.remove(index);
+        true
+    })
+}
 
 pub use crate::compression::{InvertedSearchIndex, SearchIndex};
 pub use background::{BackgroundStatusTool, BackgroundTaskTable};
@@ -535,14 +588,34 @@ impl ToolContext {
         action: &ToolAction,
         operation: impl FnOnce() -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
+        if consume_preauthorized_action(self, action) {
+            return operation();
+        }
+        self.authorize_action(action)?;
+        self.capture_file_touch_prior(action);
+        operation()
+    }
+
+    /// 外层宿主已授权后调用插件；插件内部对同一动作的授权入口复用此判定。
+    pub(crate) fn run_tool_call_authorized<T>(
+        &self,
+        action: &ToolAction,
+        operation: impl FnOnce() -> Result<T, ToolError>,
+    ) -> Result<T, ToolError> {
+        self.authorize_action(action)?;
+        self.capture_file_touch_prior(action);
+        let _scope = PreauthorizedActionScope::new(self, action);
+        operation()
+    }
+
+    fn authorize_action(&self, action: &ToolAction) -> Result<(), ToolError> {
         // 授权单次判定（P2 收敛）：决策同时供审计与闸门，不再三连调用
         // authorizer（隐含「authorize 必须纯函数」的未声明契约随之解除）。
         let decision = self.authorizer.authorize(action);
         self.emit_decision_with(action, decision);
         authorize_decision(decision)?;
         self.enforce_approval(action)?;
-        self.capture_file_touch_prior(action);
-        operation()
+        Ok(())
     }
 
     fn capture_file_touch_prior(&self, action: &ToolAction) {
@@ -626,10 +699,10 @@ impl ToolContext {
 
     /// 只读授权：状态查询类动作走这里（单次判定，同 run_authorized）。
     pub fn read_authorized(&self, action: &ToolAction) -> Result<(), ToolError> {
-        let decision = self.authorizer.authorize(action);
-        self.emit_decision_with(action, decision);
-        authorize_decision(decision)?;
-        self.enforce_approval(action)
+        if consume_preauthorized_action(self, action) {
+            return Ok(());
+        }
+        self.authorize_action(action)
     }
 
     /// 接入审批拦截器（approval-engine，只收紧）：不调 = 缝关闭。
@@ -735,6 +808,18 @@ pub trait Tool: NativePlugin + Send + Sync {
     fn action(&self, input: &Value, context: &ToolContext) -> Option<ToolAction> {
         let _ = (input, context);
         None
+    }
+
+    /// code mode 专用入口。实现需遵守给定截止时间，或把长任务转成有界后台任务。
+    /// 未实现的工具沿用普通执行路径，保持所有已注册能力可由门面调用的契约。
+    fn execute_for_code_mode(
+        &self,
+        input: &Value,
+        context: &ToolContext,
+        deadline: std::time::Instant,
+    ) -> Result<Value, ToolError> {
+        let _ = deadline;
+        self.execute(input, context)
     }
 
     /// 下转型钩子：宿主组装期需要取回工具内部句柄（如 delegate runner attach）。

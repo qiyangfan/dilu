@@ -3,6 +3,7 @@
 //! 纪律（ADR-0003）：兼容面只读、永不写 `.claude`；永不读用户级目录——本模块
 //! 只遍历仓库内路径，物理上到不了 `~`。单文件截断 64 KiB，超大文件不拖垮上下文。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// 测试专用自增计数器，保证临时目录唯一（与 agent.rs 同模式，不引新依赖）。
@@ -91,11 +92,14 @@ fn read_truncated(path: &Path) -> std::io::Result<Option<String>> {
     if metadata.file_type().is_symlink() {
         return Ok(None);
     }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    let mut bytes = Vec::with_capacity(MAX_INSTRUCTION_FILE_BYTES + 1);
+    file.take((MAX_INSTRUCTION_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() <= MAX_INSTRUCTION_FILE_BYTES {
         return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
     }

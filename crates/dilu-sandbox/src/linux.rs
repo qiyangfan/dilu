@@ -8,7 +8,7 @@
 #[cfg(target_os = "linux")]
 pub use linux_impl::{LinuxLauncher, network_deny_filter};
 #[cfg(target_os = "linux")]
-pub(crate) use linux_impl::{enforce_landlock_and_seccomp, prepare_landlock};
+pub(crate) use linux_impl::{enforce_landlock_and_seccomp, io_uring_deny_filter, prepare_landlock};
 
 /// 非 Linux 平台的占位实现：保持编译矩阵完整，行为统一 fail closed。
 #[cfg(not(target_os = "linux"))]
@@ -50,6 +50,7 @@ mod non_linux {
 mod linux_impl {
     use std::collections::BTreeMap;
     use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -65,7 +66,8 @@ mod linux_impl {
     };
 
     use crate::helper::{
-        HELPER_ARG, HELPER_EXEC_FD, HELPER_PROTOCOL_VERSION, HELPER_READY_FD, HelperRequest,
+        HELPER_ARG, HELPER_EXEC_FD, HELPER_PROTOCOL_VERSION, HELPER_READY_FD, HelperLaunchRequest,
+        HelperRequest,
     };
     use crate::policy::{SandboxLaunchError, SandboxPolicy};
     use crate::{CommandSpec, SandboxLauncher};
@@ -150,13 +152,30 @@ mod linux_impl {
         // io_uring 三 syscall：空 vec = 仅按 syscall 号匹配 = 命中 match_action(Errno(1)) = 恒 EPERM
         // （seccompiler filter.rs 语义；design D4.4）。不得照「空规则集=不匹配」理解，否则封锁会静默反转。
         // x86_64 与 aarch64/riscv64 三个 ABI 同号。
-        let io_uring_denies: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::from([
+        let mut syscall_map = BTreeMap::from([(socket_syscall, rules)]);
+        syscall_map.extend(io_uring_denies());
+        compile_filter(syscall_map, arch)
+    }
+
+    /// 完整网络模式仍拒绝 io_uring，避免它绕开文件访问限制；网络 socket 不受过滤。
+    pub(crate) fn io_uring_deny_filter() -> Result<BpfProgram, SandboxLaunchError> {
+        let arch = TargetArch::try_from(std::env::consts::ARCH)
+            .map_err(|e| SandboxLaunchError::Setup(format!("unsupported arch for seccomp: {e}")))?;
+        compile_filter(io_uring_denies(), arch)
+    }
+
+    fn io_uring_denies() -> BTreeMap<i64, Vec<SeccompRule>> {
+        BTreeMap::from([
             (425i64, Vec::new()), // io_uring_setup
             (426i64, Vec::new()), // io_uring_enter
             (427i64, Vec::new()), // io_uring_register
-        ]);
-        let mut syscall_map = BTreeMap::from([(socket_syscall, rules)]);
-        syscall_map.extend(io_uring_denies);
+        ])
+    }
+
+    fn compile_filter(
+        syscall_map: BTreeMap<i64, Vec<SeccompRule>>,
+        arch: TargetArch,
+    ) -> Result<BpfProgram, SandboxLaunchError> {
         let filter = SeccompFilter::new(
             syscall_map,
             SeccompAction::Allow,
@@ -228,7 +247,11 @@ mod linux_impl {
                 None => std::env::current_exe()
                     .map_err(|e| SandboxLaunchError::Setup(format!("current exe: {e}")))?,
             };
-            let relay_port = policy.network_open_port.unwrap_or(0);
+            let relay_port = if policy.network_enabled {
+                0
+            } else {
+                policy.network_open_port.unwrap_or(0)
+            };
             if relay_port > 0 && policy.egress_socket_path.is_none() {
                 return Err(SandboxLaunchError::Setup(
                     "egress relay requested without bridge socket".to_owned(),
@@ -244,11 +267,15 @@ mod linux_impl {
             let request = HelperRequest {
                 version: HELPER_PROTOCOL_VERSION,
                 relay_port,
-                bridge_socket: policy
-                    .egress_socket_path
-                    .as_ref()
-                    .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
-                    .unwrap_or_default(),
+                bridge_socket: if policy.network_enabled {
+                    Vec::new()
+                } else {
+                    policy
+                        .egress_socket_path
+                        .as_ref()
+                        .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
+                        .unwrap_or_default()
+                },
                 workspace: policy.workspace.as_os_str().as_encoded_bytes().to_vec(),
                 git_metadata: git_metadata_target(&policy.workspace)
                     .as_os_str()
@@ -256,7 +283,16 @@ mod linux_impl {
                     .to_vec(),
                 target_argv,
             };
-            let encoded = request
+            let launch_request = HelperLaunchRequest::new(
+                request,
+                policy.network_enabled,
+                policy
+                    .readonly_roots
+                    .iter()
+                    .map(|root| root.as_os_str().as_encoded_bytes().to_vec())
+                    .collect(),
+            );
+            let encoded = launch_request
                 .encode()
                 .map_err(|e| SandboxLaunchError::Setup(e.to_string()))?;
 
@@ -272,22 +308,38 @@ mod linux_impl {
                     std::io::Error::last_os_error()
                 )));
             }
-            let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+            // SAFETY: pipe2 成功后这两个 fd 各由一个 OwnedFd 独占管理。
+            let (read_fd, write_fd) = unsafe {
+                (
+                    OwnedFd::from_raw_fd(pipe_fds[0]),
+                    OwnedFd::from_raw_fd(pipe_fds[1]),
+                )
+            };
             let mut exec_pipe_fds = [0 as libc::c_int; 2];
             // SAFETY: 同上。
             let rc = unsafe { libc::pipe2(exec_pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
             if rc != 0 {
-                // SAFETY: read_fd 为合法 fd。
-                unsafe { libc::close(read_fd) };
                 return Err(SandboxLaunchError::Setup(format!(
                     "exec signal pipe: {}",
                     std::io::Error::last_os_error()
                 )));
             }
-            let (exec_read_fd, exec_write_fd) = (exec_pipe_fds[0], exec_pipe_fds[1]);
+            // SAFETY: 第二个 pipe2 成功后这两个 fd 各由一个 OwnedFd 独占管理。
+            let (exec_read_fd, exec_write_fd) = unsafe {
+                (
+                    OwnedFd::from_raw_fd(exec_pipe_fds[0]),
+                    OwnedFd::from_raw_fd(exec_pipe_fds[1]),
+                )
+            };
+            let (read_fd_raw, write_fd_raw) = (read_fd.as_raw_fd(), write_fd.as_raw_fd());
+            let (exec_read_fd_raw, exec_write_fd_raw) =
+                (exec_read_fd.as_raw_fd(), exec_write_fd.as_raw_fd());
 
             let mut cmd = Command::new(&exe);
-            cmd.arg(HELPER_ARG).current_dir(&command.cwd).env_clear();
+            cmd.arg(HELPER_ARG)
+                .arg(std::process::id().to_string())
+                .current_dir(&command.cwd)
+                .env_clear();
             for (name, value) in &command.environment {
                 cmd.env(name, value);
             }
@@ -298,47 +350,39 @@ mod linux_impl {
             // 保留自己的 read_fd/write_fd 副本，不执行任何沙箱安装 syscall。
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::dup2(write_fd, HELPER_READY_FD) < 0 {
+                    if libc::dup2(write_fd_raw, HELPER_READY_FD) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    if libc::dup2(exec_write_fd, HELPER_EXEC_FD) < 0 {
+                    if libc::dup2(exec_write_fd_raw, HELPER_EXEC_FD) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    libc::close(write_fd);
-                    libc::close(exec_write_fd);
-                    libc::close(read_fd);
-                    libc::close(exec_read_fd);
+                    libc::close(write_fd_raw);
+                    libc::close(exec_write_fd_raw);
+                    libc::close(read_fd_raw);
+                    libc::close(exec_read_fd_raw);
                     Ok(())
                 });
             }
             let spawned = cmd.spawn();
             // 父进程立即关写端：helper 读到请求 EOF 后才开始装配；exec 信号
             // 管道写端同理，父侧只留读端。
-            // SAFETY: write_fd/exec_write_fd 为 pipe2 产出的合法 fd，且已随
-            // dup2 进入子进程。
-            unsafe {
-                libc::close(write_fd);
-                libc::close(exec_write_fd);
-            }
+            drop(write_fd);
+            drop(exec_write_fd);
             let mut child = match spawned {
                 Ok(child) => child,
-                Err(error) => {
-                    // SAFETY: read_fd/exec_read_fd 为合法 fd；子进程 spawn
-                    // 失败后无其他持有者。
-                    unsafe {
-                        libc::close(read_fd);
-                        libc::close(exec_read_fd);
-                    }
-                    return Err(SandboxLaunchError::Exec(error.to_string()));
-                }
+                Err(error) => return Err(SandboxLaunchError::Exec(error.to_string())),
             };
 
             // 请求先写（helper 第一步就是读 stdin 到 EOF）。
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| SandboxLaunchError::Setup("helper stdin unavailable".to_owned()))?;
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SandboxLaunchError::Setup(
+                    "helper stdin unavailable".to_owned(),
+                ));
+            };
             if let Err(error) = stdin.write_all(&encoded) {
+                drop(stdin);
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(SandboxLaunchError::Setup(format!(
@@ -347,11 +391,12 @@ mod linux_impl {
             }
             drop(stdin);
 
-            wait_for_ready(&mut child, read_fd, exec_read_fd)?;
-            // SAFETY: read_fd/exec_read_fd 为合法 fd；握手完成后父进程不再使用。
-            unsafe {
-                libc::close(read_fd);
-                libc::close(exec_read_fd);
+            if let Err(error) =
+                wait_for_ready(&mut child, read_fd.as_raw_fd(), exec_read_fd.as_raw_fd())
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
             }
             Ok(child)
         }
@@ -577,6 +622,11 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn unrestricted_network_filter_compiles() {
+        assert!(super::linux_impl::io_uring_deny_filter().is_ok());
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -785,6 +835,47 @@ mod parent_unrestricted_test {
         // The same operations remain available to the parent process after spawn.
         std::fs::write(&blocked_path, b"parent remains unrestricted").expect("parent file write");
         assert!(TcpListener::bind(("127.0.0.1", 0)).is_ok());
+    }
+
+    #[test]
+    fn network_enabled_keeps_host_network_access() {
+        if !userns_ready() {
+            eprintln!("skip: non-privileged user namespaces are unavailable");
+            return;
+        }
+        install_helper_env();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let _listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
+        let address = _listener.local_addr().expect("listener address");
+        let mut policy = default_policy(workspace.path());
+        policy.network_enabled = true;
+
+        assert_eq!(
+            run_probe(&policy, &["connect", &address.to_string()]),
+            0,
+            "network-enabled child should connect through the host network"
+        );
+    }
+
+    #[test]
+    fn caller_readonly_roots_reach_helper_landlock_policy() {
+        if !userns_ready() {
+            eprintln!("skip: non-privileged user namespaces are unavailable");
+            return;
+        }
+        install_helper_env();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("readonly root");
+        let allowed_file = outside.path().join("allowed-read");
+        std::fs::write(&allowed_file, b"readable").expect("write test file");
+        let mut policy = default_policy(workspace.path());
+        policy.readonly_roots.push(outside.path().to_path_buf());
+
+        assert_eq!(
+            run_probe(&policy, &["read", &allowed_file.to_string_lossy()],),
+            0,
+            "caller-provided readonly root should be readable in the helper"
+        );
     }
 
     /// tasks 1.2 真机用例（userns 被禁宿主）：helper 装配失败必须 fail

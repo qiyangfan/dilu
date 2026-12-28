@@ -103,3 +103,17 @@ fn custom_credentialed_endpoints_reject_remote_hosts() {
 fn local_compatible_endpoint_accepts_loopback_address() {
     assert!(OpenAiCompatibleProvider::new("http://127.0.0.1:1234/v1", None).is_ok());
 }
+
+#[test]
+fn loopback_endpoints_reject_malformed_ports_at_construction() {
+    for endpoint in [
+        "http://127.0.0.1:99999/v1",
+        "http://localhost:not-a-port/v1",
+        "http://[::1]:99999/v1",
+        "http://[::1]:/v1",
+    ] {
+        assert!(is_invalid_endpoint(OpenAiChatProvider::with_endpoint(
+            endpoint, "test-key"
+        )));
+    }
+}

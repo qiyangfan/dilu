@@ -106,6 +106,29 @@ fn deepseek_reports_usage_from_prompt_cache_fields() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn deepseek_rejects_incomplete_or_overflowing_cache_usage() -> Result<(), Box<dyn std::error::Error>>
+{
+    for usage in [
+        r#"{"completion_tokens":4}"#,
+        r#"{"completion_tokens":4,"prompt_cache_hit_tokens":"9","prompt_cache_miss_tokens":6}"#,
+        r#"{"completion_tokens":4,"prompt_cache_hit_tokens":18446744073709551615,"prompt_cache_miss_tokens":1}"#,
+    ] {
+        let body =
+            format!(r#"{{"choices":[{{"message":{{"content":"bad usage"}}}}],"usage":{usage}}}"#);
+        let (endpoint, _worker) = support::serve_once("200 OK", &body)?;
+        let provider = DeepSeekProvider::with_endpoint(&endpoint, "test-key")?;
+        let error = match provider.complete(&request()) {
+            Ok(_) => {
+                return Err(std::io::Error::other("invalid usage must be rejected").into());
+            }
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    }
+    Ok(())
+}
+
+#[test]
 fn deepseek_official_endpoint_keeps_credential_in_header() -> Result<(), Box<dyn std::error::Error>>
 {
     let provider = DeepSeekProvider::new("test-key")?;

@@ -208,15 +208,18 @@ fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, Provid
         None if cache_fallback => {
             // DeepSeek 会把缓存命中拆到 prompt_cache_hit_tokens / prompt_cache_miss_tokens，
             // 两者之和等于真实输入量；标准 prompt_tokens 缺失时用这个和兜底。
-            let hit = value
-                .get("prompt_cache_hit_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let miss = value
-                .get("prompt_cache_miss_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            hit + miss
+            let cache_count = |name| match value.get(name) {
+                Some(count) => count.as_u64().map(Some).ok_or_else(invalid_response),
+                None => Ok(None),
+            };
+            let hit = cache_count("prompt_cache_hit_tokens")?;
+            let miss = cache_count("prompt_cache_miss_tokens")?;
+            if hit.is_none() && miss.is_none() {
+                return Err(invalid_response());
+            }
+            hit.unwrap_or(0)
+                .checked_add(miss.unwrap_or(0))
+                .ok_or_else(invalid_response)?
         }
         None => return Err(invalid_response()),
     };

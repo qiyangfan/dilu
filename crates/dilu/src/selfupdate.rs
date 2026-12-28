@@ -165,8 +165,8 @@ pub fn run_update(
     Ok(version)
 }
 
-/// 原子替换（design D3）：写临时 → 旧文件 rename 为 .bak → 临时 rename 就位。
-/// 任一步失败即中止；`.bak` 已生成时现状仍可手动回退。
+/// 原子替换（design D3）：写临时 → 复制旧文件为 `.bak` → 单次 rename 覆盖就位。
+/// 安装失败时原路径仍指向旧文件；`.bak` 可用于手动回退。
 fn replace_binary(current_exe: &std::path::Path, bytes: &[u8]) -> Result<(), UpdateError> {
     let directory = current_exe.parent().ok_or_else(|| {
         UpdateError::FileSystem("current executable has no parent directory".into())
@@ -198,19 +198,15 @@ fn replace_binary(current_exe: &std::path::Path, bytes: &[u8]) -> Result<(), Upd
     if backup.exists() {
         let _ = fs::remove_file(&backup);
     }
-    fs::rename(current_exe, &backup).map_err(|error| {
+    fs::copy(current_exe, &backup).map_err(|error| {
         UpdateError::FileSystem(format!("cannot back up current binary: {error}"))
     })?;
     if let Err(error) = fs::rename(&temporary, current_exe) {
-        // 就位失败：回退备份，保持现状可用（fail closed 的最后一道）；
-        // 回滚也失败时至少告知 .bak 位置（评审 F2）。
-        let rollback = fs::rename(&backup, current_exe);
-        let hint = match rollback {
-            Ok(()) => String::new(),
-            Err(_) => format!("; previous binary preserved at {}", backup.display()),
-        };
+        // rename 覆盖失败时原路径仍保留旧程序；备份也留在 .bak。
         return Err(UpdateError::FileSystem(format!(
-            "cannot install update: {error}{hint}"
+            "cannot install update: {error}; previous binary remains at {} and is backed up at {}",
+            current_exe.display(),
+            backup.display()
         )));
     }
     Ok(())

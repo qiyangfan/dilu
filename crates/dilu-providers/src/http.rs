@@ -20,17 +20,28 @@ pub(crate) fn validate_loopback_endpoint(endpoint: &str) -> Result<(), ProviderE
     if authority.is_empty() || authority.contains('@') {
         return Err(invalid_endpoint());
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, suffix)) = bracketed.split_once(']') else {
             return Err(invalid_endpoint());
         };
-        if !suffix.is_empty() && !suffix.starts_with(':') {
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(invalid_endpoint)?)
+        };
+        (host, port)
+    } else {
+        let mut parts = authority.split(':');
+        let host = parts.next().unwrap_or_default();
+        let port = parts.next();
+        if parts.next().is_some() {
             return Err(invalid_endpoint());
         }
-        host
-    } else {
-        authority.split(':').next().unwrap_or_default()
+        (host, port)
     };
+    if port.is_some_and(|port| port.parse::<u16>().is_err()) {
+        return Err(invalid_endpoint());
+    }
 
     let loopback = host.eq_ignore_ascii_case("localhost")
         || host

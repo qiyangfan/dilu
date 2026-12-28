@@ -93,6 +93,108 @@ fn connect_list_and_call_round_trip() {
 }
 
 #[test]
+fn tool_listing_rejects_unfinished_pagination() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join("paginated_server.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "paged", "version": "0.0.1"}}
+    elif method == "notifications/initialized" or request_id is None:
+        continue
+    elif method == "tools/list":
+        cursor = request.get("params", {}).get("cursor")
+        next_cursor = str(int(cursor or "0") + 1)
+        result = {"tools": [], "nextCursor": next_cursor}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}), flush=True)
+"#,
+    )
+    .expect("write server script");
+    let config = McpServerConfig::new(
+        "paged",
+        "python3",
+        vec![script_path.to_string_lossy().into_owned()],
+    );
+    let connection = connect(&config).expect("connect");
+
+    let error = connection
+        .list_tools()
+        .expect_err("unfinished page sequence must not look complete");
+
+    assert_eq!(error.kind(), McpErrorKind::Server);
+}
+
+#[test]
+fn tool_listing_rejects_more_than_the_configured_tool_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_path = dir.path().join("oversized_server.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "oversized", "version": "0.0.1"}}
+    elif method == "notifications/initialized" or request_id is None:
+        continue
+    elif method == "tools/list":
+        result = {"tools": [{"name": f"tool_{i}", "inputSchema": {"type": "object"}} for i in range(1025)]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}), flush=True)
+"#,
+    )
+    .expect("write server script");
+    let config = McpServerConfig::new(
+        "oversized",
+        "python3",
+        vec![script_path.to_string_lossy().into_owned()],
+    );
+    let connection = connect(&config).expect("connect");
+
+    let error = connection
+        .list_tools()
+        .expect_err("server tool limit must be enforced");
+
+    assert_eq!(error.kind(), McpErrorKind::Server);
+}
+
+#[test]
+fn tool_call_timeout_includes_waiting_for_connection() {
+    let server = EchoServer::spawn();
+    let connection = connect(&server.config()).expect("connect");
+    let super::McpInner::Live { runtime, client } = &connection.inner;
+
+    let result = std::thread::scope(|scope| {
+        let guard = runtime.block_on(client.lock());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let connection_ref = &connection;
+        let call = scope.spawn(move || {
+            let _ = started_tx.send(());
+            connection_ref.call_tool("echo_word", serde_json::json!({"word": "hello"}))
+        });
+        started_rx.recv().expect("call thread started");
+        std::thread::sleep(super::CALL_TOOL_TIMEOUT + std::time::Duration::from_millis(100));
+        drop(guard);
+        call.join().expect("call thread")
+    });
+
+    let error = result.expect_err("waiting beyond the request budget must time out");
+    assert_eq!(error.kind(), McpErrorKind::Timeout);
+}
+
+#[test]
 fn missing_binary_fails_with_spawn_error() {
     let config = McpServerConfig::new("missing", "definitely-not-a-real-binary-xyz", vec![]);
     let error = connect(&config).expect_err("must fail");

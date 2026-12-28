@@ -1,7 +1,7 @@
 //! OS 级命令沙箱：macOS Seatbelt 动态 SBPL、Linux Landlock + seccomp、Windows 简版降级。
 //!
 //! unsafe 集中在本 crate（宪法 Article 9 / ADR-0005）：新增 unsafe 面先立 ADR。
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod helper;
 pub use helper::HELPER_ARG;

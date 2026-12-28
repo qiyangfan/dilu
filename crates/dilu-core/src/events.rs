@@ -285,11 +285,18 @@ impl EventBus {
     }
 
     /// PreToolUse 判定：任一否决者返回理由即拦截（第一个否决生效）。
-    /// 无否决者时零成本。
+    /// 否决者恐慌时拒绝本次调用，保持扩展只能收紧授权的约束。
     pub fn pre_tool_use_veto(&self, event: &LifecycleEvent) -> Option<String> {
         for vetoer in &self.vetoers {
-            if let Some(reason) = vetoer.veto_reason(event) {
-                return Some(reason);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                vetoer.veto_reason(event)
+            })) {
+                Ok(Some(reason)) => return Some(reason),
+                Ok(None) => {}
+                Err(_) => {
+                    eprintln!("veto subscriber panicked; denying tool use");
+                    return Some("veto subscriber panicked".to_owned());
+                }
             }
         }
         None
@@ -298,7 +305,11 @@ impl EventBus {
     /// 廉价发射：同步遍历；订阅者恐慌不击穿内核（catch 换成记录缝）。
     pub fn emit(&self, event: &LifecycleEvent) {
         for subscriber in &self.subscribers {
-            subscriber.on_event(event);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| subscriber.on_event(event)))
+                .is_err()
+            {
+                eprintln!("event subscriber panicked; continuing event dispatch");
+            }
         }
     }
 }
@@ -343,6 +354,7 @@ pub fn digest_prefix(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingSubscriber {
@@ -360,6 +372,30 @@ mod tests {
     impl EventSubscriber for CountingSubscriber {
         fn on_event(&self, _event: &LifecycleEvent) {
             self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct PanicSubscriber;
+
+    impl EventSubscriber for PanicSubscriber {
+        fn on_event(&self, _: &LifecycleEvent) {
+            panic!("subscriber failure");
+        }
+    }
+
+    struct CounterSubscriber(std::sync::Arc<AtomicUsize>);
+
+    impl EventSubscriber for CounterSubscriber {
+        fn on_event(&self, _: &LifecycleEvent) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct PanicVetoer;
+
+    impl VetoSubscriber for PanicVetoer {
+        fn veto_reason(&self, _: &LifecycleEvent) -> Option<String> {
+            panic!("veto subscriber failure");
         }
     }
 
@@ -383,6 +419,29 @@ mod tests {
         bus.emit(&LifecycleEvent::post_tool_use("bash", 12));
 
         assert_eq!(bus.subscriber_count(), 2);
+    }
+
+    #[test]
+    fn panicking_observer_does_not_stop_event_dispatch() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut bus = EventBus::new();
+        bus.subscribe(Box::new(PanicSubscriber));
+        bus.subscribe(Box::new(CounterSubscriber(Arc::clone(&calls))));
+
+        bus.emit(&LifecycleEvent::session_start());
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn panicking_vetoer_fails_closed() {
+        let mut bus = EventBus::new();
+        bus.subscribe_veto(Box::new(PanicVetoer));
+
+        assert!(
+            bus.pre_tool_use_veto(&LifecycleEvent::pre_tool_use("bash", None))
+                .is_some()
+        );
     }
 
     /// 事件 JSON 视图：带工具名与 span 缝，缺省字段不出现。

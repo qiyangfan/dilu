@@ -4,6 +4,7 @@
 //! 委托深度 +1、档位只能比父会话严（只减不增，宪法 Article 6）。
 //! 同步路径返回最终摘要；后台路径线程执行、回执进事件槽（design D3/D4）。
 
+use std::io::Read as _;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -24,33 +25,51 @@ pub const SUBAGENT_TOOL_CALL_LIMIT: usize = 8;
 /// 设值时从该目录读 `<profile-id>.md`，缺失/不可读/非 UTF-8 为类型化配置错误。
 pub const AGENT_PROMPTS_DIR_ENV: &str = "DILU_AGENT_PROMPTS_DIR";
 
+/// 角色指令覆盖文件大小上限；超限按配置错误拒绝，避免大文件撑爆内存。
+pub const MAX_PROFILE_PROMPT_BYTES: usize = 64 * 1024;
+
 /// 解析角色指令（2.1/2.2）：`DILU_AGENT_PROMPTS_DIR` 设值时读覆盖目录的
 /// `<id>.md`（存在但不可读/非 UTF-8 → 类型化错误，在子代理启动前失败）；
 /// 文件不存在回落内置默认；未设环境变量直接用默认。
 pub fn resolve_profile_instruction(profile_id: &str) -> Result<String, String> {
-    if let Ok(dir) = std::env::var(AGENT_PROMPTS_DIR_ENV)
-        && !dir.is_empty()
-    {
-        let path = std::path::Path::new(&dir).join(format!("{profile_id}.md"));
-        if path.exists() {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| format!("profile prompt unreadable: {error}"))?;
-            // 空覆盖文件（含纯空白）不静默裸跑（P1-1）：角色指令缺失比回落默认更危险——
-            // 覆盖文件的存在本身表达「我要接管这个角色」；半配置按配置错误拒绝。
-            return String::from_utf8(bytes)
-                .map_err(|_| "profile prompt is not valid UTF-8".to_owned())
-                .and_then(|text| {
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        Err("profile prompt override is empty".to_owned())
-                    } else {
-                        Ok(trimmed.to_owned())
-                    }
-                });
+    let dir = match std::env::var(AGENT_PROMPTS_DIR_ENV) {
+        Ok(dir) if !dir.is_empty() => dir,
+        _ => return Ok(default_profile_prompt(profile_id).to_owned()),
+    };
+    let path = std::path::Path::new(&dir).join(format!("{profile_id}.md"));
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(default_profile_prompt(profile_id).to_owned());
         }
-        return Ok(default_profile_prompt(profile_id).to_owned());
+        Err(error) => return Err(format!("profile prompt unreadable: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("profile prompt unreadable: {error}"))?;
+    if !metadata.is_file() {
+        return Err("profile prompt is not a regular file".to_owned());
     }
-    Ok(default_profile_prompt(profile_id).to_owned())
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take((MAX_PROFILE_PROMPT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("profile prompt unreadable: {error}"))?;
+    if bytes.len() > MAX_PROFILE_PROMPT_BYTES {
+        return Err(format!(
+            "profile prompt exceeds {MAX_PROFILE_PROMPT_BYTES} bytes"
+        ));
+    }
+    // 空覆盖文件（含纯空白）不静默裸跑（P1-1）：角色指令缺失比回落默认更危险——
+    // 覆盖文件的存在本身表达「我要接管这个角色」；半配置按配置错误拒绝。
+    let text =
+        String::from_utf8(bytes).map_err(|_| "profile prompt is not valid UTF-8".to_owned())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Err("profile prompt override is empty".to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
 }
 
 /// 内置默认提示词查表；未知 id 空串（调用方已先 resolve 校验，不达此处）。
@@ -1076,6 +1095,27 @@ mod tests {
         assert!(
             empty.is_err(),
             "empty override must be a typed error, not silent fallback"
+        );
+        // 超大覆盖文件与目录占位：类型化错误，不整文件读入内存。
+        std::fs::write(
+            dir.join("research.md"),
+            vec![b'x'; MAX_PROFILE_PROMPT_BYTES + 1],
+        )?;
+        let oversized = resolve_profile_instruction("research");
+        assert!(
+            oversized
+                .as_deref()
+                .is_err_and(|error| error.contains("exceeds")),
+            "oversized override must be rejected: {oversized:?}"
+        );
+        std::fs::remove_file(dir.join("research.md"))?;
+        std::fs::create_dir(dir.join("research.md"))?;
+        let non_file = resolve_profile_instruction("research");
+        assert!(
+            non_file
+                .as_deref()
+                .is_err_and(|error| error.contains("regular file")),
+            "non-file override must be rejected: {non_file:?}"
         );
 
         // SAFETY: 同上，测试结束前恢复环境。

@@ -39,11 +39,8 @@ fn headless_overflow_terminates_with_verbatim_typed_error() {
     );
     let config = RuntimeConfig::from_env_map(&variables).expect("config must parse");
 
-    let workspace = std::env::temp_dir().join("dilu-headless-overflow-e2e");
-    // 幂等起跑：清掉上次运行的会话残留，保证每次都走「首轮放行、次轮触发」路径。
-    let _ = std::fs::remove_dir_all(&workspace);
-    std::fs::create_dir_all(&workspace).expect("workspace must create");
-    let mut backend = RuntimeBackend::new(&config, workspace).expect("backend must build");
+    let workspace = tempfile::tempdir().expect("workspace must create");
+    let mut backend = RuntimeBackend::new(&config, workspace.path()).expect("backend must build");
 
     // 提示词长度使视图估算远超 trigger=1（byte 上界估 token）。首次调用视图
     // 不足 3 条直放请求（本机拒绝端口瞬时失败），仅用于把首条消息落进会话。

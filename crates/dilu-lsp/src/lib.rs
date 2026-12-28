@@ -136,7 +136,7 @@ impl LspBridge {
         include_declaration: bool,
     ) -> Result<Vec<LocationHit>, LspError> {
         let params = serde_json::json!({
-            "textDocument": {"uri": path_to_uri(path)},
+            "textDocument": {"uri": path_to_uri(path)?},
             "position": {"line": line - 1, "character": column - 1},
             "context": {"includeDeclaration": include_declaration},
         });
@@ -148,9 +148,10 @@ impl LspBridge {
     pub fn shutdown(mut self) -> Option<Child> {
         let id = RequestId::from(self.next_id);
         self.next_id += 1;
+        let expected_id = id.clone();
         let request = Request::new(id, "shutdown".to_owned(), Value::Null);
         if self.sender.send(Message::Request(request)).is_ok() {
-            let _ = self.recv_matching("shutdown", REQUEST_TIMEOUT);
+            let _ = self.recv_matching(expected_id, REQUEST_TIMEOUT);
         }
         let exit = Notification::new("exit".to_owned(), Value::Null);
         let _ = self.sender.send(Message::Notification(exit));
@@ -166,12 +167,13 @@ impl LspBridge {
             "rootUri": Value::Null,
             "capabilities": {},
         });
+        let expected_id = id.clone();
         let request = Request::new(id, "initialize".to_owned(), params);
         self.sender
             .send(Message::Request(request))
             .map_err(|_| LspError::Unavailable)?;
         // 握手成功只判响应到达；能力协商 M1 不做（首个试点只需 definition/references）。
-        self.recv_matching("initialize", REQUEST_TIMEOUT)?
+        self.recv_matching(expected_id, REQUEST_TIMEOUT)?
             .ok_or(LspError::Unavailable)?;
         let initialized = Notification::new("initialized".to_owned(), serde_json::json!({}));
         self.sender
@@ -188,7 +190,7 @@ impl LspBridge {
         column: usize,
     ) -> Result<Option<LocationHit>, LspError> {
         let params = serde_json::json!({
-            "textDocument": {"uri": path_to_uri(path)},
+            "textDocument": {"uri": path_to_uri(path)?},
             "position": {"line": line - 1, "character": column - 1},
         });
         let response = self.request(method, params)?;
@@ -199,18 +201,19 @@ impl LspBridge {
     fn request(&mut self, method: &str, params: Value) -> Result<Response, LspError> {
         let id = RequestId::from(self.next_id);
         self.next_id += 1;
+        let expected_id = id.clone();
         let request = Request::new(id, method.to_owned(), params);
         self.sender
             .send(Message::Request(request))
             .map_err(|_| LspError::Unavailable)?;
-        self.recv_matching(method, REQUEST_TIMEOUT)?
+        self.recv_matching(expected_id, REQUEST_TIMEOUT)?
             .ok_or(LspError::Unavailable)
     }
 
-    /// 收匹配 method 的响应；断开/超时一律 Unavailable（坏桥快速失败）。
+    /// 收匹配请求编号的响应；其他通知与响应不会满足当前请求。
     fn recv_matching(
         &self,
-        _method: &str,
+        expected_id: RequestId,
         timeout: Duration,
     ) -> Result<Option<Response>, LspError> {
         let deadline = std::time::Instant::now() + timeout;
@@ -220,7 +223,10 @@ impl LspBridge {
                 return Err(LspError::Unavailable);
             };
             match self.receiver.recv_timeout(remaining) {
-                Ok(Message::Response(response)) => return Ok(Some(response)),
+                Ok(Message::Response(response)) if response.id == expected_id => {
+                    return Ok(Some(response));
+                }
+                Ok(Message::Response(_)) => continue,
                 Ok(_) => continue, // 服务器主动通知（诊断等）忽略。
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                     return Err(LspError::Unavailable);
@@ -296,11 +302,19 @@ fn response_result(response: &Response) -> &Value {
     }
 }
 
-fn path_to_uri(path: &str) -> String {
-    if path.starts_with("file://") {
-        return path.to_owned();
-    }
-    format!("file://{path}")
+fn path_to_uri(path: &str) -> Result<String, LspError> {
+    let path = if path.starts_with("file://") {
+        let uri = url::Url::parse(path).map_err(|_| LspError::Encoding)?;
+        if uri.scheme() != "file" {
+            return Err(LspError::Encoding);
+        }
+        uri.to_file_path().map_err(|_| LspError::Encoding)?
+    } else {
+        PathBuf::from(path)
+    };
+    url::Url::from_file_path(path)
+        .map(|uri| uri.to_string())
+        .map_err(|_| LspError::Encoding)
 }
 
 fn locations_from(value: &Value) -> Vec<LocationHit> {
@@ -325,14 +339,29 @@ fn locations_from(value: &Value) -> Vec<LocationHit> {
             })
             .unwrap_or((None, None));
         if let (Some(line), Some(column)) = (line, column) {
+            let Some(path) = file_uri_to_path(uri) else {
+                continue;
+            };
             hits.push(LocationHit {
-                path: uri.strip_prefix("file://").unwrap_or(uri).to_owned(),
+                path,
                 line: line as usize + 1,
                 column: column as usize + 1,
             });
         }
     }
     hits
+}
+
+fn file_uri_to_path(uri: &str) -> Option<String> {
+    let uri = url::Url::parse(uri).ok()?;
+    if uri.scheme() != "file" {
+        return None;
+    }
+    uri.to_file_path().ok()?.into_os_string().into_string().ok()
+}
+
+fn same_location(left: &LocationHit, right: &LocationHit) -> bool {
+    left.path == right.path && left.line == right.line && left.column == right.column
 }
 
 /// LSP 语义层实现 dilu-core 的符号查询缝（ADR-0014 三层栈）。
@@ -366,11 +395,11 @@ impl SymbolNavigationEnhancer for LspSymbolBridge {
             return Err(SymbolError::Unavailable);
         };
         let anchor = resolve_anchor(workspace_root, hint).ok_or(SymbolError::Unavailable)?;
+        let (line, column) = symbol_position(&anchor, symbol).ok_or(SymbolError::Unavailable)?;
         let mut bridge = self.inner.lock().map_err(|_| SymbolError::Unavailable)?;
         let hit = bridge
-            .definition(&anchor, LINE_FALLBACK, COLUMN_FALLBACK)
+            .definition(&anchor, line, column)
             .map_err(|_| SymbolError::Unavailable)?;
-        let _ = symbol; // 语义层由服务器定位；符号名仅用于锚点文件合法性检查。
         Ok(hit.map(|location| DefinitionHit {
             path: workspace_relative(workspace_root, &location.path),
             line: location.line,
@@ -389,18 +418,25 @@ impl SymbolNavigationEnhancer for LspSymbolBridge {
             return Err(SymbolError::Unavailable);
         };
         let anchor = resolve_anchor(workspace_root, hint).ok_or(SymbolError::Unavailable)?;
+        let (line, column) = symbol_position(&anchor, symbol).ok_or(SymbolError::Unavailable)?;
         let mut bridge = self.inner.lock().map_err(|_| SymbolError::Unavailable)?;
+        let definition = bridge
+            .definition(&anchor, line, column)
+            .map_err(|_| SymbolError::Unavailable)?
+            .ok_or(SymbolError::Unavailable)?;
         let locations = bridge
-            .references(&anchor, LINE_FALLBACK, COLUMN_FALLBACK, true)
+            .references(&anchor, line, column, true)
             .map_err(|_| SymbolError::Unavailable)?;
-        let _ = symbol;
+        if locations.is_empty() {
+            return Err(SymbolError::Unavailable);
+        }
         let hits: Vec<ReferenceHit> = locations
             .into_iter()
             .map(|location| ReferenceHit {
                 path: workspace_relative(workspace_root, &location.path),
                 line: location.line,
                 column: location.column,
-                is_definition: false,
+                is_definition: same_location(&location, &definition),
             })
             .collect();
         Ok(ReferenceReport {
@@ -411,15 +447,38 @@ impl SymbolNavigationEnhancer for LspSymbolBridge {
     }
 }
 
-/// 语义查询锚点（M1 简化）：hint 文件 1:1。真实符号定位由后续行号增强，
-/// 目前服务器按文件级应答（rust-analyzer 对无位置请求报全文件命中）。
-const LINE_FALLBACK: usize = 1;
-const COLUMN_FALLBACK: usize = 1;
-
-/// hint（工作区相对）转绝对路径；不存在报 None。
+/// hint（工作区相对）转工作区内的规范绝对路径；不存在或越界报 None。
 fn resolve_anchor(workspace_root: &Path, hint: &Path) -> Option<String> {
-    let absolute = workspace_root.join(hint);
-    absolute.to_str().map(str::to_owned)
+    let root = workspace_root.canonicalize().ok()?;
+    let absolute = root.join(hint);
+    let canonical = absolute.canonicalize().ok()?;
+    if !canonical.starts_with(&root) {
+        return None;
+    }
+    canonical.to_str().map(str::to_owned)
+}
+
+/// 返回语法树中的首个符号位置；LSP 列按 UTF-16 计数。
+fn symbol_position(path: &str, symbol: &str) -> Option<(usize, usize)> {
+    if symbol.is_empty() {
+        return None;
+    }
+    let source = std::fs::read_to_string(path).ok()?;
+    let hit = dilu_core::symbol::SymbolQuery::new()
+        .references_in_file(Path::new(path), &source, symbol)
+        .ok()?
+        .into_iter()
+        .next()?;
+    let line_start = source
+        .split_inclusive('\n')
+        .take(hit.line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>();
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |offset| line_start + offset);
+    let prefix = source[line_start..line_end].get(..hit.column.saturating_sub(1))?;
+    Some((hit.line, prefix.encode_utf16().count() + 1))
 }
 
 /// 服务器返回的绝对路径转回工作区相对口径（AST 层同款）。
@@ -428,4 +487,46 @@ fn workspace_relative(workspace_root: &Path, location: &str) -> PathBuf {
         .strip_prefix(workspace_root)
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| PathBuf::from(location))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_round_trips_paths_with_reserved_and_unicode_characters() {
+        let path = std::env::temp_dir().join("space # 雪.rs");
+        let path_text = path.to_str().expect("temporary path must be UTF-8");
+        let uri = path_to_uri(path_text).expect("absolute path must convert to a file URI");
+        assert!(uri.contains("%20"));
+        assert!(uri.contains("%23"));
+        let locations = locations_from(&serde_json::json!([{
+            "uri": uri,
+            "range": {"start": {"line": 0, "character": 0}}
+        }]));
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].path, path_text);
+    }
+
+    #[test]
+    fn reference_locations_mark_only_the_definition_position() {
+        let definition = LocationHit {
+            path: "/workspace/src/lib.rs".to_owned(),
+            line: 4,
+            column: 9,
+        };
+        let declaration = LocationHit {
+            path: "/workspace/src/lib.rs".to_owned(),
+            line: 4,
+            column: 9,
+        };
+        let call = LocationHit {
+            path: "/workspace/src/main.rs".to_owned(),
+            line: 8,
+            column: 3,
+        };
+        assert!(same_location(&declaration, &definition));
+        assert!(!same_location(&call, &definition));
+    }
 }

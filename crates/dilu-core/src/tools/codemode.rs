@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic;
@@ -51,7 +51,7 @@ impl Default for CodeModeLimits {
 
 /// 沙箱执行帧内可借用的宿主资源（注册表 + 当前 ToolContext）。
 struct HostFrame {
-    registry: Option<Arc<SharedRegistry>>,
+    registry: Option<Arc<PluginRegistry>>,
     context: Option<*const ToolContext>,
 }
 
@@ -77,8 +77,8 @@ impl Drop for FrameGuard {
 /// CodeModeTool：注册为普通工具（`code_mode`），执行即在 QuickJS 沙箱里跑 JS。
 pub struct CodeModeTool {
     limits: CodeModeLimits,
-    /// 构建后由宿主（build_registry / 测试）attach；execute 时移入帧。
-    registry: Mutex<Option<Arc<SharedRegistry>>>,
+    /// 弱引用避免注册表拥有工具、工具又拥有注册表形成引用环。
+    registry: Mutex<Option<Weak<PluginRegistry>>>,
 }
 
 impl CodeModeTool {
@@ -90,9 +90,9 @@ impl CodeModeTool {
     }
 
     /// 宿主组装完成后注入注册表；工具执行经由它查工具与授权。
-    pub fn attach(&self, registry: &PluginRegistry) {
+    pub fn attach(&self, registry: &Arc<PluginRegistry>) {
         if let Ok(mut slot) = self.registry.lock() {
-            *slot = Some(shared_registry(registry));
+            *slot = Some(Arc::downgrade(registry));
         }
     }
 
@@ -101,7 +101,8 @@ impl CodeModeTool {
             .registry
             .lock()
             .map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?
-            .clone();
+            .as_ref()
+            .and_then(Weak::upgrade);
         let Some(registry) = registry else {
             // 未 attach 注册表：宿主组装遗漏属配置错误，fail closed。
             return Err(ToolError::new(ToolErrorKind::InvalidInput));
@@ -184,36 +185,6 @@ impl CodeModeTool {
     }
 }
 
-/// 注册表共享：raw 指针只借用不拥有（PluginRegistry 未实现 Clone，浅拷 BTreeMap
-/// 会双重释放）。生命周期契约：宿主保证注册表在沙箱同步执行帧内存活——生产路径
-/// RuntimeBackend 持有注册表直到会话结束，execute 全程同步不跨帧。
-/// shortcut: 借用契约靠调用方保证；若未来沙箱异步化/跨线程，必须 Arc 化注册表内部结构。
-fn shared_registry(registry: &PluginRegistry) -> Arc<SharedRegistry> {
-    Arc::new(SharedRegistry {
-        ptr: registry as *const PluginRegistry,
-    })
-}
-
-/// 只借用不拥有的注册表句柄（非 Send：借用不跨线程）。
-struct SharedRegistry {
-    ptr: *const PluginRegistry,
-}
-
-impl std::ops::Deref for SharedRegistry {
-    type Target = PluginRegistry;
-    fn deref(&self) -> &PluginRegistry {
-        // SAFETY: 见 shared_registry 的生命周期契约（同步帧内宿主持有注册表）。
-        unsafe { &*self.ptr }
-    }
-}
-
-// SAFETY: ptr 指向 Arc 分配的 PluginRegistry（宿主先 Arc 化再 attach，见 runtime.rs
-// 回填顺序），地址在 Arc 持有期内稳定；Tool: Send+Sync 约束下沙箱只在同步 execute
-// 帧内解引用，注册表只读并发访问安全。
-unsafe impl Send for SharedRegistry {}
-// SAFETY: 同上；&SharedRegistry 跨线程共享仅暴露只读 deref，无内部可变状态。
-unsafe impl Sync for SharedRegistry {}
-
 fn sandbox_error(text: &str) -> ToolError {
     if text.contains("interrupted") {
         return ToolError::new(ToolErrorKind::InvalidInput)
@@ -276,8 +247,13 @@ fn call_tool_entry(
         return format!("{{\"error\":\"cannot authorize tool: {name}\"}}");
     };
 
-    // 同一审批引擎：借用帧内 ToolContext 走 run_authorized。
-    match context.run_authorized(&action, || tool.execute(&args, context)) {
+    // 外层执行一次授权；工具内部对同一动作的授权入口复用该判定。
+    match context.run_tool_call_authorized(&action, || {
+        if Instant::now() >= deadline {
+            return Err(ToolError::new(ToolErrorKind::CommandTimeout));
+        }
+        tool.execute_for_code_mode(&args, context, deadline)
+    }) {
         Ok(value) => value.to_string(),
         Err(error) => format!("{{\"error\":\"{error}\"}}"),
     }

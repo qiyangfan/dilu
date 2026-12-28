@@ -47,10 +47,10 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           name="dilu-${version}-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${name}"
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
             name="${name}.exe"
           fi
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${name}"
           sha256sum "${name}" > "${name}.sha256"
           echo "artifact=${name}" >> "$GITHUB_OUTPUT"
         id: artifact

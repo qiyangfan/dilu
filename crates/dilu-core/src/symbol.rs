@@ -16,6 +16,7 @@ use tree_sitter::Parser;
 use crate::ToolDefinition;
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use crate::syntax;
+use crate::tools::read_policy::enforce_read_policy;
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 /// references 硬上限（防上下文爆炸，design D4）。
@@ -210,7 +211,8 @@ pub(crate) fn find_definition_in_workspace(
     use crate::tools::read_policy::DenyDecision;
     // hint 文件优先。
     if let Some(hint) = hint
-        && policy.is_denied(hint) == DenyDecision::Allowed
+        && workspace_file_is_regular(workspace, hint)
+        && policy.is_denied_in_workspace(workspace, hint) == DenyDecision::Allowed
         && let Some(content) = read_workspace_file(workspace, hint)
         && let Some(hit) = query.definition_in_file(hint, &content, symbol)?
     {
@@ -218,7 +220,9 @@ pub(crate) fn find_definition_in_workspace(
     }
     let mut hits = Vec::new();
     for path in candidate_files(workspace, hint) {
-        if policy.is_denied(&path) != DenyDecision::Allowed {
+        if !workspace_file_is_regular(workspace, &path)
+            || policy.is_denied_in_workspace(workspace, &path) != DenyDecision::Allowed
+        {
             continue;
         }
         let Some(content) = read_workspace_file(workspace, &path) else {
@@ -251,7 +255,9 @@ pub(crate) fn find_references_in_workspace(
             truncated = true;
             break;
         }
-        if policy.is_denied(&path) != DenyDecision::Allowed {
+        if !workspace_file_is_regular(workspace, &path)
+            || policy.is_denied_in_workspace(workspace, &path) != DenyDecision::Allowed
+        {
             skipped += 1;
             continue;
         }
@@ -295,11 +301,20 @@ fn candidate_files(workspace: &Dir, hint: Option<&Path>) -> Vec<PathBuf> {
 
 /// cap-std 读文件为 UTF-8 文本（失败返回 None，调用方按跳过/继续处理）。
 fn read_workspace_file(workspace: &Dir, path: &Path) -> Option<String> {
+    if !workspace_file_is_regular(workspace, path) {
+        return None;
+    }
     let mut file = workspace.open(path).ok()?;
     let mut buffer = String::new();
     use std::io::Read;
     file.read_to_string(&mut buffer).ok()?;
     Some(buffer)
+}
+
+fn workspace_file_is_regular(workspace: &Dir, path: &Path) -> bool {
+    workspace
+        .symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file())
 }
 
 /// 递归收集文本文件（跳过隐藏目录与 .git / target）。
@@ -323,14 +338,10 @@ fn collect_text_files(directory: &Dir, prefix: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         let rel = prefix.join(name);
-        if entry
-            .file_type()
-            .map(|file_type| file_type.is_dir())
-            .unwrap_or(false)
-        {
-            collect_text_files(directory, &rel, out);
-        } else {
-            out.push(rel);
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() => collect_text_files(directory, &rel, out),
+            Ok(file_type) if file_type.is_file() => out.push(rel),
+            _ => {}
         }
     }
 }
@@ -423,6 +434,9 @@ impl Tool for FindDefinitionTool {
             if policy.is_poisoned() {
                 return Err(ToolError::new(ToolErrorKind::InvalidInput)
                     .with_message(crate::tools::read_policy::POISONED_POLICY_MESSAGE.to_owned()));
+            }
+            if let Some(path) = hint.as_deref() {
+                enforce_read_policy(context, &action, path)?;
             }
             // LSP 前置缝（spec lsp-bridge）：命中标 source=lsp；不可用/未配置
             // 静默降级 AST（结果仍带 source=ast，透明不猜）。
@@ -534,6 +548,9 @@ impl Tool for FindReferencesTool {
             if policy.is_poisoned() {
                 return Err(ToolError::new(ToolErrorKind::InvalidInput)
                     .with_message(crate::tools::read_policy::POISONED_POLICY_MESSAGE.to_owned()));
+            }
+            if let Some(path) = hint.as_deref() {
+                enforce_read_policy(context, &action, path)?;
             }
             // LSP 前置缝同 find_definition：命中 source=lsp，否则降级 AST。
             let lsp_report = context
@@ -775,6 +792,40 @@ fn main() {
         assert!(
             error.to_string().contains("read policy is corrupted"),
             "poison message expected: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbol_candidates_skip_symlink_aliases_to_reserved_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("dilu-sym-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".dilu/memory"))?;
+        std::fs::write(
+            root.join(".dilu/memory/secret.rs"),
+            "fn hidden_probe() {}\n",
+        )?;
+        std::os::unix::fs::symlink(".dilu/memory/secret.rs", root.join("alias.rs"))?;
+        std::fs::write(root.join("visible.rs"), "fn visible_probe() {}\n")?;
+        let workspace = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())?;
+        let policy = crate::tools::read_policy::ReadPolicy::load(&workspace);
+
+        let paths = candidate_files(&workspace, None);
+        assert_eq!(paths, vec![PathBuf::from("visible.rs")]);
+        let hits = find_definition_in_workspace(
+            &sample(),
+            &workspace,
+            Some(Path::new("alias.rs")),
+            "hidden_probe",
+            &policy,
+        )
+        .map_err(|error| std::io::Error::other(format!("symbol lookup failed: {error:?}")))?;
+        assert!(
+            hits.is_empty(),
+            "symlink hint must not read protected source"
         );
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

@@ -309,20 +309,25 @@ impl AgentLoop {
         if let Some(allowlist) = self.tool_allowlist.as_ref() {
             all.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
         }
-        // plugin_manager 与 tool_catalog/tool_search 同型：AgentLoop 层虚拟工具，
-        // 不进注册表，但定义必须进 provider 工具面（ADR-0016 决策 3）。
-        all.push(crate::ToolDefinition {
-            name: "plugin_manager".to_owned(),
-            description: "Manage locally registered plugins: list (kind and enabled state), enable or disable one by id. Disabling shadows a plugin's tools from the model-visible tool set without deleting its registration.".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {"type": "string", "enum": ["list", "enable", "disable"]},
-                    "plugin": {"type": "string", "description": "Plugin id; required for enable and disable."}
-                }
-            }),
-        });
+        // plugin_manager 不进注册表；仍按 allowlist 控制可见面与执行面一致。
+        if self
+            .tool_allowlist
+            .as_ref()
+            .is_none_or(|allowlist| allowlist.iter().any(|name| name == "plugin_manager"))
+        {
+            all.push(crate::ToolDefinition {
+                name: "plugin_manager".to_owned(),
+                description: "Manage locally registered plugins: list (kind and enabled state), enable or disable one by id. Disabling shadows a plugin's tools from the model-visible tool set without deleting its registration.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": ["list", "enable", "disable"]},
+                        "plugin": {"type": "string", "description": "Plugin id; required for enable and disable."}
+                    }
+                }),
+            });
+        }
         let catalog_mode = self.visible_tools == VisibleTools::CatalogWithSearch
             && all.len() >= TOOL_CATALOG_THRESHOLD;
         if !catalog_mode {
@@ -334,10 +339,10 @@ impl AgentLoop {
             .iter()
             .find(|definition| definition.name == "plugin_manager")
             .cloned();
-        let code_mode_definition = self
-            .registry
-            .tool("code_mode")
-            .map(|tool| tool.definition());
+        let code_mode_definition = all
+            .iter()
+            .find(|definition| definition.name == "code_mode")
+            .cloned();
         let mut visible = Vec::with_capacity(4);
         visible.push(crate::ToolDefinition {
             name: "tool_catalog".to_owned(),
@@ -3275,6 +3280,48 @@ mod tests {
         assert!(!tools.iter().any(|def| def.name == "tool_catalog"));
         assert!(!tools.iter().any(|def| def.name == "tool_search"));
         assert!(tools.iter().any(|def| def.name == "plugin_manager"));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_allowlist_filters_special_tools_from_visible_definitions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, _) = catalog_agent_fixture(requests, "probe_tool", 11);
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        registry.register(crate::tools::codemode::CodeModeTool::new(
+            crate::tools::codemode::CodeModeLimits::default(),
+        ))?;
+        let mut allowlist = vec!["probe_tool".to_owned()];
+        allowlist.extend((0..11).map(|index| format!("filler_{index}")));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            std::env::temp_dir(),
+            Arc::new(AllowAll),
+        )
+        .with_tool_allowlist(Some(allowlist))
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch);
+
+        let tools = agent.visible_tool_definitions();
+
+        assert!(
+            tools
+                .iter()
+                .any(|definition| definition.name == "tool_catalog")
+        );
+        assert!(
+            !tools
+                .iter()
+                .any(|definition| definition.name == "plugin_manager")
+        );
+        assert!(
+            !tools
+                .iter()
+                .any(|definition| definition.name == "code_mode")
+        );
         Ok(())
     }
 

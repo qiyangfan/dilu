@@ -41,17 +41,33 @@ impl Accept for std::os::unix::net::UnixListener {
 /// 被接受流的缝：恢复阻塞模式。与 `Accept` 同理，两种流没有共同 trait。
 trait AcceptedStream {
     fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()>;
+    fn try_clone(&self) -> std::io::Result<Self>
+    where
+        Self: Sized;
+    fn shutdown(&self) -> std::io::Result<()>;
 }
 
 impl AcceptedStream for TcpStream {
     fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
         TcpStream::set_nonblocking(self, nonblocking)
     }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        TcpStream::try_clone(self)
+    }
+    fn shutdown(&self) -> std::io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Both)
+    }
 }
 
 impl AcceptedStream for std::os::unix::net::UnixStream {
     fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
         std::os::unix::net::UnixStream::set_nonblocking(self, nonblocking)
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        std::os::unix::net::UnixStream::try_clone(self)
+    }
+    fn shutdown(&self) -> std::io::Result<()> {
+        std::os::unix::net::UnixStream::shutdown(self, std::net::Shutdown::Both)
     }
 }
 
@@ -66,6 +82,9 @@ where
     // 每条连接线程都要拿到 handler，Arc 克隆共享（原先各循环逐连接克隆
     // 捕获变量，语义等价）。
     let handler = std::sync::Arc::new(handler);
+    let active = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut workers = Vec::new();
+    let mut next_id = 0usize;
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -76,16 +95,52 @@ where
                 // macOS/BSD 上 accept 返回的 socket 继承 listener 的非阻塞
                 // 标志；pump 线程需要阻塞式读写，先恢复。
                 stream.set_nonblocking(false).ok();
+                let tracked_stream = match stream.try_clone() {
+                    Ok(stream) => stream,
+                    Err(_) => continue,
+                };
+                let id = next_id;
+                next_id = next_id.wrapping_add(1);
+                active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(id, tracked_stream);
                 let handler = std::sync::Arc::clone(&handler);
-                std::thread::spawn(move || handler(stream));
+                let active_connections = std::sync::Arc::clone(&active);
+                workers.push(std::thread::spawn(move || {
+                    handler(stream);
+                    active_connections
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&id);
+                }));
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Err(_) => break,
         }
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let worker = workers.remove(index);
+                let _ = worker.join();
+            } else {
+                index += 1;
+            }
+        }
     }
     listener.set_nonblocking(false).ok();
+    for stream in active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+    {
+        let _ = stream.shutdown();
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
 }
 
 /// 三类监听句柄（EgressProxy/SocketBridge/NamespaceRelay）共有的收尾语义：
@@ -574,6 +629,34 @@ mod tests {
         client.read_exact(&mut echo).unwrap();
         assert_eq!(&echo, b"ping");
         proxy.stop();
+    }
+
+    #[test]
+    fn stopping_proxy_closes_and_joins_active_tunnels() {
+        let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_thread = std::thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let resolver = Arc::new(CountingResolver::new(&[("api.example.com", "127.0.0.1")]));
+        let proxy = EgressProxy::spawn(
+            AllowList::parse(&format!("api.example.com:{upstream_port}")),
+            resolver,
+        )
+        .unwrap();
+        let mut client = connect_via(&proxy, &format!("api.example.com:{upstream_port}"))
+            .expect("allowed host must tunnel");
+
+        proxy.stop();
+
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        upstream_thread.join().unwrap();
     }
 
     #[test]

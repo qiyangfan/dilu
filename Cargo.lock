@@ -408,6 +408,7 @@ dependencies = [
  "dilu-core",
  "lsp-server",
  "serde_json",
+ "url",
 ]
 
 [[package]]

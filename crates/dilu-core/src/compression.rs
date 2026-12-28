@@ -931,6 +931,10 @@ pub trait SearchIndex: Send + Sync {
     fn remove(&self, id: &str);
     /// 返回包含全部查询词（任一位置、大小写不敏感）的消息 id，按插入序。
     fn search(&self, query: &str) -> Vec<String>;
+    /// 可选的子串候选超集；None 表示调用方必须完整扫描。
+    fn substring_candidates(&self, _query: &str) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// 内存倒排实现：空白+标点切词、小写归一。无外部依赖（tasks 5.3：
@@ -946,6 +950,9 @@ struct InvertedIndexInner {
     postings: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// id → 归一化词集（remove 时反查要摘掉的 posting）。
     doc_terms: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// 连续三字符 → 含该片段的消息，用作子串检索的无漏候选集。
+    substring_postings: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    doc_grams: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// 插入序（search 输出按 journal 顺序稳定）。
     order: Vec<String>,
 }
@@ -967,10 +974,19 @@ fn tokenize(text: &str) -> Vec<String> {
     terms
 }
 
+fn character_trigrams(text: &str) -> std::collections::BTreeSet<String> {
+    let characters: Vec<char> = text.chars().collect();
+    characters
+        .windows(3)
+        .map(|window| window.iter().copied().collect())
+        .collect()
+}
+
 impl SearchIndex for InvertedSearchIndex {
     fn put(&self, id: &str, text: &str) {
         let truncated: String = text.chars().take(SEARCH_INDEX_ENTRY_LIMIT_CHARS).collect();
         let terms: std::collections::BTreeSet<String> = tokenize(&truncated).into_iter().collect();
+        let grams = character_trigrams(&truncated.to_lowercase());
         let mut inner = match self.inner.lock() {
             Ok(inner) => inner,
             Err(poisoned) => poisoned.into_inner(),
@@ -986,7 +1002,15 @@ impl SearchIndex for InvertedSearchIndex {
                 .or_default()
                 .insert(id.to_owned());
         }
+        for gram in &grams {
+            inner
+                .substring_postings
+                .entry(gram.clone())
+                .or_default()
+                .insert(id.to_owned());
+        }
         inner.doc_terms.insert(id.to_owned(), terms);
+        inner.doc_grams.insert(id.to_owned(), grams);
         match existing_position {
             Some(position) => inner.order.insert(position, id.to_owned()),
             None => inner.order.push(id.to_owned()),
@@ -1030,6 +1054,36 @@ impl SearchIndex for InvertedSearchIndex {
             .cloned()
             .collect()
     }
+
+    fn substring_candidates(&self, query: &str) -> Option<Vec<String>> {
+        let grams = character_trigrams(&query.to_lowercase());
+        if grams.is_empty() {
+            return None;
+        }
+        let inner = match self.inner.lock() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut hits: Option<std::collections::BTreeSet<String>> = None;
+        for gram in grams {
+            let Some(posting) = inner.substring_postings.get(&gram) else {
+                return Some(Vec::new());
+            };
+            hits = Some(match hits {
+                None => posting.clone(),
+                Some(existing) => existing.intersection(posting).cloned().collect(),
+            });
+        }
+        let hits = hits.unwrap_or_default();
+        Some(
+            inner
+                .order
+                .iter()
+                .filter(|id| hits.contains(*id))
+                .cloned()
+                .collect(),
+        )
+    }
 }
 
 impl InvertedSearchIndex {
@@ -1041,6 +1095,16 @@ impl InvertedSearchIndex {
                     posting.remove(id);
                     if posting.is_empty() {
                         inner.postings.remove(&term);
+                    }
+                }
+            }
+        }
+        if let Some(grams) = inner.doc_grams.remove(id) {
+            for gram in grams {
+                if let Some(posting) = inner.substring_postings.get_mut(&gram) {
+                    posting.remove(id);
+                    if posting.is_empty() {
+                        inner.substring_postings.remove(&gram);
                     }
                 }
             }

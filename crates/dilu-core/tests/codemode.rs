@@ -52,7 +52,7 @@ fn context_with(tier: PermissionTier, ws: &TempWorkspace) -> ToolContext {
 }
 
 /// 把注册表 attach 进 CodeModeTool（生产路径同款：构建后 attach）。
-fn attached_tool(registry: &PluginRegistry) -> Result<CodeModeTool, ToolError> {
+fn attached_tool(registry: &std::sync::Arc<PluginRegistry>) -> Result<CodeModeTool, ToolError> {
     let tool = CodeModeTool::new(CodeModeLimits::default());
     tool.attach(registry);
     Ok(tool)
@@ -95,7 +95,7 @@ fn tool_result(value: Result<Value, ToolError>) -> Value {
 #[test]
 fn sandbox_denies_host_direct_access() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = attached_tool(&registry).expect("tool");
     // 入口按执行类审批（P2-5）：进入沙箱本身要求命令档。
     let context = context_with(PermissionTier::CommandExecution, &ws);
@@ -115,7 +115,7 @@ fn sandbox_denies_host_direct_access() -> std::io::Result<()> {
 #[test]
 fn script_return_value_round_trips() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = attached_tool(&registry).expect("tool");
     let context = context_with(PermissionTier::CommandExecution, &ws);
 
@@ -162,6 +162,7 @@ fn facade_authorization_denies_blocked_action_and_keeps_script_running() -> std:
     registry
         .register(dilu_core::tools::WriteFileTool)
         .expect("register write tool");
+    let registry = std::sync::Arc::new(registry);
     let tool = attached_tool(&registry).expect("tool");
     let authorizer =
         std::sync::Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
@@ -184,6 +185,50 @@ fn facade_authorization_denies_blocked_action_and_keeps_script_running() -> std:
     Ok(())
 }
 
+#[test]
+fn facade_authorizes_each_tool_action_once() -> std::io::Result<()> {
+    use dilu_core::approval::{ApprovalDecision, ApprovalInterceptor};
+    use dilu_core::tools::ToolAction;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountWriteApprovals(std::sync::Arc<AtomicUsize>);
+    impl ApprovalInterceptor for CountWriteApprovals {
+        fn decide(&self, action: &ToolAction, _: PermissionTier) -> ApprovalDecision {
+            if matches!(action, ToolAction::WriteFile { .. }) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            ApprovalDecision::Allow
+        }
+    }
+
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(dilu_core::tools::WriteFileTool)
+        .expect("register write tool");
+    let registry = std::sync::Arc::new(registry);
+    let tool = attached_tool(&registry).expect("tool");
+    let authorizer =
+        std::sync::Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let approval_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let context = match ToolContext::build(&ws.0, authorizer)
+        .with_approval_opt(Some(std::sync::Arc::new(CountWriteApprovals(
+            std::sync::Arc::clone(&approval_calls),
+        ))))
+        .finish()
+    {
+        Ok(context) => context,
+        Err(_) => unreachable!(),
+    };
+
+    let code = r#"call_tool("write_file", JSON.stringify({path: "once.txt", content: "ok"}));"#;
+    let _ = tool_result(tool.execute(&json!({"code": code}), &context));
+
+    assert_eq!(approval_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(ws.0.join("once.txt"))?, b"ok");
+    Ok(())
+}
+
 /// 命令档位下同一调用走授权引擎成功——证明门面真的执行了注册表工具。
 #[test]
 fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
@@ -196,6 +241,7 @@ fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
     registry
         .register(dilu_core::tools::ReadFileTool)
         .expect("register read tool");
+    let registry = std::sync::Arc::new(registry);
     let tool = attached_tool(&registry).expect("tool");
     let context = context_with(PermissionTier::CommandExecution, &ws);
 
@@ -214,7 +260,7 @@ fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
 #[test]
 fn unknown_tool_returns_error_json() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = attached_tool(&registry).expect("tool");
     let context = context_with(PermissionTier::CommandExecution, &ws);
 
@@ -236,7 +282,7 @@ fn unknown_tool_returns_error_json() -> std::io::Result<()> {
 #[test]
 fn infinite_loop_hits_hard_timeout() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = CodeModeTool::new(CodeModeLimits {
         timeout: std::time::Duration::from_millis(500),
         ..CodeModeLimits::default()
@@ -250,6 +296,21 @@ fn infinite_loop_hits_hard_timeout() -> std::io::Result<()> {
     Ok(())
 }
 
+/// 注册表所有者释放后，弱引用必须失效关闭，不能解引用失效地址。
+#[test]
+fn released_registry_fails_closed() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let registry = std::sync::Arc::new(PluginRegistry::default());
+    let tool = CodeModeTool::new(CodeModeLimits::default());
+    tool.attach(&registry);
+    drop(registry);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
+
+    let result = tool_result(tool.execute(&json!({"code": "1"}), &context));
+    assert!(result.get("error").is_some(), "实际输出：{result}");
+    Ok(())
+}
+
 /// call_tool 次数超限后门面拒绝后续调用。
 #[test]
 fn call_budget_exhausted() -> std::io::Result<()> {
@@ -258,6 +319,7 @@ fn call_budget_exhausted() -> std::io::Result<()> {
     registry
         .register(dilu_core::tools::ReadFileTool)
         .expect("register read tool");
+    let registry = std::sync::Arc::new(registry);
     let tool = CodeModeTool::new(CodeModeLimits {
         max_tool_calls: 3,
         ..CodeModeLimits::default()
@@ -279,11 +341,42 @@ fn call_budget_exhausted() -> std::io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn code_mode_caps_command_runtime_to_remaining_budget() -> std::io::Result<()> {
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(dilu_core::tools::BashTool::new("/bin/sh", Vec::new()))
+        .expect("register bash tool");
+    let registry = std::sync::Arc::new(registry);
+    let tool = CodeModeTool::new(CodeModeLimits {
+        timeout: std::time::Duration::from_millis(1500),
+        ..CodeModeLimits::default()
+    });
+    tool.attach(&registry);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
+    let started = std::time::Instant::now();
+
+    let result = tool_result(tool.execute(
+        &json!({"code": "JSON.stringify({outcome: call_tool('bash', JSON.stringify({command: 'exec /bin/sleep 5'}))})"}),
+        &context,
+    ));
+
+    assert!(
+        result["outcome"]
+            .as_str()
+            .is_some_and(|text| text.contains("command exceeded its timeout")),
+        "command should stop at the code mode deadline: {result}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    Ok(())
+}
+
 /// 内存超限返回可读错误（大字符串撑爆 memory limit）。
 #[test]
 fn memory_breach_returns_error() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = CodeModeTool::new(CodeModeLimits {
         memory_limit_bytes: 1 << 20, // 1 MiB，快速触发
         ..CodeModeLimits::default()
@@ -302,7 +395,7 @@ fn memory_breach_returns_error() -> std::io::Result<()> {
 #[test]
 fn missing_code_rejected() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = attached_tool(&registry).expect("tool");
     let context = context_with(PermissionTier::ReadOnly, &ws);
     let outcome = tool.execute(&json!({}), &context);
@@ -340,7 +433,7 @@ fn code_mode_tool_descriptor_and_definition() {
 #[test]
 fn code_mode_entry_is_denied_for_read_only_tier() {
     let ws = TempWorkspace::new().unwrap();
-    let registry = PluginRegistry::default();
+    let registry = std::sync::Arc::new(PluginRegistry::default());
     let tool = attached_tool(&registry).unwrap();
     let context = context_with(PermissionTier::ReadOnly, &ws);
     let result = tool.execute(&json!({"code": "1+1"}), &context);

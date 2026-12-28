@@ -2,15 +2,15 @@
 //! 工具操作 `ContextControl` 内存态；overlay 差量由 AgentLoop 对账写回 journal。
 //! 崩溃时最多丢一次压缩，原文永不丢（宪法 Article 4 的失败方向）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 use crate::Message;
 use crate::compression::{
-    ContextRestoration, FallbackView, SummaryExecutor, SummaryFallback, SummaryInput,
-    SummaryOverlay,
+    ContextRestoration, FallbackView, SEARCH_INDEX_ENTRY_LIMIT_CHARS, SummaryExecutor,
+    SummaryFallback, SummaryInput, SummaryOverlay,
 };
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
@@ -162,31 +162,25 @@ impl ContextControl {
 
     /// 把 journal 最新快照重新灌入控制态（每轮工具循环前调用）。
     /// journal 是唯一事实源；工具只改工作副本，重建保证消息 ID 与真实记录对齐。
-    /// 索引已装配时同步重建：全量重灌（put 全幂等、先摘旧词），存储零改写
-    /// （5.1 先级单测锚点：索引删除后从会话记录重建且不碰会话文件）。
+    /// 快照与索引在同一锁内重建，避免搜索读到新快照和旧索引的组合。
     pub fn reload(
         &self,
         message_ids: Vec<String>,
         messages: Vec<Message>,
         overlays: Vec<SummaryOverlay>,
     ) {
-        let rebuild_index = {
-            let mut state = match self.state.lock() {
-                Ok(state) => state,
-                Err(_) => return,
-            };
-            state.message_ids = message_ids;
-            state.messages = messages;
-            state.overlays = overlays;
-            state.search_index.is_some()
+        let Ok(mut state) = self.state.lock() else {
+            return;
         };
-        if rebuild_index
-            && let Ok(state) = self.state.lock()
-            && let Some(index) = state.search_index.as_ref()
-        {
+        if let Some(index) = state.search_index.as_ref() {
             for id in &state.message_ids {
                 index.remove(id);
             }
+        }
+        state.message_ids = message_ids;
+        state.messages = messages;
+        state.overlays = overlays;
+        if let Some(index) = state.search_index.as_ref() {
             for (id, message) in state.message_ids.iter().zip(&state.messages) {
                 index.put(id, &message.content);
             }
@@ -196,6 +190,14 @@ impl ContextControl {
     /// 装配检索索引（5.2）：会话构造期一次性接线；None 保持线性兜底。
     pub fn set_search_index(&self, index: Arc<dyn crate::compression::SearchIndex>) {
         if let Ok(mut state) = self.state.lock() {
+            if let Some(previous) = state.search_index.take() {
+                for id in &state.message_ids {
+                    previous.remove(id);
+                }
+            }
+            for (id, message) in state.message_ids.iter().zip(&state.messages) {
+                index.put(id, &message.content);
+            }
             state.search_index = Some(index);
         }
     }
@@ -346,22 +348,15 @@ impl Tool for ContextCompressTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
-        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
-        // context_status 同口径（compress/decompress/search 旧实现零授权）。
-        context.read_authorized(
-            &self
-                .action(input, context)
-                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
-        )?;
-        let start_id = input
-            .get("source_start_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        let end_id = input
-            .get("source_end_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
         with_state(context, |state| {
+            let start_id = input
+                .get("source_start_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+            let end_id = input
+                .get("source_end_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
             let start = state
                 .message_ids
                 .iter()
@@ -561,18 +556,11 @@ impl Tool for ContextDecompressTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
-        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
-        // context_status 同口径（compress/decompress/search 旧实现零授权）。
-        context.read_authorized(
-            &self
-                .action(input, context)
-                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
-        )?;
-        let index = input
-            .get("overlay_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
         with_state(context, |state| {
+            let index = input
+                .get("overlay_index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
             let index =
                 usize::try_from(index).map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?;
             if index >= state.overlays.len() {
@@ -619,36 +607,25 @@ impl Tool for ContextSearchTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
-        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
-        // context_status 同口径（compress/decompress/search 旧实现零授权）。
-        context.read_authorized(
-            &self
-                .action(input, context)
-                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
-        )?;
-        let query = input
-            .get("query")
-            .and_then(Value::as_str)
-            .filter(|query| !query.trim().is_empty())
-            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        let needle = query.to_lowercase();
         with_state(context, |state| {
-            // 索引优先（5.2）：索引可用时先倒排取候选 id，再对候选生成
-            // 片段；索引未启用（None）或与当前消息集不齐（重建间隙）时
-            // 回退既有线性扫描。两路同一片段/标注结构。
-            let index_candidates: Option<Vec<usize>> = state.search_index.as_ref().map(|index| {
-                state
-                    .message_ids
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, id)| index.search(query).iter().any(|hit| hit == *id))
-                    .map(|(index, _)| index)
-                    .collect()
-            });
+            let query = input
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|query| !query.trim().is_empty())
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+            let needle = query.to_lowercase();
+            let candidates = state
+                .search_index
+                .as_ref()
+                .and_then(|index| index.substring_candidates(query))
+                .map(|ids| ids.into_iter().collect::<HashSet<String>>());
+            let hidden = hidden_indexes(state);
             let mut matches = Vec::new();
             for (index, message) in state.messages.iter().enumerate() {
-                if let Some(candidates) = &index_candidates
-                    && !candidates.contains(&index)
+                if candidates
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&state.message_ids[index]))
+                    && message.content.chars().count() <= SEARCH_INDEX_ENTRY_LIMIT_CHARS
                 {
                     continue;
                 }
@@ -661,23 +638,11 @@ impl Tool for ContextSearchTool {
                     "message_id": state.message_ids[index],
                     "role": format!("{:?}", message.role),
                     "snippet": snippet,
-                    "compressed": true,
+                    "compressed": hidden[index],
                 }));
                 if matches.len() >= SEARCH_MATCH_LIMIT {
                     break;
                 }
-            }
-            // 标注命中是否当前在视图里（按消息序号对齐）
-            let hidden = hidden_indexes(state);
-            let mut matched_index = 0;
-            for (index, message) in state.messages.iter().enumerate() {
-                if !message.content.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                if let Some(entry) = matches.get_mut(matched_index) {
-                    entry["compressed"] = json!(hidden[index]);
-                }
-                matched_index += 1;
             }
             Ok(json!({"matches": matches}))
         })
@@ -754,7 +719,7 @@ mod tests {
         ContextCompressTool, ContextControl, ContextDecompressTool, ContextSearchTool,
         ContextStatusTool, OverlayUpdate,
     };
-    use crate::compression::{SummaryError, SummaryExecutor, SummaryInput};
+    use crate::compression::{SearchIndex, SummaryError, SummaryExecutor, SummaryInput};
     use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor};
     use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
     use crate::{Message, Role};
@@ -770,6 +735,36 @@ mod tests {
     impl crate::tools::ToolAuthorizer for AllowAll {
         fn authorize(&self, _: &crate::tools::ToolAction) -> crate::tools::AuthorizationDecision {
             crate::tools::AuthorizationDecision::Allowed
+        }
+    }
+
+    struct CountingAuthorizer(Arc<AtomicUsize>);
+
+    impl crate::tools::ToolAuthorizer for CountingAuthorizer {
+        fn authorize(&self, _: &crate::tools::ToolAction) -> crate::tools::AuthorizationDecision {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            crate::tools::AuthorizationDecision::Allowed
+        }
+    }
+
+    struct CountingSearchIndex {
+        search_calls: Arc<AtomicUsize>,
+        hits: Vec<String>,
+    }
+
+    impl SearchIndex for CountingSearchIndex {
+        fn put(&self, _: &str, _: &str) {}
+
+        fn remove(&self, _: &str) {}
+
+        fn search(&self, _: &str) -> Vec<String> {
+            self.search_calls.fetch_add(1, Ordering::Relaxed);
+            self.hits.clone()
+        }
+
+        fn substring_candidates(&self, _: &str) -> Option<Vec<String>> {
+            self.search_calls.fetch_add(1, Ordering::Relaxed);
+            Some(self.hits.clone())
         }
     }
 
@@ -1231,7 +1226,7 @@ mod tests {
 
     // ---- 本地检索索引（auto-compression-economics 5.1/5.2）----
 
-    use crate::compression::{InvertedSearchIndex, SearchIndex};
+    use crate::compression::InvertedSearchIndex;
 
     /// 多字节内容命中（P1-1）：snippet 窗口按字符边界截取，命中点回退
     /// 20 字节落在字符内部时不得 panic（旧实现按裸字节切片，中文长句
@@ -1313,6 +1308,141 @@ mod tests {
             !via_index["matches"].as_array().expect("matches").is_empty(),
             "index path must still hit"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_context_search_preserves_substring_matches() -> Result<(), ToolError> {
+        let indexed = Arc::new(ContextControl::new(
+            vec!["message-0".to_owned()],
+            vec![message(Role::User, "alphabet soup")],
+            Vec::new(),
+            None,
+        ));
+        indexed.set_search_index(Arc::new(InvertedSearchIndex::default()));
+        indexed.reload(
+            vec!["message-0".to_owned()],
+            vec![message(Role::User, "alphabet soup")],
+            Vec::new(),
+        );
+        let fallback = Arc::new(ContextControl::new(
+            vec!["message-0".to_owned()],
+            vec![message(Role::User, "alphabet soup")],
+            Vec::new(),
+            None,
+        ));
+        let (workspace, indexed_context) = context_with(&indexed)?;
+        let fallback_context = ToolContext::with_context_control(
+            &workspace.0,
+            Arc::new(AllowAll),
+            Arc::clone(&fallback),
+        )?;
+
+        let via_index = ContextSearchTool.execute(&json!({"query": "lph"}), &indexed_context)?;
+        let via_fallback =
+            ContextSearchTool.execute(&json!({"query": "lph"}), &fallback_context)?;
+        assert_eq!(via_index, via_fallback);
+        assert_eq!(via_index["matches"].as_array().map(Vec::len), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_context_search_keeps_substrings_inside_longer_words() -> Result<(), ToolError> {
+        let ids = vec!["message-0".to_owned(), "message-1".to_owned()];
+        let messages = vec![
+            message(Role::User, "pass phrase"),
+            message(Role::User, "password field"),
+        ];
+        let indexed = Arc::new(ContextControl::new(
+            ids.clone(),
+            messages.clone(),
+            Vec::new(),
+            None,
+        ));
+        indexed.set_search_index(Arc::new(InvertedSearchIndex::default()));
+        indexed.reload(ids, messages, Vec::new());
+        let fallback = Arc::new(ContextControl::new(
+            vec!["message-0".to_owned(), "message-1".to_owned()],
+            vec![
+                message(Role::User, "pass phrase"),
+                message(Role::User, "password field"),
+            ],
+            Vec::new(),
+            None,
+        ));
+        let (workspace, indexed_context) = context_with(&indexed)?;
+        let fallback_context =
+            ToolContext::with_context_control(&workspace.0, Arc::new(AllowAll), fallback)?;
+
+        let via_index = ContextSearchTool.execute(&json!({"query": "pass"}), &indexed_context)?;
+        let via_fallback =
+            ContextSearchTool.execute(&json!({"query": "pass"}), &fallback_context)?;
+        assert_eq!(via_index, via_fallback);
+        assert_eq!(via_index["matches"].as_array().map(Vec::len), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn context_search_queries_index_once_per_request() -> Result<(), ToolError> {
+        let control = Arc::new(ContextControl::new(
+            vec![
+                "message-0".to_owned(),
+                "message-1".to_owned(),
+                "message-2".to_owned(),
+            ],
+            vec![
+                message(Role::User, "unrelated"),
+                message(Role::User, "needle in indexed result"),
+                message(Role::User, "another unrelated message"),
+            ],
+            Vec::new(),
+            None,
+        ));
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        control.set_search_index(Arc::new(CountingSearchIndex {
+            search_calls: Arc::clone(&search_calls),
+            hits: vec!["message-1".to_owned()],
+        }));
+        let (_workspace, context) = context_with(&control)?;
+
+        let result = ContextSearchTool.execute(&json!({"query": "needle"}), &context)?;
+
+        assert_eq!(result["matches"].as_array().map(Vec::len), Some(1));
+        assert_eq!(search_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn context_search_authorizes_once() -> Result<(), ToolError> {
+        let control = Arc::new(control_with_messages(None));
+        let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        let authorizer = Arc::new(CountingAuthorizer(Arc::new(AtomicUsize::new(0))));
+        let context = ToolContext::with_context_control(&workspace.0, authorizer.clone(), control)?;
+
+        ContextSearchTool.execute(&json!({"query": "alpha"}), &context)?;
+
+        assert_eq!(authorizer.0.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn context_tools_authorize_once_before_rejecting_invalid_input() -> Result<(), ToolError> {
+        let control = Arc::new(control_with_messages(None));
+        let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> =
+            Arc::new(CountingAuthorizer(Arc::clone(&calls)));
+        let context = ToolContext::with_context_control(&workspace.0, authorizer, control)?;
+
+        let results = [
+            ContextCompressTool.execute(&json!({}), &context),
+            ContextDecompressTool.execute(&json!({}), &context),
+            ContextSearchTool.execute(&json!({"query": "  "}), &context),
+        ];
+        assert!(results.iter().all(
+            |result| matches!(result, Err(error) if error.kind == ToolErrorKind::InvalidInput)
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         Ok(())
     }
 

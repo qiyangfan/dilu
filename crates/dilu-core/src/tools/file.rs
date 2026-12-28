@@ -157,7 +157,7 @@ impl Tool for WriteFileTool {
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
-        reject_reserved_memory_path(&path)?;
+        reject_reserved_memory_path(context.workspace(), &path)?;
         let content = input
             .get("content")
             .and_then(Value::as_str)
@@ -221,7 +221,7 @@ impl Tool for EditFileTool {
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
-        reject_reserved_memory_path(&path)?;
+        reject_reserved_memory_path(context.workspace(), &path)?;
         let line = input
             .get("line")
             .and_then(Value::as_u64)
@@ -321,14 +321,28 @@ pub(crate) fn is_credential_like_path(path: &Path) -> bool {
 /// 通用写与编辑在此拦截，否则守护可被 `write_file` 直写绕过（memory-files P1）。
 /// 判定走归一化后的段序列（P0-1 单源 normalized_path_segments）：裸首段比对
 /// 会被 `./`、`a/../` 伪装前缀骗过（cap-std 打开时落点照常在保留区）。
-fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
+fn reject_reserved_memory_path(workspace: &Dir, path: &Path) -> Result<(), ToolError> {
     let segments = crate::tools::read_policy::normalized_path_segments(path);
     // 大小写不敏感：macOS/Windows 文件系统不区分大小写，
     // 字节精确比较会被 `.DILU/memory` 绕过（review recycle-bin-delete P1）。
     let is_reserved = segments.len() >= 2
         && segments[0].is_some_and(|first| first.eq_ignore_ascii_case(".dilu"))
         && segments[1].is_some_and(|second| second.eq_ignore_ascii_case("memory"));
-    if is_reserved {
+    let resolves_into_memory = workspace
+        .canonicalize(Path::new(".dilu/memory"))
+        .ok()
+        .and_then(|memory_root| {
+            let parent_path = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            workspace
+                .canonicalize(parent_path)
+                .ok()
+                .map(|resolved_parent| resolved_parent.starts_with(memory_root))
+        })
+        .unwrap_or(false);
+    if is_reserved || resolves_into_memory {
         return Err(
             ToolError::new(ToolErrorKind::InvalidInput).with_message(String::from(
                 "paths under .dilu/memory are reserved for memory tools (memory_read/memory_write/memory_index)",
@@ -360,7 +374,7 @@ fn assert_recyclable(
             ToolError::new(ToolErrorKind::InvalidInput)
         });
     }
-    reject_reserved_memory_path(path)?;
+    reject_reserved_memory_path(context.workspace(), path)?;
     if path_starts_with_dilu(path) {
         return Err(if detailed {
             ToolError::new(ToolErrorKind::InvalidInput).with_message(String::from(
@@ -1163,6 +1177,27 @@ mod tests {
                 .execute(&json!({"path": path, "content": "ok"}), &context)
                 .unwrap_or_else(|error| panic!("path {path} should be writable: {error}"));
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generic_write_rejects_symlink_into_reserved_memory() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::create_dir_all(workspace_path.join(".dilu/memory"))?;
+        std::os::unix::fs::symlink(".dilu/memory", workspace_path.join("memory-alias"))?;
+        let context = ToolContext::new(&workspace_path, Arc::new(AllowAll))?;
+
+        let result = WriteFileTool.execute(
+            &json!({"path": "memory-alias/topic.md", "content": "blocked"}),
+            &context,
+        );
+        assert!(
+            matches!(&result, Err(error) if error.kind == ToolErrorKind::InvalidInput),
+            "write through a reserved-directory alias must be rejected: {result:?}"
+        );
+        assert!(!workspace_path.join(".dilu/memory/topic.md").exists());
         Ok(())
     }
 

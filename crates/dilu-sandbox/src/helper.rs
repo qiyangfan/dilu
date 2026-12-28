@@ -93,7 +93,7 @@ impl HelperRequest {
                 .get(*cursor..end)
                 .ok_or(HelperProtocolError::Truncated)?;
             *cursor = end;
-            Ok(slice.try_into().expect("slice length checked above"))
+            slice.try_into().map_err(|_| HelperProtocolError::Truncated)
         }
         let version = u32::from_le_bytes(take::<4>(bytes, &mut cursor)?);
         if version != HELPER_PROTOCOL_VERSION {
@@ -135,6 +135,135 @@ impl HelperRequest {
             workspace,
             git_metadata,
             target_argv,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+const HELPER_LAUNCH_PROTOCOL_VERSION: u32 = 2;
+
+/// helper 启动策略的内部传输层。公开的 v1 `HelperRequest` 保持原样，
+/// v2 仅增加调用方已经选定的网络开关和只读根。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub(crate) struct HelperLaunchRequest {
+    pub(crate) request: HelperRequest,
+    pub(crate) network_enabled: bool,
+    /// `None` 仅用于兼容旧 v1 请求；`Some([])` 是调用方明确传入空列表。
+    pub(crate) readonly_roots: Option<Vec<Vec<u8>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HelperLaunchRequest {
+    pub(crate) fn new(
+        request: HelperRequest,
+        network_enabled: bool,
+        readonly_roots: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            request,
+            network_enabled,
+            readonly_roots: Some(readonly_roots),
+        }
+    }
+
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, HelperProtocolError> {
+        let request = self.request.encode()?;
+        let roots = self.readonly_roots.as_deref().unwrap_or_default();
+        let root_count = u32::try_from(roots.len()).map_err(|_| HelperProtocolError::TooLarge)?;
+        let request_len =
+            u32::try_from(request.len()).map_err(|_| HelperProtocolError::TooLarge)?;
+        let mut out = Vec::with_capacity(13 + request.len());
+        out.extend_from_slice(&HELPER_LAUNCH_PROTOCOL_VERSION.to_le_bytes());
+        out.push(u8::from(self.network_enabled));
+        out.extend_from_slice(&root_count.to_le_bytes());
+        out.extend_from_slice(&request_len.to_le_bytes());
+        out.extend_from_slice(&request);
+        for root in roots {
+            let len = u32::try_from(root.len()).map_err(|_| HelperProtocolError::TooLarge)?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(root);
+        }
+        if out.len() > HELPER_REQUEST_MAX_BYTES {
+            return Err(HelperProtocolError::TooLarge);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HelperProtocolError> {
+        if bytes.len() > HELPER_REQUEST_MAX_BYTES {
+            return Err(HelperProtocolError::TooLarge);
+        }
+        let version = bytes
+            .get(..4)
+            .ok_or(HelperProtocolError::Truncated)?
+            .try_into()
+            .map(u32::from_le_bytes)
+            .map_err(|_| HelperProtocolError::Truncated)?;
+        match version {
+            HELPER_PROTOCOL_VERSION => {
+                return Ok(Self {
+                    request: HelperRequest::decode(bytes)?,
+                    network_enabled: false,
+                    readonly_roots: None,
+                });
+            }
+            HELPER_LAUNCH_PROTOCOL_VERSION => {}
+            other => return Err(HelperProtocolError::Version(other)),
+        }
+
+        let mut cursor = 4usize;
+        fn take<const N: usize>(
+            bytes: &[u8],
+            cursor: &mut usize,
+        ) -> Result<[u8; N], HelperProtocolError> {
+            let end = cursor
+                .checked_add(N)
+                .ok_or(HelperProtocolError::Truncated)?;
+            let slice = bytes
+                .get(*cursor..end)
+                .ok_or(HelperProtocolError::Truncated)?;
+            *cursor = end;
+            slice.try_into().map_err(|_| HelperProtocolError::Truncated)
+        }
+
+        let network_enabled = match take::<1>(bytes, &mut cursor)?[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(HelperProtocolError::Truncated),
+        };
+        let root_count = u32::from_le_bytes(take::<4>(bytes, &mut cursor)?) as usize;
+        let request_len = u32::from_le_bytes(take::<4>(bytes, &mut cursor)?) as usize;
+        let request_end = cursor
+            .checked_add(request_len)
+            .ok_or(HelperProtocolError::Truncated)?;
+        let request = HelperRequest::decode(
+            bytes
+                .get(cursor..request_end)
+                .ok_or(HelperProtocolError::Truncated)?,
+        )?;
+        cursor = request_end;
+        let mut roots = Vec::with_capacity(root_count.min(1024));
+        for _ in 0..root_count {
+            let len = u32::from_le_bytes(take::<4>(bytes, &mut cursor)?) as usize;
+            let end = cursor
+                .checked_add(len)
+                .ok_or(HelperProtocolError::Truncated)?;
+            roots.push(
+                bytes
+                    .get(cursor..end)
+                    .ok_or(HelperProtocolError::Truncated)?
+                    .to_vec(),
+            );
+            cursor = end;
+        }
+        if cursor != bytes.len() {
+            return Err(HelperProtocolError::Trailing(cursor, bytes.len()));
+        }
+        Ok(Self {
+            request,
+            network_enabled,
+            readonly_roots: Some(roots),
         })
     }
 }
@@ -315,11 +444,27 @@ pub mod sys {
     /// `prctl(PR_SET_PDEATHSIG)`：父进程退出时收到信号（relay 生命周期联动）。
     ///
     /// SAFETY: 两个整型参数，无指针。
-    pub fn set_parent_death_signal(signal: libc::c_int) -> std::io::Result<()> {
+    pub fn set_parent_death_signal(
+        signal: libc::c_int,
+        expected_parent: libc::pid_t,
+    ) -> std::io::Result<()> {
+        // PDEATHSIG 只覆盖设置之后的父进程退出，PID 对照也覆盖设置前后的竞态。
+        // SAFETY: getppid 无参数，只读取当前进程的父进程编号。
+        if unsafe { libc::getppid() } != expected_parent {
+            return Err(std::io::Error::other(
+                "parent exited before death signal setup",
+            ));
+        }
         // SAFETY: 见函数注释。
         let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal, 0, 0, 0) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: 同上。若父进程在检查和 prctl 之间退出，这里会看到重托管后的 PID。
+        if unsafe { libc::getppid() } != expected_parent {
+            return Err(std::io::Error::other(
+                "parent exited during death signal setup",
+            ));
         }
         Ok(())
     }
@@ -525,7 +670,7 @@ pub mod sys {
 mod orchestration {
     //! helper 编排（ADR-0020 D2/D4/D5）。仅 Linux 编译。
 
-    use super::{HELPER_READY_FD, HelperProtocolError, HelperRequest};
+    use super::{HELPER_READY_FD, HelperLaunchRequest, HelperProtocolError};
     use crate::linux;
     use crate::policy::SandboxPolicy;
     use crate::policy::readonly_roots;
@@ -599,10 +744,18 @@ mod orchestration {
     }
 
     fn run_helper_inner() -> Result<(), HelperStepError> {
+        let expected_parent = std::env::args_os()
+            .nth(2)
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<libc::pid_t>().ok())
+            .ok_or_else(|| HelperStepError::Setup("launcher PID is missing or invalid".into()))?;
+        super::sys::set_parent_death_signal(libc::SIGKILL, expected_parent)
+            .map_err(|e| HelperStepError::Setup(format!("pdeathsig: {e}")))?;
         let bytes = super::sys::read_request_bytes().map_err(HelperStepError::Request)?;
-        let request = HelperRequest::decode(&bytes).map_err(|e: HelperProtocolError| {
+        let launch = HelperLaunchRequest::decode(&bytes).map_err(|e: HelperProtocolError| {
             HelperStepError::Request(std::io::Error::other(e.to_string()))
         })?;
+        let request = &launch.request;
         let workspace = PathBuf::from(std::ffi::OsStr::from_bytes(&request.workspace));
         if !workspace.is_dir() {
             return Err(HelperStepError::Setup(format!(
@@ -628,10 +781,6 @@ mod orchestration {
         // SAFETY: 两者均为无参数纯读取系统调用。
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
 
-        // PDEATHSIG 先行：父进程（launcher）意外退出时 helper 必死。
-        super::sys::set_parent_death_signal(libc::SIGKILL)
-            .map_err(|e| HelperStepError::Setup(format!("pdeathsig: {e}")))?;
-
         // user namespace + 单映射：helper 在新 user ns 里是 ns-root（对外仍是
         // 启动用户）；挂载与 Landlock 安装需要 ns 内 capabilities。
         super::sys::unshare(libc::CLONE_NEWUSER)
@@ -655,38 +804,61 @@ mod orchestration {
                 .map_err(|e| HelperStepError::Setup(format!("git readonly mount: {e}")))?;
         }
 
-        // network namespace：断网 = 空净 ns；egress = 净 ns + loopback + relay。
-        if request.relay_port == 0 {
-            super::sys::unshare(libc::CLONE_NEWNET)
-                .map_err(|e| HelperStepError::Setup(format!("network namespace: {e}")))?;
-        } else {
-            super::sys::unshare(libc::CLONE_NEWNET)
-                .map_err(|e| HelperStepError::Setup(format!("network namespace: {e}")))?;
-            super::sys::network_if_up(c"lo")
-                .map_err(|e| HelperStepError::Setup(format!("loopback up: {e}")))?;
-            let is_child = super::sys::fork()
-                .map_err(|e| HelperStepError::Setup(format!("relay fork: {e}")))?;
-            if is_child {
-                run_relay_inner(request.relay_port, &request.bridge_socket);
+        // 允许完整网络时留在宿主网络；否则使用空网络命名空间，可选固定端口 relay。
+        if !launch.network_enabled {
+            if request.relay_port == 0 {
+                super::sys::unshare(libc::CLONE_NEWNET)
+                    .map_err(|e| HelperStepError::Setup(format!("network namespace: {e}")))?;
+            } else {
+                super::sys::unshare(libc::CLONE_NEWNET)
+                    .map_err(|e| HelperStepError::Setup(format!("network namespace: {e}")))?;
+                super::sys::network_if_up(c"lo")
+                    .map_err(|e| HelperStepError::Setup(format!("loopback up: {e}")))?;
+                // SAFETY: getpid 无参数，只读取当前 helper 的进程编号。
+                let helper_pid = unsafe { libc::getpid() };
+                let is_child = super::sys::fork()
+                    .map_err(|e| HelperStepError::Setup(format!("relay fork: {e}")))?;
+                if is_child {
+                    run_relay_inner(request.relay_port, &request.bridge_socket, helper_pid);
+                }
+                wait_relay_ready(request.relay_port)?;
             }
-            wait_relay_ready(request.relay_port)?;
         }
 
         // Landlock + seccomp（复用 linux.rs 构造器，helper 进程内安装）。
         // 装配失败在 readiness 之前：父侧按「readiness 前死亡」归因，不走
         // exec 信号通道（P2 协议二义修复的前半：ready 语义后移到装配完成）。
+        let mut allowed_roots = launch
+            .readonly_roots
+            .map(|roots| {
+                roots
+                    .into_iter()
+                    .map(|root| PathBuf::from(std::ffi::OsStr::from_bytes(&root)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| readonly_roots(git_target.iter().cloned().collect::<Vec<_>>()));
+        if let Some(target) = git_target.as_ref()
+            && !allowed_roots.contains(target)
+        {
+            allowed_roots.push(target.clone());
+        }
         let policy = SandboxPolicy {
             workspace,
             // git 元数据已由挂载强制只读；Landlock 只读根再兜一层。
-            readonly_roots: readonly_roots(git_target.iter().cloned().collect::<Vec<_>>()),
-            network_enabled: false,
-            network_open_port: (request.relay_port != 0).then_some(request.relay_port),
+            readonly_roots: allowed_roots,
+            network_enabled: launch.network_enabled,
+            network_open_port: (!launch.network_enabled && request.relay_port != 0)
+                .then_some(request.relay_port),
             egress_socket_path: None,
         };
         let ruleset =
             linux::prepare_landlock(&policy).map_err(|e| HelperStepError::Setup(e.to_string()))?;
-        let filter = linux::network_deny_filter(policy.network_open_port)
-            .map_err(|e| HelperStepError::Setup(e.to_string()))?;
+        let filter = if launch.network_enabled {
+            linux::io_uring_deny_filter()
+        } else {
+            linux::network_deny_filter(policy.network_open_port)
+        }
+        .map_err(|e| HelperStepError::Setup(e.to_string()))?;
         linux::enforce_landlock_and_seccomp(ruleset, &filter)
             .map_err(|e| HelperStepError::Setup(e.to_string()))?;
 
@@ -738,18 +910,13 @@ mod orchestration {
     /// relay 子进程主体（helper fork 出的分支）：收 capabilities 后在 namespace
     /// 内固定端口循环转发；helper 父进程（后续 exec 成目标）退出时 PDEATHSIG
     /// 收掉 relay。成功时不返回。
-    fn run_relay_inner(port: u16, bridge_socket: &[u8]) -> ! {
+    fn run_relay_inner(port: u16, bridge_socket: &[u8], expected_parent: libc::pid_t) -> ! {
         let bridge = PathBuf::from(std::ffi::OsStr::from_bytes(bridge_socket));
         let setup = || -> std::io::Result<()> {
             // 关掉继承的握手管道：relay 长期存活，若持有 exec 信号 fd，
             // launcher 会永远等不到 EOF（egress 模式启动超时的根因）。
             super::sys::close_inherited_fds()?;
-            super::sys::set_parent_death_signal(libc::SIGKILL)?;
-            // PDEATHSIG 与 fork 之间的孤儿窗口：父已死则立即退出。
-            // SAFETY: getppid 无参数无返回值检查，纯读取内核状态。
-            if unsafe { libc::getppid() } == 1 {
-                return Err(std::io::Error::other("helper parent already exited"));
-            }
+            super::sys::set_parent_death_signal(libc::SIGKILL, expected_parent)?;
             super::sys::drop_all_capabilities()?;
             // relay 由 Drop 收尾；下方休眠循环永不返回，句柄保持存活。
             let _relay = dilu_egress::NamespaceRelay::spawn_fixed(
@@ -822,6 +989,46 @@ pub use orchestration::run_helper;
 #[cfg(not(target_os = "linux"))]
 pub fn run_helper() -> ! {
     unreachable!("sandbox helper is Linux-only (ADR-0020)")
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod launch_protocol_tests {
+    use super::{HELPER_PROTOCOL_VERSION, HelperLaunchRequest, HelperRequest};
+
+    #[test]
+    fn launch_protocol_roundtrip_preserves_network_and_readonly_roots() {
+        let launch = HelperLaunchRequest::new(
+            HelperRequest {
+                version: HELPER_PROTOCOL_VERSION,
+                relay_port: 0,
+                bridge_socket: Vec::new(),
+                workspace: b"/ws".to_vec(),
+                git_metadata: b"/ws/.git".to_vec(),
+                target_argv: vec![b"/bin/true".to_vec()],
+            },
+            true,
+            vec![b"/usr/share".to_vec(), b"/ws/vendor\xff".to_vec()],
+        );
+        let bytes = launch.encode().expect("encode launch request");
+        assert_eq!(HelperLaunchRequest::decode(&bytes), Ok(launch));
+    }
+
+    #[test]
+    fn launch_protocol_accepts_legacy_public_request() {
+        let request = HelperRequest {
+            version: HELPER_PROTOCOL_VERSION,
+            relay_port: 0,
+            bridge_socket: Vec::new(),
+            workspace: b"/ws".to_vec(),
+            git_metadata: Vec::new(),
+            target_argv: vec![b"/bin/true".to_vec()],
+        };
+        let bytes = request.encode().expect("encode legacy request");
+        let decoded = HelperLaunchRequest::decode(&bytes).expect("decode legacy request");
+        assert_eq!(decoded.request, request);
+        assert!(!decoded.network_enabled);
+        assert_eq!(decoded.readonly_roots, None);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -938,7 +1145,9 @@ mod linux_tests {
     /// PDEATHSIG 与 capabilities 收回在真实内核上生效（需要 Linux 主机）。
     #[test]
     fn pdeathsig_and_capdrop_succeed_on_linux() {
-        sys::set_parent_death_signal(libc::SIGKILL).expect("pdeathsig");
+        // SAFETY: getppid 无参数，只读取当前进程的父进程编号。
+        let parent = unsafe { libc::getppid() };
+        sys::set_parent_death_signal(libc::SIGKILL, parent).expect("pdeathsig");
         sys::drop_all_capabilities().expect("capset");
     }
 }

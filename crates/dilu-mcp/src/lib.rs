@@ -16,9 +16,15 @@ pub const MCP_TOOL_PREFIX: &str = "mcp.";
 
 /// list_tools 单页请求的超时上限：元数据枚举应快速返回，30 秒足够。
 const LIST_TOOLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 单服务器工具数与名称长度上限：限制不可信服务器对注册表和常驻名称的占用。
+const MAX_MCP_TOOLS_PER_SERVER: usize = 1024;
+const MAX_MCP_TOOL_NAME_BYTES: usize = 256;
 
 /// call_tool 单次请求的超时上限：工具执行涉及外部 IO 与子进程，耗时可能远超元数据查询，故更宽。
+#[cfg(not(test))]
 const CALL_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const CALL_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod bridge;
 pub use bridge::McpBridge;
@@ -230,7 +236,13 @@ impl McpConnection {
                     .await
                     .map_err(|_| McpError::new(McpErrorKind::Timeout, server_name.as_str()))?
                     .map_err(|_| McpError::new(McpErrorKind::Server, server_name.as_str()))?;
+                if tools.len().saturating_add(page.tools.len()) > MAX_MCP_TOOLS_PER_SERVER {
+                    return Err(McpError::new(McpErrorKind::Server, server_name.as_str()));
+                }
                 for tool in &page.tools {
+                    if tool.name.len() > MAX_MCP_TOOL_NAME_BYTES {
+                        return Err(McpError::new(McpErrorKind::Server, server_name.as_str()));
+                    }
                     tools.push(McpToolDescriptor {
                         name: tool.name.to_string(),
                         description: tool.description.as_ref().map(|d| d.to_string()),
@@ -243,7 +255,7 @@ impl McpConnection {
                     None => return Ok(tools),
                 }
             }
-            Ok(tools)
+            Err(McpError::new(McpErrorKind::Server, server_name.as_str()))
         })
     }
 
@@ -261,13 +273,15 @@ impl McpConnection {
             }
         };
         runtime.block_on(async move {
-            let client = client.lock().await;
-            let params =
-                CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
-            let result = tokio::time::timeout(CALL_TOOL_TIMEOUT, client.call_tool(params))
-                .await
-                .map_err(|_| McpError::new(McpErrorKind::Timeout, server_name.as_str()))?
-                .map_err(|_| McpError::new(McpErrorKind::Server, server_name.as_str()))?;
+            let result = tokio::time::timeout(CALL_TOOL_TIMEOUT, async {
+                let client = client.lock().await;
+                let params =
+                    CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
+                client.call_tool(params).await
+            })
+            .await
+            .map_err(|_| McpError::new(McpErrorKind::Timeout, server_name.as_str()))?
+            .map_err(|_| McpError::new(McpErrorKind::Server, server_name.as_str()))?;
             Ok(McpToolOutcome {
                 text: render_content(&result),
                 is_error: result.is_error.unwrap_or(false),

@@ -4,6 +4,7 @@
 //! `name`/`description`，生成每技能一行的索引文本。索引常驻上下文，
 //! 正文由模型经既有只读工具按需获取（design D0）。非测试代码无写路径。
 
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 /// 单个技能的索引条目。
@@ -16,6 +17,7 @@ pub struct SkillEntry {
 
 /// 索引行描述截断上限：索引是常驻上下文，超长描述只留头部。
 const DESCRIPTION_LIMIT: usize = 160;
+const FRONTMATTER_LIMIT_BYTES: usize = 16 * 1024;
 
 /// 扫描 `<workspace>/.agents/skills/*/SKILL.md` 生成索引文本。
 /// 返回空字符串表示无技能或全部无效；损坏条目跳过并尾注（design D3）。
@@ -89,21 +91,33 @@ fn is_symlink(path: &Path) -> bool {
 /// 解析 SKILL.md frontmatter，返回 (name, description)。
 /// 无 `---` 围栏、缺 name、围栏内非 `key: value` 行的 name 键 → None。
 fn parse_frontmatter(path: &Path) -> Option<(String, String)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut lines = content.lines();
-    if lines.next()?.trim() != "---" {
+    let file = std::fs::File::open(path).ok()?;
+    let bounded = file.take((FRONTMATTER_LIMIT_BYTES + 1) as u64);
+    let mut reader = BufReader::new(bounded);
+    let mut line = String::new();
+    let mut bytes_read = reader.read_line(&mut line).ok()?;
+    if bytes_read > FRONTMATTER_LIMIT_BYTES || line.trim() != "---" {
         return None;
     }
     let mut name = None;
     let mut description = None;
     let mut closed = false;
-    for line in lines {
-        let line = line.trim();
-        if line == "---" {
+    loop {
+        line.clear();
+        let count = reader.read_line(&mut line).ok()?;
+        if count == 0 {
+            break;
+        }
+        bytes_read += count;
+        if bytes_read > FRONTMATTER_LIMIT_BYTES {
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed == "---" {
             closed = true;
             break;
         }
-        if let Some((key, value)) = line.split_once(':') {
+        if let Some((key, value)) = trimmed.split_once(':') {
             let value = value.trim().trim_matches('"').trim_matches('\'');
             match key.trim() {
                 "name" if !value.is_empty() => name = Some(value.to_owned()),

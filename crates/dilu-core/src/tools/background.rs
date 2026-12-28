@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
@@ -13,10 +14,92 @@ use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 struct BackgroundTask {
     command: String,
     child: Child,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: OutputBuffer,
+    stderr: OutputBuffer,
     /// 退出事件已发过（audit-event-stream）：exited 只在 running→exited 边沿发一次。
     exit_event_emitted: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct OutputBuffer {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl OutputBuffer {
+    fn new(finished: bool) -> Self {
+        Self {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+            finished: Arc::new(AtomicBool::new(finished)),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<u8> {
+        match self.bytes.lock() {
+            Ok(bytes) => bytes.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub(crate) fn wait_finished(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.finished.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// 立即持续排空子进程管道，避免子进程因管道写满而无法退出。
+pub(crate) fn start_output_readers(
+    child: &mut Child,
+) -> Result<(OutputBuffer, OutputBuffer), ToolError> {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>);
+    let stdout_buffer = OutputBuffer::new(stdout.is_none());
+    let stderr_buffer = OutputBuffer::new(stderr.is_none());
+    let stdout_result = start_output_reader(stdout, stdout_buffer.clone());
+    let stderr_result = start_output_reader(stderr, stderr_buffer.clone());
+    if stdout_result.is_err() || stderr_result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ToolError::new(ToolErrorKind::Io));
+    }
+    Ok((stdout_buffer, stderr_buffer))
+}
+
+fn start_output_reader(
+    pipe: Option<Box<dyn Read + Send>>,
+    output: OutputBuffer,
+) -> std::io::Result<()> {
+    let Some(mut pipe) = pipe else {
+        output.finished.store(true, Ordering::Release);
+        return Ok(());
+    };
+    let finished = Arc::clone(&output.finished);
+    std::thread::Builder::new()
+        .name("dilu-command-output".to_owned())
+        .spawn(move || {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => match output.bytes.lock() {
+                        Ok(mut bytes) => bytes.extend_from_slice(&chunk[..count]),
+                        Err(_) => break,
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            finished.store(true, Ordering::Release);
+        })?;
+    Ok(())
 }
 
 /// 委托型后台任务记录（收敛E 统一表）：delegate 后台任务与 bash 后台
@@ -64,8 +147,19 @@ impl BackgroundTaskTable {
         }
     }
 
-    /// 转后台：登记进程，返回任务标识。进程不杀，管道归表所有；运行中不读管道（阻塞）。
-    pub fn insert(&self, command: String, child: Child) -> Result<u64, ToolError> {
+    /// 转后台：登记进程，返回任务标识。进程不杀，后台读线程持续排空输出管道。
+    pub fn insert(&self, command: String, mut child: Child) -> Result<u64, ToolError> {
+        let (stdout, stderr) = start_output_readers(&mut child)?;
+        self.insert_with_output(command, child, stdout, stderr)
+    }
+
+    pub(crate) fn insert_with_output(
+        &self,
+        command: String,
+        child: Child,
+        stdout: OutputBuffer,
+        stderr: OutputBuffer,
+    ) -> Result<u64, ToolError> {
         let mut next_id = self
             .next_id
             .lock()
@@ -80,8 +174,8 @@ impl BackgroundTaskTable {
                 BackgroundTask {
                     command: command.clone(),
                     child,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+                    stdout,
+                    stderr,
                     exit_event_emitted: false,
                 },
             );
@@ -150,23 +244,19 @@ impl BackgroundTaskTable {
         ));
     }
 
-    /// 收割一个任务：try_wait 试等待；已退出时把管道输出收进任务内并返回退出码。
-    /// 输出存回 task，重复收割不丢（幂等）；运行中返回 None。
+    /// 收割一个任务：try_wait 试等待；输出由独立读线程持续写入共享缓冲区。
+    /// 运行中返回 None。
     fn reap(task: &mut BackgroundTask) -> Option<Option<i32>> {
         match task.child.try_wait() {
-            Ok(Some(status)) => {
-                if let Some(mut pipe) = task.child.stdout.take() {
-                    let _ = pipe.read_to_end(&mut task.stdout);
-                }
-                if let Some(mut pipe) = task.child.stderr.take() {
-                    let _ = pipe.read_to_end(&mut task.stderr);
-                }
-                Some(status.code())
-            }
+            Ok(Some(status)) => Some(status.code()),
             Ok(None) => None,
             //  waited 进程已不可等待：视为已退出且无退出码
             Err(_) => Some(None),
         }
+    }
+
+    pub(crate) fn output_snapshot(output: &OutputBuffer) -> Vec<u8> {
+        output.snapshot()
     }
 
     /// 单任务状态：运行中只给 running 与命令；已退出附 exit_code 与输出。
@@ -191,34 +281,48 @@ impl BackgroundTaskTable {
                 }),
             });
         }
-        let mut tasks = self.tasks.lock().ok()?;
-        let task = tasks.get_mut(&id)?;
-        let command = task.command.clone();
-        match Self::reap(task) {
-            Some(exit_code) => {
-                // 退出边沿只发一次：reap 可重复收割（try_wait 幂等），但 exited 事件
-                // 仅在 running→exited 首次确认时发。
-                if !task.exit_event_emitted {
-                    task.exit_event_emitted = true;
-                    self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
-                        id, exit_code, None,
-                    ));
+        let (result, event) = {
+            let mut tasks = self.tasks.lock().ok()?;
+            let task = tasks.get_mut(&id)?;
+            let command = task.command.clone();
+            match Self::reap(task) {
+                Some(exit_code) => {
+                    // 退出边沿只发一次：reap 可重复收割（try_wait 幂等），但 exited 事件
+                    // 仅在 running→exited 首次确认时发。
+                    let event = if !task.exit_event_emitted {
+                        task.exit_event_emitted = true;
+                        Some(crate::events::LifecycleEvent::background_task(
+                            id, exit_code, None,
+                        ))
+                    } else {
+                        None
+                    };
+                    (
+                        Some(json!({
+                            "task_id": id,
+                            "command": command,
+                            "running": false,
+                            "exit_code": exit_code,
+                            "stdout": String::from_utf8_lossy(&Self::output_snapshot(&task.stdout)),
+                            "stderr": String::from_utf8_lossy(&Self::output_snapshot(&task.stderr)),
+                        })),
+                        event,
+                    )
                 }
-                Some(json!({
-                    "task_id": id,
-                    "command": command,
-                    "running": false,
-                    "exit_code": exit_code,
-                    "stdout": String::from_utf8_lossy(&task.stdout),
-                    "stderr": String::from_utf8_lossy(&task.stderr),
-                }))
+                None => (
+                    Some(json!({
+                        "task_id": id,
+                        "command": command,
+                        "running": true,
+                    })),
+                    None,
+                ),
             }
-            None => Some(json!({
-                "task_id": id,
-                "command": command,
-                "running": true,
-            })),
+        };
+        if let Some(event) = event {
+            self.emit_lifecycle(event);
         }
+        result
     }
 
     /// 全任务列表：顺带收割；新观测到退出同样发 exited 事件（与 status 同边沿）。
@@ -239,13 +343,14 @@ impl BackgroundTaskTable {
             Ok(tasks) => tasks,
             Err(_) => return Value::Array(items),
         };
+        let mut events = Vec::new();
         for (id, task) in tasks.iter_mut() {
             let reaped = Self::reap(task);
             let running = reaped.is_none();
             // 收割发现退出：与 status 同一「首认边沿」发 exited（幂等）。
             if let Some(exit_code) = reaped.filter(|_| !task.exit_event_emitted) {
                 task.exit_event_emitted = true;
-                self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+                events.push(crate::events::LifecycleEvent::background_task(
                     *id, exit_code, None,
                 ));
             }
@@ -254,6 +359,10 @@ impl BackgroundTaskTable {
                 "command": task.command,
                 "running": running,
             }));
+        }
+        drop(tasks);
+        for event in events {
+            self.emit_lifecycle(event);
         }
         Value::Array(items)
     }

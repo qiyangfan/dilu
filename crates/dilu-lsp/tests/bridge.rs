@@ -7,7 +7,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::thread;
 
-use dilu_lsp::{LocationHit, LspBridge, LspError, REQUEST_TIMEOUT};
+use dilu_core::symbol::SymbolNavigationEnhancer;
+use dilu_lsp::{LocationHit, LspBridge, LspError, LspSymbolBridge, REQUEST_TIMEOUT};
 
 /// harness=false 入口：带 --stub-mode 时是 stub 服务器进程，否则跑正常测试。
 fn main() {
@@ -18,7 +19,7 @@ fn main() {
 
 /// 顺序跑三个场景；失败以非零退出（harness=false 自报结果）。
 fn run_tests() {
-    let cases: [(&str, fn()); 3] = [
+    let cases: [(&str, fn()); 5] = [
         (
             "bridge_answers_definition_from_stub",
             t_bridge_answers_definition_from_stub,
@@ -30,6 +31,14 @@ fn run_tests() {
         (
             "crashed_server_degrades_and_leaves_no_zombie",
             t_crashed_server_degrades_and_leaves_no_zombie,
+        ),
+        (
+            "wrong_response_id_is_ignored",
+            t_wrong_response_id_is_ignored,
+        ),
+        (
+            "symbol_bridge_uses_named_symbol_position",
+            t_symbol_bridge_uses_named_symbol_position,
         ),
     ];
     let mut failed = 0;
@@ -50,7 +59,7 @@ fn run_tests() {
         eprintln!("{failed} test(s) failed");
         std::process::exit(1);
     }
-    println!("3 test(s) passed");
+    println!("5 test(s) passed");
 }
 
 /// 假服务器行为开关（argv[1]）。
@@ -59,6 +68,10 @@ enum StubMode {
     Answer,
     /// 应答 initialize 后对 definition 永不应答（测硬超时）。
     StallAfterInit,
+    /// definition 使用错误请求编号应答。
+    WrongResponseId,
+    /// 符号位置が期待値と一致したときだけ応答する。
+    SymbolPosition,
     /// 应答 initialize 后立即崩溃退出（测降级与回收）。
     CrashAfterInit,
 }
@@ -104,6 +117,7 @@ fn stub_main(mode: StubMode) {
     let mut reader = stdin.lock();
     while let Some(line) = read_frame(&mut reader) {
         let is_definition = line.contains("textDocument/definition");
+        let is_references = line.contains("textDocument/references");
         let is_shutdown = line.contains("\"shutdown\"");
         if line.contains("\"initialize\"") {
             let _ = write!(
@@ -124,14 +138,24 @@ fn stub_main(mode: StubMode) {
             let _ = stdout.flush();
             continue;
         }
-        if is_definition && initialized {
+        if (is_definition || is_references) && initialized {
             match mode {
                 StubMode::Answer => {
                     let _ = write!(
                         stdout,
                         "{}",
                         frame(
-                            r#"{"jsonrpc":"2.0","id":3,"result":[{"uri":"file:///w/src/main.rs","range":{"start":{"line":9,"character":5},"end":{"line":9,"character":9}}}]}"#
+                            r#"{"jsonrpc":"2.0","id":2,"result":[{"uri":"file:///w/src/main.rs","range":{"start":{"line":9,"character":5},"end":{"line":9,"character":9}}}]}"#
+                        )
+                    );
+                    let _ = stdout.flush();
+                }
+                StubMode::WrongResponseId => {
+                    let _ = write!(
+                        stdout,
+                        "{}",
+                        frame(
+                            r#"{"jsonrpc":"2.0","id":99,"result":[{"uri":"file:///w/src/main.rs","range":{"start":{"line":9,"character":5},"end":{"line":9,"character":9}}}]}"#
                         )
                     );
                     let _ = stdout.flush();
@@ -146,6 +170,37 @@ fn stub_main(mode: StubMode) {
                     // 模拟崩溃：立即退出（stderr 写脏数据模拟真实崩溃现场）。
                     let _ = writeln!(std::io::stderr(), "stub panic: simulated crash");
                     std::process::exit(101);
+                }
+                StubMode::SymbolPosition => {
+                    let request: serde_json::Value =
+                        serde_json::from_str(&line).expect("symbol request JSON");
+                    let id = request["id"].clone();
+                    let uri = request["params"]["textDocument"]["uri"]
+                        .as_str()
+                        .expect("document URI");
+                    let position = &request["params"]["position"];
+                    let matches_symbol = position["line"].as_u64() == Some(2)
+                        && position["character"].as_u64() == Some(8);
+                    let result = if matches_symbol {
+                        serde_json::json!([{
+                            "uri": uri,
+                            "range": {
+                                "start": {"line": 2, "character": 8},
+                                "end": {"line": 2, "character": 14}
+                            }
+                        }])
+                    } else if is_definition {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!([])
+                    };
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result
+                    });
+                    let _ = write!(stdout, "{}", frame(&response.to_string()));
+                    let _ = stdout.flush();
                 }
             }
         }
@@ -178,6 +233,8 @@ fn maybe_run_stub() -> bool {
         match mode {
             "stall" => stub_main(StubMode::StallAfterInit),
             "crash" => stub_main(StubMode::CrashAfterInit),
+            "wrong-id" => stub_main(StubMode::WrongResponseId),
+            "symbol-position" => stub_main(StubMode::SymbolPosition),
             _ => stub_main(StubMode::Answer),
         }
         return true;
@@ -243,4 +300,76 @@ fn t_crashed_server_degrades_and_leaves_no_zombie() {
         let status = child.wait().expect("reap");
         assert!(!status.success());
     }
+}
+
+fn t_wrong_response_id_is_ignored() {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // 集成测试豁免（GATES 测试口径）
+    if maybe_run_stub() {
+        return;
+    }
+    let mut child = spawn_stub("wrong-id");
+    let mut bridge = LspBridge::from_child(&mut child).expect("handshake");
+    let error = bridge
+        .definition("/w/src/main.rs", 1, 1)
+        .expect_err("response for another request must not satisfy this call");
+    assert_eq!(error, LspError::Unavailable);
+    if let Some(mut child) = bridge.shutdown() {
+        let _ = child.wait();
+    }
+}
+
+fn t_symbol_bridge_uses_named_symbol_position() {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // 集成测试豁免（GATES 测试口径）
+    if maybe_run_stub() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = std::env::temp_dir().join(format!(
+        "dilu-lsp-symbol-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let source_dir = root.join("src");
+    std::fs::create_dir_all(&source_dir).expect("source directory");
+    std::fs::write(
+        source_dir.join("main.rs"),
+        "// needle appears before the source identifier\nfn main() {\n    let needle = 1;\n    needle\n}\n",
+    )
+    .expect("source file");
+
+    let exe = std::env::current_exe().expect("test exe path");
+    let quoted_exe = exe.to_string_lossy().replace('\'', "'\\''");
+    let server = root.join("stub-server.sh");
+    std::fs::write(
+        &server,
+        format!("#!/bin/sh\nexec '{quoted_exe}' --stub-mode symbol-position\n"),
+    )
+    .expect("stub script");
+    let mut permissions = std::fs::metadata(&server)
+        .expect("stub metadata")
+        .permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&server, permissions).expect("stub executable");
+
+    let bridge = LspSymbolBridge::connect(&server).expect("symbol stub handshake");
+    let definition = bridge
+        .find_definition(&root, Some(std::path::Path::new("src/main.rs")), "needle")
+        .expect("definition query")
+        .expect("definition hit");
+    assert_eq!(definition.line, 3);
+    assert_eq!(definition.column, 9);
+
+    let references = bridge
+        .find_references(&root, Some(std::path::Path::new("src/main.rs")), "needle")
+        .expect("references query");
+    assert_eq!(references.hits.len(), 1);
+    assert_eq!(references.hits[0].line, 3);
+    assert_eq!(references.hits[0].column, 9);
+
+    drop(bridge);
+    std::fs::remove_dir_all(root).expect("remove test directory");
 }

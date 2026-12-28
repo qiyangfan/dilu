@@ -5,7 +5,6 @@
 //! 记忆工具自编辑（memory tool 执行器模式）：读走既有读类授权动作，
 //! 写走写类授权动作；索引是唯一能写 MEMORY.md 的入口并受行数守护。
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
@@ -132,22 +131,18 @@ fn backup_before_overwrite(dir: &Dir, name: &str) -> Result<(), ToolError> {
     if name.ends_with(".bak") {
         return Err(ToolError::new(ToolErrorKind::InvalidInput));
     }
-    match dir.open(name) {
-        Ok(mut source) => {
+    match dir.symlink_metadata(name) {
+        Ok(metadata) if !metadata.is_file() => Err(ToolError::new(ToolErrorKind::Io)),
+        Ok(_) => {
+            let mut source = dir
+                .open(name)
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
             let mut content = Vec::new();
             source
                 .read_to_end(&mut content)
                 .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
             let backup_name = format!("{name}.bak");
-            let mut backup = dir
-                .create(&backup_name)
-                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-            backup
-                .write_all(&content)
-                .and_then(|()| backup.flush())
-                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
-            drop(backup);
-            Ok(())
+            crate::tools::file::atomic_write(dir, Path::new(&backup_name), &content)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(ToolError::new(ToolErrorKind::Io)),
@@ -166,16 +161,7 @@ fn count_lines(content: &str) -> usize {
     }
 }
 
-/// memory_read 的授权动作推导（收敛B）：与 memory_read 内构建同源。
-fn memory_read_action(input: &Value) -> Option<ToolAction> {
-    let raw = input.get("path").and_then(Value::as_str)?;
-    let (first, name) = validate_memory_rel_path(raw, true).ok()?;
-    Some(ToolAction::ReadFile {
-        path: Path::new(".dilu").join("memory").join(first).join(name),
-    })
-}
-
-fn memory_read(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+fn parse_memory_read(input: &Value) -> Result<(String, String, ToolAction), ToolError> {
     let raw = input
         .get("path")
         .and_then(Value::as_str)
@@ -184,6 +170,15 @@ fn memory_read(input: &Value, context: &ToolContext) -> Result<Value, ToolError>
     let action = ToolAction::ReadFile {
         path: Path::new(".dilu").join("memory").join(&first).join(&name),
     };
+    Ok((first, name, action))
+}
+
+fn memory_read_action(input: &Value) -> Option<ToolAction> {
+    parse_memory_read(input).ok().map(|(_, _, action)| action)
+}
+
+fn memory_read(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+    let (first, name, action) = parse_memory_read(input)?;
     context.run_authorized(&action, || {
         let memory = open_memory_dir(context)?;
         if first == "MEMORY.md" {
@@ -208,17 +203,7 @@ fn read_to_string(dir: &Dir, name: &str) -> Result<String, ToolError> {
 
 use std::io::Read as _;
 
-/// memory_write 的授权动作推导（收敛B）：与 memory_write 内构建同源。
-fn memory_write_action(input: &Value) -> Option<ToolAction> {
-    let raw = input.get("path").and_then(Value::as_str)?;
-    input.get("content").and_then(Value::as_str)?;
-    let (first, name) = validate_memory_rel_path(raw, false).ok()?;
-    Some(ToolAction::WriteFile {
-        path: Path::new(".dilu").join("memory").join(first).join(name),
-    })
-}
-
-fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+fn parse_memory_write(input: &Value) -> Result<(String, String, &str, ToolAction), ToolError> {
     let raw = input
         .get("path")
         .and_then(Value::as_str)
@@ -227,11 +212,22 @@ fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-    // 索引不可经 memory_write 写：唯一入口是 memory_index（行数守护在此）。
     let (first, name) = validate_memory_rel_path(raw, false)?;
     let action = ToolAction::WriteFile {
         path: Path::new(".dilu").join("memory").join(&first).join(&name),
     };
+    Ok((first, name, content, action))
+}
+
+fn memory_write_action(input: &Value) -> Option<ToolAction> {
+    parse_memory_write(input)
+        .ok()
+        .map(|(_, _, _, action)| action)
+}
+
+fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+    // 索引不可经 memory_write 写：唯一入口是 memory_index（行数守护在此）。
+    let (_first, name, content, action) = parse_memory_write(input)?;
     context.run_authorized(&action, || {
         let memory = open_or_create_memory_dir(context)?;
         let topics = open_or_create_topics_dir(&memory)?;
@@ -241,11 +237,14 @@ fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError
     })
 }
 
-/// memory_index 的授权动作推导（收敛B）：索引写入固定落 MEMORY.md。
-fn memory_index_action(_: &Value) -> Option<ToolAction> {
-    Some(ToolAction::WriteFile {
+fn memory_index_target() -> ToolAction {
+    ToolAction::WriteFile {
         path: Path::new(".dilu").join("memory").join("MEMORY.md"),
-    })
+    }
+}
+
+fn memory_index_action(_: &Value) -> Option<ToolAction> {
+    Some(memory_index_target())
 }
 
 fn memory_index(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
@@ -253,9 +252,7 @@ fn memory_index(input: &Value, context: &ToolContext) -> Result<Value, ToolError
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-    let action = ToolAction::WriteFile {
-        path: Path::new(".dilu").join("memory").join("MEMORY.md"),
-    };
+    let action = memory_index_target();
     // 行数守护放在授权之后：只读档先收 AuthorizationDenied，而非 InvalidInput（评审 P3）。
     context.run_authorized(&action, || {
         let lines = count_lines(content);
@@ -476,6 +473,34 @@ mod tests {
         let backup =
             std::fs::read_to_string(root.path().join(".dilu/memory/topics/api-keys.md.bak"))?;
         assert_eq!(backup, "old key notes");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn topic_overwrite_rejects_symlinked_backup() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempWorkspace::new()?;
+        let topics = root.path().join(".dilu/memory/topics");
+        std::fs::create_dir_all(&topics)?;
+        std::fs::write(topics.join("source.md"), "old source")?;
+        std::fs::write(topics.join("victim.md"), "protected topic")?;
+        std::os::unix::fs::symlink("victim.md", topics.join("source.md.bak"))?;
+        let authorizer = ApplicationAuthorizer::new(PermissionTier::WorkspaceWrite);
+        let context = context(&root, authorizer)?;
+
+        let result = MemoryWriteTool.execute(
+            &json!({"path": "topics/source.md", "content": "new source"}),
+            &context,
+        );
+        assert!(result.is_err(), "symlinked backup must block overwrite");
+        assert_eq!(
+            std::fs::read_to_string(topics.join("source.md"))?,
+            "old source"
+        );
+        assert_eq!(
+            std::fs::read_to_string(topics.join("victim.md"))?,
+            "protected topic"
+        );
         Ok(())
     }
 

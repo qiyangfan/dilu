@@ -178,12 +178,16 @@ impl RuntimeBackend {
     fn build_context_control(&self) -> Option<Arc<ContextControl>> {
         let snapshot = self.journal.load_context().ok()?;
         let executor = self.registry.first_summary_executor()?;
-        Some(Arc::new(ContextControl::new(
+        let control = Arc::new(ContextControl::new(
             snapshot.message_ids,
             snapshot.messages,
             snapshot.overlays,
             Some(executor),
-        )))
+        ));
+        control.set_search_index(Arc::new(
+            dilu_core::compression::InvertedSearchIndex::default(),
+        ));
+        Some(control)
     }
 
     /// 构造时顺带连接配置的 MCP 服务器；连接失败降级为警告返回值，不阻断启动。
@@ -316,7 +320,7 @@ impl RuntimeBackend {
             }
         }
         // 冻结前不可 attach；先 Arc 化再回填 delegate runner / code mode 注册表
-        // （design D5 循环解法；code mode 存裸指针，必须在 Arc 分配后取址防悬垂）。
+        // （design D5 循环解法；CodeModeTool 只存弱引用，避免注册表与工具互相持有）。
         let registry = Arc::new(registry);
         if let Some(delegate) = registry
             .tool("delegate")
@@ -872,23 +876,21 @@ impl RuntimeBackend {
         round_budget.settle_fork();
         self.session_error = matches!(&result, Err(AgentError::Session));
         self.unpersisted_response = agent.take_unpersisted_response();
-        if result.is_ok() {
-            let Self {
-                journal,
-                workspace,
-                audit,
-                session_error,
-                ..
-            } = self;
-            persist_file_anchor(
-                session_error,
-                journal,
-                &file_touches,
-                git_anchor,
-                workspace,
-                audit.as_ref(),
-            );
-        }
+        let Self {
+            journal,
+            workspace,
+            audit,
+            session_error,
+            ..
+        } = self;
+        persist_file_anchor(
+            session_error,
+            journal,
+            &file_touches,
+            git_anchor,
+            workspace,
+            audit.as_ref(),
+        );
         // 守护超限（context-guard-tier D4）：类型化错误透传用户可见英文文本；
         // 其余错误保持旧口径，不区分 Provider/内部失败。
         result.map_err(|error| match error {
