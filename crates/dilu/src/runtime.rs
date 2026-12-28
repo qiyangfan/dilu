@@ -8,8 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cap_std::fs::Dir;
 
 use dilu_core::agent::{AgentError, AgentJournal, InterruptFlag};
-use dilu_core::compression::FoldGateConfig;
-use dilu_core::compression::GuardTierConfig;
 use dilu_core::compression::apply_summary_overlays;
 use dilu_core::plugins::PluginRegistry;
 use dilu_core::tools::{ApplicationAuthorizer, ContextControl};
@@ -128,11 +126,7 @@ pub struct RuntimeBackend {
     pub(crate) journal: SessionJournal,
     provider_id: String,
     model: String,
-    context_token_limit: Option<u32>,
-    /// 压缩经济闸门参数（config 解析 DILU_COMPRESSION_*，缺省 0.6/50000/2）。
-    compression_gate: FoldGateConfig,
-    /// 守护层参数（config 解析 DILU_GUARD_*，缺省 0.9/0.8；context-guard-tier）。
-    guard_tier: GuardTierConfig,
+    context_policy: dilu_core::compression::ContextPolicy,
     /// code mode 开关（config 决定注册与视图，runtime 只透传）。
     code_mode_enabled: bool,
     background_tasks: dilu_core::tools::BackgroundTaskTable,
@@ -393,9 +387,7 @@ impl RuntimeBackend {
                 journal,
                 provider_id: config.provider_plugin_id().to_owned(),
                 model: config.model().to_owned(),
-                context_token_limit: config.context_token_limit(),
-                compression_gate: config.compression_gate(),
-                guard_tier: config.guard_tier(),
+                context_policy: config.context_policy().clone(),
                 code_mode_enabled: config.code_mode_enabled(),
                 background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
                 syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
@@ -771,18 +763,14 @@ impl RuntimeBackend {
             Arc::clone(&self.authorizer) as Arc<dyn dilu_core::tools::ToolAuthorizer>,
         )
         .with_task_budget(Arc::clone(&round_budget));
-        let agent = match self.context_token_limit {
-            Some(limit) => agent.with_context_token_limit(limit),
-            None => agent,
-        }
-        .with_fold_gate_config(self.compression_gate.clone())
-        .with_guard_tier_config(self.guard_tier.clone())
-        .with_background_tasks(self.background_tasks.clone())
-        .with_interrupt_flag(interrupt)
-        .with_syntax_validator(self.syntax_validator.clone())
-        .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
-        .with_sandbox_opt(self.sandbox.clone())
-        .with_pending_injection(self.pending_injections.clone());
+        let agent = agent
+            .with_context_policy(self.context_policy.clone())
+            .with_background_tasks(self.background_tasks.clone())
+            .with_interrupt_flag(interrupt)
+            .with_syntax_validator(self.syntax_validator.clone())
+            .with_symbol_enhancer_opt(self.symbol_enhancer.clone())
+            .with_sandbox_opt(self.sandbox.clone())
+            .with_pending_injection(self.pending_injections.clone());
         // 项目指令会话首条 system 快照一次（design D0）。
         let agent = match self.project_instructions.as_ref() {
             Some(text) if !text.is_empty() => agent.with_project_instructions(text.clone()),

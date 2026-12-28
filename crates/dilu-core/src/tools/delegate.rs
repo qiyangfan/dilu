@@ -216,6 +216,38 @@ pub struct SubagentRunSpec<'a> {
     pub token_budget: Option<u64>,
 }
 
+struct SubagentInvocation<'a> {
+    provider_id: &'a str,
+    model: &'a str,
+    parent_tier: PermissionTier,
+    parent_depth: usize,
+    prompt: &'a str,
+    context: &'a ToolContext,
+    profile: Option<&'static SubagentProfile>,
+    context_policy: crate::compression::ContextPolicy,
+    token_budget: Option<u64>,
+}
+
+impl<'a> From<SubagentRunSpec<'a>> for SubagentInvocation<'a> {
+    fn from(spec: SubagentRunSpec<'a>) -> Self {
+        Self {
+            provider_id: spec.provider_id,
+            model: spec.model,
+            parent_tier: spec.parent_tier,
+            parent_depth: spec.parent_depth,
+            prompt: spec.prompt,
+            context: spec.context,
+            profile: spec.profile,
+            context_policy: crate::compression::ContextPolicy::new(
+                spec.context_token_limit,
+                spec.fold_gate_config,
+                spec.guard_tier_config,
+            ),
+            token_budget: spec.token_budget,
+        }
+    }
+}
+
 /// 跨线程继承面（P2-1 参数对象）：同步组装、后台捕获、线程内重建三点
 /// 共用同一结构——新增继承字段只改 capture 与 apply_to_context 两处，
 /// 不再逐点手工对齐（delegation_depth 忘穿 ToolContext 与后台档位绕过
@@ -231,9 +263,7 @@ struct InheritedSeams {
     sandbox: Option<Arc<dyn crate::tools::SandboxSpawn>>,
     enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
     project_instructions: Option<String>,
-    context_token_limit: Option<u32>,
-    fold_gate_config: crate::compression::FoldGateConfig,
-    guard_tier_config: crate::compression::GuardTierConfig,
+    context_policy: crate::compression::ContextPolicy,
     background_tasks: Option<crate::tools::BackgroundTaskTable>,
 }
 
@@ -251,9 +281,7 @@ impl InheritedSeams {
             sandbox: context.sandbox.clone(),
             enhancer: context.symbol_enhancer().cloned(),
             project_instructions: context.project_instructions(),
-            context_token_limit: context.context_token_limit(),
-            fold_gate_config: context.fold_gate_config.clone(),
-            guard_tier_config: context.guard_tier_config.clone(),
+            context_policy: context.context_policy().clone(),
             background_tasks: context.background_tasks().cloned(),
         }
     }
@@ -272,9 +300,7 @@ impl InheritedSeams {
             .with_approval_gateway_opt(self.gateway.clone())
             .with_task_budget_opt(self.budget.clone())
             .with_project_instructions_opt(self.project_instructions.clone())
-            .with_context_token_limit(self.context_token_limit)
-            .with_fold_gate_config_param(self.fold_gate_config.clone())
-            .with_guard_tier_config_param(self.guard_tier_config.clone());
+            .with_context_policy(self.context_policy.clone());
         let builder = match self.background_tasks.as_ref() {
             Some(tasks) => builder.with_background_tasks(tasks.clone()),
             None => builder,
@@ -313,7 +339,11 @@ impl SubagentRunner {
     /// 深度达 `MAX_DELEGATION_DEPTH` 即拒（不再执行），返回类型化错误。
     /// 参数打包为 `SubagentRunSpec`（clippy too_many_arguments，8 个参数语义同源）。
     pub fn run(&self, spec: SubagentRunSpec<'_>) -> Result<Value, ToolError> {
-        let SubagentRunSpec {
+        self.run_invocation(spec.into())
+    }
+
+    fn run_invocation(&self, invocation: SubagentInvocation<'_>) -> Result<Value, ToolError> {
+        let SubagentInvocation {
             provider_id,
             model,
             parent_tier,
@@ -321,11 +351,9 @@ impl SubagentRunner {
             prompt,
             context,
             profile,
-            context_token_limit,
-            fold_gate_config,
-            guard_tier_config,
+            context_policy,
             token_budget,
-        } = spec;
+        } = invocation;
         if parent_depth + 1 > MAX_DELEGATION_DEPTH {
             context.push_delegation_note(format!(
                 "delegation rejected: depth limit {MAX_DELEGATION_DEPTH} reached"
@@ -374,6 +402,7 @@ impl SubagentRunner {
             authorizer,
         )
         .with_task_budget(Arc::clone(&budget))
+        .with_context_policy(context_policy)
         .with_delegation_depth(subagent_depth)
         .with_sandbox_opt(context.sandbox.clone())
         // 语义缝随链继承（父开 LSP，子代理同源，行为不随深度漂移）。
@@ -427,17 +456,6 @@ impl SubagentRunner {
             }
             None => agent,
         };
-        // 上下文阈值随链继承（1.6）：子代理与父同口径判断是否压缩自己的视图；
-        // 覆盖层只进子 MemoryJournal，原始消息委托期间保留，中间消息不进父 journal。
-        let agent = match context_token_limit {
-            Some(limit) => agent.with_context_token_limit(limit),
-            None => agent,
-        };
-        // 经济闸门参数随链继承（auto-compression-economics D7）。
-        let agent = agent.with_fold_gate_config(fold_gate_config);
-        // 守护层参数随链继承（context-guard-tier）：子代理同口径移出超线视图。
-        let agent = agent.with_guard_tier_config(guard_tier_config);
-
         let mut journal = MemoryJournal::default();
         let answer = agent
             .respond(prompt.to_owned(), &mut journal)
@@ -709,7 +727,7 @@ impl Tool for DelegateTool {
                 ..seams
             };
             std::thread::spawn(move || {
-                // 继承面全量重建（P2-1/P2-2）：项目指令、压缩阈值、闸门参数、
+                // 继承面全量重建（P2-1/P2-2）：项目指令、上下文策略、
                 // 后台任务表随结构补齐，不再逐字段手工清单。
                 let agent_context = match seams.apply_to_context(workspace) {
                     Ok(context) => context,
@@ -720,7 +738,7 @@ impl Tool for DelegateTool {
                         return;
                     }
                 };
-                let result = runner.run(SubagentRunSpec {
+                let result = runner.run_invocation(SubagentInvocation {
                     provider_id: &provider_id,
                     model: &model,
                     parent_tier: seams.tier,
@@ -728,9 +746,7 @@ impl Tool for DelegateTool {
                     prompt: &prompt,
                     context: &agent_context,
                     profile: profile_id.and_then(SubagentProfile::resolve_find),
-                    context_token_limit: seams.context_token_limit,
-                    fold_gate_config: seams.fold_gate_config.clone(),
-                    guard_tier_config: seams.guard_tier_config.clone(),
+                    context_policy: seams.context_policy.clone(),
                     // 预算已在线程内 fork 进 agent_context；入参置 None 避免重复 fork。
                     token_budget: None,
                 });
@@ -756,7 +772,7 @@ impl Tool for DelegateTool {
         }
 
         let value = match context.run_authorized(&action, || {
-            self.runner.run(SubagentRunSpec {
+            self.runner.run_invocation(SubagentInvocation {
                 provider_id: &self.provider_id,
                 model: &self.model,
                 parent_tier: seams.tier,
@@ -764,9 +780,7 @@ impl Tool for DelegateTool {
                 prompt: &prompt,
                 context,
                 profile,
-                context_token_limit: seams.context_token_limit,
-                fold_gate_config: seams.fold_gate_config.clone(),
-                guard_tier_config: seams.guard_tier_config.clone(),
+                context_policy: seams.context_policy.clone(),
                 token_budget: requested_token_budget,
             })
         }) {
@@ -2784,6 +2798,7 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
     #[derive(Default)]
     struct SeamSnapshot {
         context_token_limit: StdMutex<Option<u32>>,
+        context_policy: StdMutex<Option<crate::compression::ContextPolicy>>,
         has_background_tasks: StdMutex<bool>,
     }
     struct SeamProbeTool(StdArc<SeamSnapshot>);
@@ -2815,6 +2830,12 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
                 .context_token_limit
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = context.context_token_limit();
+            *self
+                .0
+                .context_policy
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(context.context_policy().clone());
             *self
                 .0
                 .has_background_tasks
@@ -2860,13 +2881,20 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
     // 父上下文带非默认继承面：压缩阈值 + 经济闸门参数 + 后台任务表。
     let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
     let table = crate::tools::BackgroundTaskTable::default();
-    let parent = ToolContext::build(std::env::temp_dir(), authorizer)
-        .with_context_token_limit(Some(4_321))
-        .with_fold_gate_config_param(crate::compression::FoldGateConfig {
+    let expected_policy = crate::compression::ContextPolicy::new(
+        Some(4_321),
+        crate::compression::FoldGateConfig {
             effective_window_ratio: 0.42,
             min_fold_tokens: 777,
             protect_recent_turns: 5,
-        })
+        },
+        crate::compression::GuardTierConfig {
+            guard_trigger_ratio: 0.86,
+            guard_target_ratio: 0.73,
+        },
+    );
+    let parent = ToolContext::build(std::env::temp_dir(), authorizer)
+        .with_context_policy(expected_policy.clone())
         .with_background_tasks(table)
         .finish()
         .unwrap_or_else(|error| unreachable!("{error}"));
@@ -2885,6 +2913,14 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
         .ok_or_else(|| unreachable!("task table present"))?;
     wait_delegate_done(&table, task_id);
 
+    assert_eq!(
+        *snapshot
+            .context_policy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(expected_policy),
+        "background child must inherit the complete context policy"
+    );
     assert_eq!(
         *snapshot
             .context_token_limit

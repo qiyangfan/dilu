@@ -275,6 +275,61 @@ impl Default for GuardTierConfig {
     }
 }
 
+/// Agent 自动压缩与委托子代理共用的上下文策略。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextPolicy {
+    context_token_limit: Option<u32>,
+    fold_gate_config: FoldGateConfig,
+    guard_tier_config: GuardTierConfig,
+}
+
+impl ContextPolicy {
+    pub fn new(
+        context_token_limit: Option<u32>,
+        fold_gate_config: FoldGateConfig,
+        guard_tier_config: GuardTierConfig,
+    ) -> Self {
+        Self {
+            context_token_limit,
+            fold_gate_config,
+            guard_tier_config,
+        }
+    }
+
+    pub fn context_token_limit(&self) -> Option<u32> {
+        self.context_token_limit
+    }
+
+    pub fn fold_gate_config(&self) -> &FoldGateConfig {
+        &self.fold_gate_config
+    }
+
+    pub fn guard_tier_config(&self) -> &GuardTierConfig {
+        &self.guard_tier_config
+    }
+
+    pub fn with_context_token_limit(mut self, limit: Option<u32>) -> Self {
+        self.context_token_limit = limit;
+        self
+    }
+
+    pub fn with_fold_gate_config(mut self, config: FoldGateConfig) -> Self {
+        self.fold_gate_config = config;
+        self
+    }
+
+    pub fn with_guard_tier_config(mut self, config: GuardTierConfig) -> Self {
+        self.guard_tier_config = config;
+        self
+    }
+}
+
+impl Default for ContextPolicy {
+    fn default() -> Self {
+        Self::new(None, FoldGateConfig::default(), GuardTierConfig::default())
+    }
+}
+
 /// 闸门判定输出：Fold（执行折叠，携带对齐后的候选区间）或 Defer（挂起，
 /// 原因供账本与调试输出）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1340,11 +1395,11 @@ mod tests {
     use serde_json::json;
 
     use crate::compression::{
-        ContextItem, ContextRestoration, FoldDecision, FoldDeferReason, FoldGateConfig,
-        GuardDecision, GuardStandDownReason, LocalSummaryExecutor, SummaryError, SummaryExecutor,
-        SummaryFallback, SummaryInput, SummaryOverlay, TokenCounter, ToolResultOffloader,
-        apply_summary_overlays, estimate_view_tokens, fold_decision, guard_decision,
-        prepare_context, snap_range_to_tool_turns, view_pair_gaps,
+        ContextItem, ContextPolicy, ContextRestoration, FoldDecision, FoldDeferReason,
+        FoldGateConfig, GuardDecision, GuardStandDownReason, LocalSummaryExecutor, SummaryError,
+        SummaryExecutor, SummaryFallback, SummaryInput, SummaryOverlay, TokenCounter,
+        ToolResultOffloader, apply_summary_overlays, estimate_view_tokens, fold_decision,
+        guard_decision, prepare_context, snap_range_to_tool_turns, view_pair_gaps,
     };
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry, PluginRegistryError,
@@ -1417,6 +1472,31 @@ mod tests {
             tool_result("c2"),
             user_message("q2"),
         ]
+    }
+
+    #[test]
+    fn context_policy_groups_the_existing_settings() {
+        let default = ContextPolicy::default();
+        assert_eq!(default.context_token_limit(), None);
+        assert_eq!(default.fold_gate_config(), &FoldGateConfig::default());
+        assert_eq!(
+            default.guard_tier_config(),
+            &crate::compression::GuardTierConfig::default()
+        );
+
+        let fold_gate = FoldGateConfig {
+            effective_window_ratio: 0.42,
+            min_fold_tokens: 777,
+            protect_recent_turns: 5,
+        };
+        let guard_tier = crate::compression::GuardTierConfig {
+            guard_trigger_ratio: 0.85,
+            guard_target_ratio: 0.7,
+        };
+        let configured = ContextPolicy::new(Some(4_321), fold_gate.clone(), guard_tier.clone());
+        assert_eq!(configured.context_token_limit(), Some(4_321));
+        assert_eq!(configured.fold_gate_config(), &fold_gate);
+        assert_eq!(configured.guard_tier_config(), &guard_tier);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use dilu_core::approval::{
     AiReviewer, AlwaysAskInterceptor, ApprovalInterceptor, CachingInterceptor, ReviewTransport,
     ReviewingInterceptor,
 };
-use dilu_core::compression::{FoldGateConfig, GuardTierConfig};
+use dilu_core::compression::{ContextPolicy, FoldGateConfig, GuardTierConfig};
 use dilu_core::memory::{MemoryIndexTool, MemoryReadTool, MemoryWriteTool};
 use dilu_core::plugins::{PluginRegistry, PluginRegistryError};
 use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
@@ -140,7 +140,7 @@ pub struct RuntimeConfig {
     model: String,
     permission_tier: PermissionTier,
     session_file: Option<PathBuf>,
-    context_token_limit: Option<u32>,
+    context_policy: ContextPolicy,
     context_tools_enabled: bool,
     code_mode_enabled: bool,
     lsp_server: Option<String>,
@@ -156,10 +156,6 @@ pub struct RuntimeConfig {
     review_provider: Option<ProviderId>,
     review_model: Option<String>,
     summary_executor: SummaryExecutorChoice,
-    /// 经济闸门参数（auto-compression-economics D7）：有效窗口比例、
-    /// 最小折叠量、保护区轮次。缺省 0.6 / 50000 / 2。
-    compression_gate: FoldGateConfig,
-    guard_tier: GuardTierConfig,
 }
 
 /// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
@@ -279,6 +275,7 @@ impl RuntimeConfig {
         let compression_gate = parse_compression_gate(variables)?;
         // 守护层参数（context-guard-tier D1）：缺省 0.9/0.8；非法拒绝启动。
         let guard_tier = parse_guard_tier(variables)?;
+        let context_policy = ContextPolicy::new(context_token_limit, compression_gate, guard_tier);
         // 询问超时：默认 120 秒，上限 3600（design D2）。
         let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -308,7 +305,7 @@ impl RuntimeConfig {
             model,
             permission_tier,
             session_file,
-            context_token_limit,
+            context_policy,
             context_tools_enabled,
             code_mode_enabled,
             lsp_server,
@@ -324,8 +321,6 @@ impl RuntimeConfig {
             review_provider,
             review_model,
             summary_executor,
-            compression_gate,
-            guard_tier,
         })
     }
 
@@ -369,8 +364,12 @@ impl RuntimeConfig {
         self
     }
 
+    pub fn context_policy(&self) -> &ContextPolicy {
+        &self.context_policy
+    }
+
     pub fn context_token_limit(&self) -> Option<u32> {
-        self.context_token_limit
+        self.context_policy.context_token_limit()
     }
 
     /// LSP 服务器可执行文件路径（opt-in）：None = 语义层关，纯 AST。
@@ -558,12 +557,12 @@ impl RuntimeConfig {
 
     /// 经济闸门参数（auto-compression-economics D7）。
     pub fn compression_gate(&self) -> FoldGateConfig {
-        self.compression_gate.clone()
+        self.context_policy.fold_gate_config().clone()
     }
 
     /// 守护层参数（context-guard-tier）。
     pub fn guard_tier(&self) -> GuardTierConfig {
-        self.guard_tier.clone()
+        self.context_policy.guard_tier_config().clone()
     }
 
     pub fn build_authorizer(&self) -> ApplicationAuthorizer {

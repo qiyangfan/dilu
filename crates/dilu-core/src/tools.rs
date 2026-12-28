@@ -313,12 +313,7 @@ pub struct ToolContext {
     task_budget: Option<Arc<crate::agent::TaskBudget>>,
     /// 父项目指令（P2-3）：None = 父未装，子代理不注入。
     project_instructions: Option<String>,
-    /// 继承的上下文压缩阈值（1.6）：Some 时子代理同口径压缩自己的模型视图。
-    context_token_limit: Option<u32>,
-    /// 经济闸门参数（auto-compression-economics D7）：子代理同口径。
-    fold_gate_config: crate::compression::FoldGateConfig,
-    /// 守护层参数（context-guard-tier）：子代理同口径。
-    guard_tier_config: crate::compression::GuardTierConfig,
+    context_policy: crate::compression::ContextPolicy,
     /// 回退摘要熔断器共享槽（评审 A2）：与 AgentLoop 自动压缩路共用同一
     /// SummaryFallback；None = 工具路首次压缩时自建（行为同前，无共享计数）。
     summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
@@ -347,9 +342,7 @@ impl ToolContext {
             approval_gateway: None,
             task_budget: None,
             project_instructions: None,
-            context_token_limit: None,
-            fold_gate_config: crate::compression::FoldGateConfig::default(),
-            guard_tier_config: crate::compression::GuardTierConfig::default(),
+            context_policy: crate::compression::ContextPolicy::default(),
             summary_fallback: None,
             file_touch_capture: false,
         }
@@ -432,14 +425,16 @@ impl ToolContext {
         self.authorizer.tier()
     }
 
-    /// 经济闸门参数读取（P2-1 继承面捕获用）。
-    pub fn fold_gate_config(&self) -> &crate::compression::FoldGateConfig {
-        &self.fold_gate_config
+    pub fn context_policy(&self) -> &crate::compression::ContextPolicy {
+        &self.context_policy
     }
 
-    /// 守护层参数读取（P2-1 继承面捕获用）。
+    pub fn fold_gate_config(&self) -> &crate::compression::FoldGateConfig {
+        self.context_policy.fold_gate_config()
+    }
+
     pub fn guard_tier_config(&self) -> &crate::compression::GuardTierConfig {
-        &self.guard_tier_config
+        self.context_policy.guard_tier_config()
     }
 
     /// 当前委托深度（父会话 0）。
@@ -495,13 +490,7 @@ pub struct ToolContextBuilder {
     approval: Option<Arc<dyn ApprovalInterceptor>>,
     approval_gateway: Option<Arc<dyn ApprovalGateway>>,
     task_budget: Option<Arc<crate::agent::TaskBudget>>,
-    /// 继承的上下文压缩阈值（1.6）。
-    context_token_limit: Option<u32>,
-    /// 经济闸门参数（auto-compression-economics D7）：delegate 组装子代理
-    /// 时同面注入。
-    fold_gate_config: crate::compression::FoldGateConfig,
-    /// 守护层参数（context-guard-tier）：delegate 组装子代理时同面注入。
-    guard_tier_config: crate::compression::GuardTierConfig,
+    context_policy: crate::compression::ContextPolicy,
     /// 回退摘要熔断器共享槽（评审 A2）。
     summary_fallback: Option<Arc<Mutex<Option<crate::compression::SummaryFallback>>>>,
     file_touch_capture: bool,
@@ -531,9 +520,7 @@ impl ToolContextBuilder {
             approval: self.approval,
             approval_gateway: self.approval_gateway,
             task_budget: self.task_budget,
-            context_token_limit: self.context_token_limit,
-            fold_gate_config: self.fold_gate_config,
-            guard_tier_config: self.guard_tier_config,
+            context_policy: self.context_policy,
             project_instructions: self.project_instructions,
             summary_fallback: self.summary_fallback,
             delegation_notes: std::sync::Mutex::new(Vec::new()),
@@ -556,7 +543,7 @@ impl ToolContext {
 
     /// 继承的上下文压缩阈值（1.6）：delegate 组装子代理时同口径注入。
     pub fn context_token_limit(&self) -> Option<u32> {
-        self.context_token_limit
+        self.context_policy.context_token_limit()
     }
 
     /// 回退摘要熔断器共享槽（评审 A2）：context_compress 工具路用它与
@@ -974,9 +961,14 @@ impl ToolContextBuilder {
         self
     }
 
+    pub fn with_context_policy(mut self, policy: crate::compression::ContextPolicy) -> Self {
+        self.context_policy = policy;
+        self
+    }
+
     /// 上下文压缩阈值注入（1.6）：宿主把继承值传给 delegate，子代理同口径。
     pub fn with_context_token_limit(mut self, limit: Option<u32>) -> Self {
-        self.context_token_limit = limit;
+        self.context_policy = self.context_policy.with_context_token_limit(limit);
         self
     }
 
@@ -985,7 +977,7 @@ impl ToolContextBuilder {
         mut self,
         config: crate::compression::FoldGateConfig,
     ) -> Self {
-        self.fold_gate_config = config;
+        self.context_policy = self.context_policy.with_fold_gate_config(config);
         self
     }
 
@@ -994,7 +986,7 @@ impl ToolContextBuilder {
         mut self,
         config: crate::compression::GuardTierConfig,
     ) -> Self {
-        self.guard_tier_config = config;
+        self.context_policy = self.context_policy.with_guard_tier_config(config);
         self
     }
 

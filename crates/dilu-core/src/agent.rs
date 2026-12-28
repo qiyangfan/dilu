@@ -164,12 +164,7 @@ pub struct AgentLoop {
     /// 实际执行都只允许名单内工具；None = 不限（父会话默认）。只能收紧。
     tool_allowlist: Option<Vec<String>>,
     unpersisted_response: Mutex<Option<String>>,
-    context_token_limit: Option<u32>,
-    /// 经济闸门参数（auto-compression-economics D7）：决定自动压缩的
-    /// 触发线、最小折叠量与保护区轮次。
-    fold_gate_config: crate::compression::FoldGateConfig,
-    /// 守护层参数（context-guard-tier）：守护触发线与目标线比例。
-    guard_tier_config: crate::compression::GuardTierConfig,
+    context_policy: crate::compression::ContextPolicy,
     background_tasks: Option<BackgroundTaskTable>,
     interrupt_flag: Option<InterruptFlag>,
     context_control: Option<Arc<ContextControl>>,
@@ -224,9 +219,7 @@ impl AgentLoop {
             workspace: workspace.as_ref().to_path_buf(),
             authorizer,
             unpersisted_response: Mutex::new(None),
-            context_token_limit: None,
-            fold_gate_config: crate::compression::FoldGateConfig::default(),
-            guard_tier_config: crate::compression::GuardTierConfig::default(),
+            context_policy: crate::compression::ContextPolicy::default(),
             background_tasks: None,
             interrupt_flag: None,
             context_control: None,
@@ -415,25 +408,30 @@ impl AgentLoop {
         self
     }
 
+    pub fn with_context_policy(mut self, policy: crate::compression::ContextPolicy) -> Self {
+        self.context_policy = policy;
+        self
+    }
+
     /// 显式设定上下文 token 上限；超过即触发回退摘要（None 表示不启用）。
     /// 厂商 context_window 元数据目前全是默认值，不可靠，因此只在调用方
     /// 显式给出阈值时才压缩。
     pub fn with_context_token_limit(mut self, limit: u32) -> Self {
-        self.context_token_limit = Some(limit);
+        self.context_policy = self.context_policy.with_context_token_limit(Some(limit));
         self
     }
 
     /// 经济闸门参数（auto-compression-economics D7）；缺省即 spec 缺省
     /// （0.6/50000/2），调用方可经 RuntimeConfig 覆盖。
     pub fn with_fold_gate_config(mut self, config: crate::compression::FoldGateConfig) -> Self {
-        self.fold_gate_config = config;
+        self.context_policy = self.context_policy.with_fold_gate_config(config);
         self
     }
 
     /// 守护层参数（context-guard-tier）；缺省即 spec 缺省（0.9/0.8），
     /// 调用方可经 RuntimeConfig 覆盖。
     pub fn with_guard_tier_config(mut self, config: crate::compression::GuardTierConfig) -> Self {
-        self.guard_tier_config = config;
+        self.context_policy = self.context_policy.with_guard_tier_config(config);
         self
     }
 
@@ -811,7 +809,7 @@ impl AgentLoop {
         journal: &mut dyn AgentJournal,
     ) -> Result<Vec<Message>, AgentError> {
         let OverlayViewProjection { view, view_sources } = projection;
-        let Some(limit) = self.context_token_limit else {
+        let Some(limit) = self.context_policy.context_token_limit() else {
             return Ok(view);
         };
         if view.len() < 3 {
@@ -826,14 +824,18 @@ impl AgentLoop {
         // 窗口归零。显式阈值语义由 ratio=1 承载（测试与配置覆盖面）。
         // 闸门内部同样做视图侧吸附，Fold 给出的候选区间已对齐完整工具轮次
         // 且排除了保护区。
-        let effective_window_limit = (limit as f32 * self.fold_gate_config.effective_window_ratio)
+        let effective_window_limit = (limit as f32
+            * self
+                .context_policy
+                .fold_gate_config()
+                .effective_window_ratio)
             .floor()
             .max(1.0) as u32;
         let estimated = crate::compression::estimate_view_tokens(view.iter());
         let (view, fold_range) = match crate::compression::fold_decision(
             &view,
             effective_window_limit,
-            &self.fold_gate_config,
+            self.context_policy.fold_gate_config(),
         ) {
             FoldDecision::Fold {
                 start_index,
@@ -1004,10 +1006,11 @@ impl AgentLoop {
         limit: u32,
         journal: &mut dyn AgentJournal,
     ) -> Result<Vec<Message>, AgentError> {
-        let guard_trigger_limit = (limit as f32 * self.guard_tier_config.guard_trigger_ratio)
+        let guard_tier = self.context_policy.guard_tier_config();
+        let guard_trigger_limit = (limit as f32 * guard_tier.guard_trigger_ratio)
             .floor()
             .max(1.0) as u32;
-        let guard_target_limit = (limit as f32 * self.guard_tier_config.guard_target_ratio)
+        let guard_target_limit = (limit as f32 * guard_tier.guard_target_ratio)
             .floor()
             .max(1.0) as u32;
         let estimated = crate::compression::estimate_view_tokens(view.iter());
@@ -1018,7 +1021,7 @@ impl AgentLoop {
             view,
             guard_trigger_limit,
             guard_target_limit,
-            self.fold_gate_config.protect_recent_turns,
+            self.context_policy.fold_gate_config().protect_recent_turns,
         )
         else {
             // 移出耗尽仍超线：显式终止本轮，不发注定被拒收的请求（D4）。
@@ -1131,14 +1134,7 @@ impl AgentLoop {
         // 任务预算缝（built-in-subagent-roles 1.4）：agent 预算传给工具上下文，
         // delegate 再从这 fork 子预算；无预算时子代理自建受限预算。
         let builder = builder.with_task_budget_opt(self.task_budget.clone());
-        // 上下文阈值随链继承（1.6）：agent 的压缩阈值传给工具上下文，
-        // delegate 组装子代理时同口径注入。
-        let builder = builder.with_context_token_limit(self.context_token_limit);
-        // 经济闸门参数随链继承（auto-compression-economics D7）：子代理
-        // 与父会话同口径。
-        let builder = builder.with_fold_gate_config_param(self.fold_gate_config.clone());
-        // 守护层参数随链继承（context-guard-tier）：子代理与父会话同口径。
-        let builder = builder.with_guard_tier_config_param(self.guard_tier_config.clone());
+        let builder = builder.with_context_policy(self.context_policy.clone());
         // 熔断器共享槽穿线（评审 A2）：context_compress 工具路与自动压缩路
         // 共用同一 SummaryFallback（跨轮失败计数 + 熔断）。
         let builder = builder.with_summary_fallback_opt(Some(self.summary_fallback_slot()));
