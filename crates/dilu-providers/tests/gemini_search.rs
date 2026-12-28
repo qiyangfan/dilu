@@ -80,3 +80,19 @@ fn live_google_search_smoke() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+/// 坏 citation 条目（缺 title/url）按 continue 口径跳过，不毁掉其余结果
+/// （与文件内缺 step/content/annotations 的容错口径统一）。
+#[test]
+fn gemini_search_skips_malformed_citations() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"steps":[{"type":"model_output","content":[{"type":"text","text":"mixed quality","annotations":[{"type":"url_citation","title":"no url here"},{"type":"url_citation","url":"https://good.example/","title":"Good Example"}]}]}]}"#,
+    )?;
+    let provider =
+        GeminiWebSearchProvider::with_endpoint(&endpoint, "test-key", "gemini-3.8-flash")?;
+    let results = provider.search("query").map_err(|_| "search failed")?;
+    assert_eq!(results.len(), 1, "good citation must survive: {results:?}");
+    assert_eq!(results[0].url, "https://good.example/");
+    Ok(())
+}

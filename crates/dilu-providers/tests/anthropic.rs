@@ -53,7 +53,8 @@ fn sends_anthropic_messages_and_preserves_text_tools_and_usage()
         response.usage,
         Some(TokenUsage {
             input_tokens: 11,
-            output_tokens: 7
+            output_tokens: 7,
+            ..Default::default()
         })
     );
 
@@ -66,6 +67,36 @@ fn sends_anthropic_messages_and_preserves_text_tools_and_usage()
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["max_tokens"], 512);
     assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+    Ok(())
+}
+
+/// ADR-0004 计量归一化：Anthropic 的 base input_tokens 不含缓存，
+/// 归一后 input_tokens = base + 缓存读 + 缓存写（与 OpenAI/Gemini 的
+/// prompt 全量语义对齐），缓存维度单独可查不丢失。
+#[test]
+fn anthropic_usage_normalizes_cache_dimensions() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":100,"cache_creation_input_tokens":20}}"#,
+    )?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "claude-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 131,
+            output_tokens: 7,
+            cache_read_tokens: Some(100),
+            cache_creation_tokens: Some(20),
+        })
+    );
     Ok(())
 }
 
@@ -100,4 +131,72 @@ fn missing_anthropic_key_is_rejected() {
         result,
         Err(error) if error.kind == ProviderErrorKind::MissingCredential
     ));
+}
+/// 缺省输出上限显式化：Anthropic API 必填 max_tokens，缺省 1024 是
+/// 防超长输出的既定决策（其余三家缺省不发字段交服务端默认）。
+#[test]
+fn anthropic_default_max_tokens_is_explicit() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
+    )?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "claude-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value =
+        serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    assert_eq!(body["max_tokens"], 1024);
+    Ok(())
+}
+
+/// 边界归一化契约（P2）：空且无工具调用的 assistant 不进请求体
+/// （openai_responses 既定口径，四协议统一；Anthropic 对空 content 数组
+/// 会 400）。
+#[test]
+fn anthropic_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
+    )?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "claude-test".to_owned(),
+        messages: vec![
+            Message {
+                role: Role::User,
+                content: "first".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::User,
+                content: "second".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ],
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value =
+        serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    let messages = body["messages"].as_array().ok_or("messages array")?;
+    assert_eq!(messages.len(), 2, "empty assistant must be skipped: {body}");
+    Ok(())
 }

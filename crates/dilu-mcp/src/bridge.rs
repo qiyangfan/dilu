@@ -101,11 +101,18 @@ impl Tool for McpBridge {
         self.definition.clone()
     }
 
-    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
-        let action = ToolAction::McpCall {
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        Some(ToolAction::McpCall {
             server: self.server.clone(),
             tool: self.tool.clone(),
-        };
+        })
+    }
+
+    fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+        // 动作单源（收敛B）：复用 action() 推导，code mode 门面可预授权。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
         context.run_authorized(&action, || {
             let outcome = self
                 .connection

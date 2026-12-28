@@ -101,11 +101,13 @@ fn parse_citations(response: &Value) -> Result<Vec<WebSearchResult>, WebSearchEr
                 if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
                     continue;
                 }
+                // 坏条目跳过（与缺 step/content/annotations 的容错口径统一）：
+                // 单条 citation 缺字段不再毁掉全部结果。
                 let (Some(title), Some(url)) = (
                     annotation.get("title").and_then(Value::as_str),
                     annotation.get("url").and_then(Value::as_str),
                 ) else {
-                    return Err(WebSearchError::Failed);
+                    continue;
                 };
                 if seen.insert(url.to_owned()) {
                     results.push(WebSearchResult {

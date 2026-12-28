@@ -11,7 +11,10 @@ use dilu_core::{
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
-use crate::util::{invalid_response, require_api_key, required_string, required_u64};
+use crate::util::{
+    invalid_response, is_empty_assistant, optional_u64, parse_named_usage, require_api_key,
+    required_string,
+};
 
 static NEXT_GEMINI_CALL_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -79,6 +82,10 @@ impl Provider for GeminiProvider {
         let mut contents = Vec::new();
         let mut tool_names = BTreeMap::new();
         for message in &request.messages {
+            // 边界归一化（P2 契约）：空且无工具调用的 assistant 不发。
+            if is_empty_assistant(message) {
+                continue;
+            }
             match message.role {
                 Role::System => system.push(message.content.clone()),
                 Role::User => contents.push(json!({
@@ -210,10 +217,11 @@ fn parse_response(response: Value) -> Result<ModelResponse, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
-    Ok(TokenUsage {
-        input_tokens: required_u64(value, "promptTokenCount")?,
-        output_tokens: required_u64(value, "candidatesTokenCount")?,
-    })
+    let mut usage = parse_named_usage(value, "promptTokenCount", "candidatesTokenCount")?;
+    // ADR-0004 计量归一化：promptTokenCount 已含缓存命中，input_tokens 保持
+    // 全量口径，cachedContentTokenCount 映射为缓存读分解维度。
+    usage.cache_read_tokens = optional_u64(value, "cachedContentTokenCount");
+    Ok(usage)
 }
 
 /// Gemini 的 Schema 子集不认 `additionalProperties`、`minLength` 等 JSON Schema 通用

@@ -18,7 +18,7 @@ use ratatui::{Frame, Terminal};
 
 use dilu_core::agent::InterruptFlag;
 
-use crate::runtime::SESSION_ERROR_TEXT;
+use crate::SESSION_ERROR_TEXT;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendError {
@@ -64,7 +64,11 @@ pub trait ConversationBackend: Send + 'static {
     /// 内核在工具边界注入；None 维持回合后投递。
     fn pending_injections(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>> {
+    ) -> Option<
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<dilu_core::agent::QueuedInjection>>,
+        >,
+    > {
         None
     }
 
@@ -195,67 +199,73 @@ fn spawn_backend<B: ConversationBackend>(
         .name("dilu-tui-backend".to_string())
         .spawn(move || {
             for command in commands {
-                let response = match command {
-                    BackendCommand::Prompt(prompt) => {
-                        let result = backend.respond(prompt);
-                        BackendResponse {
-                            result,
-                            notice: None,
-                            turn: true,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: backend.take_unpersisted_response(),
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
-                    // 非回合动作统一形态：执行一次动作得 Result，把 Ok 文本（或
-                    // 变换后的通知）放进 notice 上屏，result 只作成败信号。
-                    other => {
-                        let (call, transform): (SideEffectCall<B>, NoticeTransform) = match other {
-                            BackendCommand::ForkLastUser => (
-                                Box::new(|b| b.fork_last_user_message()),
-                                Box::new(|text| text.to_owned()),
-                            ),
-                            BackendCommand::ExportTranscript => (
-                                Box::new(|b| b.export_transcript()),
-                                Box::new(|text| text.to_owned()),
-                            ),
-                            BackendCommand::Rewind => (
-                                Box::new(|b| b.rewind_conversation()),
-                                Box::new(|text| text.to_owned()),
-                            ),
-                            // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
-                            BackendCommand::RetractLastUser => (
-                                Box::new(|b| b.retract_last_message()),
-                                Box::new(|text| format!("Retracted: {text}")),
-                            ),
-                            BackendCommand::EditLastUser(content) => (
-                                Box::new(move |b| b.edit_last_message(content)),
-                                Box::new(|text| text.to_owned()),
-                            ),
-                            // 答案文本直接上屏（notice 模式），result 只作成败信号。
-                            BackendCommand::AskBtw(question) => (
-                                Box::new(|b| b.ask_btw(question)),
-                                Box::new(|answer| format!("[btw answer] {answer}")),
-                            ),
-                            BackendCommand::BringBackBtw => (
-                                Box::new(|b| b.bring_back_btw()),
-                                Box::new(|text| text.to_owned()),
-                            ),
-                            BackendCommand::Prompt(_) => unreachable!("handled above"),
-                        };
-                        let (result, notice) = match call(&mut backend) {
-                            Ok(text) => (Ok(text.clone()), Some(transform(&text))),
-                            Err(text) => (Err(BackendError::Failed), Some(text)),
-                        };
-                        BackendResponse {
-                            result,
-                            notice,
-                            turn: false,
-                            session_error: backend.is_session_error(),
-                            unpersisted_response: None,
-                            interrupt_handle: backend.interrupt_handle(),
-                        }
-                    }
+                // 命令统一形态（收敛J）：turn 与非 turn 都是 (callable,
+                // transform, is_turn, clears_unpersisted) 四元组，单一出口组装。
+                let is_turn = matches!(command, BackendCommand::Prompt(_));
+                let (call, transform): (SideEffectCall<B>, NoticeTransform) = match command {
+                    BackendCommand::Prompt(prompt) => (
+                        // respond 的 BackendError 文本化进统一形态（收敛J）：
+                        // Err 文本走 notice 上屏，result 只作成败信号（同非 turn）。
+                        Box::new(move |b: &mut B| {
+                            b.respond(prompt).map_err(|error| match error {
+                                BackendError::Unavailable => {
+                                    String::from("The backend is unavailable.")
+                                }
+                                BackendError::Failed => {
+                                    String::from("The backend failed to handle this command.")
+                                }
+                                BackendError::ContextOverflow(detail) => detail,
+                            })
+                        }),
+                        Box::new(|text: &str| text.to_owned()) as NoticeTransform,
+                    ),
+                    BackendCommand::ForkLastUser => (
+                        Box::new(|b| b.fork_last_user_message()),
+                        Box::new(|text| text.to_owned()),
+                    ),
+                    BackendCommand::ExportTranscript => (
+                        Box::new(|b| b.export_transcript()),
+                        Box::new(|text| text.to_owned()),
+                    ),
+                    BackendCommand::Rewind => (
+                        Box::new(|b| b.rewind_conversation()),
+                        Box::new(|text| text.to_owned()),
+                    ),
+                    // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
+                    BackendCommand::RetractLastUser => (
+                        Box::new(|b| b.retract_last_message()),
+                        Box::new(|text| format!("Retracted: {text}")),
+                    ),
+                    BackendCommand::EditLastUser(content) => (
+                        Box::new(move |b| b.edit_last_message(content)),
+                        Box::new(|text| text.to_owned()),
+                    ),
+                    // 答案文本直接上屏（notice 模式），result 只作成败信号。
+                    BackendCommand::AskBtw(question) => (
+                        Box::new(|b| b.ask_btw(question)),
+                        Box::new(|answer| format!("[btw answer] {answer}")),
+                    ),
+                    BackendCommand::BringBackBtw => (
+                        Box::new(|b| b.bring_back_btw()),
+                        Box::new(|text| text.to_owned()),
+                    ),
+                };
+                let (result, notice) = match call(&mut backend) {
+                    Ok(text) => (Ok(text.clone()), Some(transform(&text))),
+                    Err(text) => (Err(BackendError::Failed), Some(text)),
+                };
+                let response = BackendResponse {
+                    result,
+                    notice,
+                    turn: is_turn,
+                    session_error: backend.is_session_error(),
+                    // turn 路 clear（收敛J 同口径）；非 turn 不触碰未持久化响应面。
+                    unpersisted_response: if is_turn {
+                        backend.take_unpersisted_response()
+                    } else {
+                        None
+                    },
+                    interrupt_handle: backend.interrupt_handle(),
                 };
                 if results.send(response).is_err() {
                     break;
@@ -566,7 +576,9 @@ struct AppState {
     input: String,
     messages: Vec<UiMessage>,
     busy: bool,
-    queued: std::collections::VecDeque<String>,
+    /// 排队镜像（收敛J）：seq 与内核注入队列对账，重复内容不再歧义。
+    queued: std::collections::VecDeque<(u64, String)>,
+    next_injection_seq: u64,
     interrupt_handle: Option<InterruptFlag>,
     backend_available: bool,
     exit_requested: bool,
@@ -575,7 +587,11 @@ struct AppState {
     /// 后端是否支持分叉 / 导出（不支持时键位忽略，不刷错误）。
     session_actions: Option<SessionActions>,
     /// 运行中注入队列句柄（None = 后端不支持，busy 提交走回合后投递）。
-    injection_queue: Option<std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>>,
+    injection_queue: Option<
+        std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<dilu_core::agent::QueuedInjection>>,
+        >,
+    >,
     /// 待审批文案（approval-engine）：Some 时 y/n/Esc 即答；轮询自审批通道。
     pending_approval: Option<String>,
 }
@@ -587,6 +603,7 @@ impl Default for AppState {
             messages: Vec::new(),
             busy: false,
             queued: std::collections::VecDeque::new(),
+            next_injection_seq: 1,
             interrupt_handle: None,
             backend_available: true,
             exit_requested: false,
@@ -674,12 +691,17 @@ impl AppState {
             // 运行中注入：同一条排队消息同步进内核队列，工具边界即注入
             // （回合结束后 finish 照常 pop——若本轮未到边界，两边队列各有一份，
             // finish 投递进 journal 前内核 drain 会先消费注入份，结果仍一条）。
+            let seq = self.next_injection_seq;
+            self.next_injection_seq += 1;
             if let Some(queue) = self.injection_queue.as_ref()
                 && let Ok(mut pending) = queue.lock()
             {
-                pending.push_back(prompt.clone());
+                pending.push_back(dilu_core::agent::QueuedInjection {
+                    seq,
+                    prompt: prompt.clone(),
+                });
             }
-            self.queued.push_back(prompt.clone());
+            self.queued.push_back((seq, prompt.clone()));
             self.messages.push(UiMessage {
                 role: MessageRole::Queued,
                 content: prompt,
@@ -752,10 +774,12 @@ impl AppState {
         // 转正为下一回合投递并从注入队列移除（防同回合内再次注入重复）。
         // 后端不支持注入（句柄 None）时走既有接续投递。
         if self.injection_queue.is_some() {
-            while let Some(front) = self.queued.front().cloned() {
-                if self.injection_queue_contains(&front) {
+            // 对账按序号（收敛J）：镜像与注入队列同 seq 生成，重复内容不再
+            // 依赖内容相等比对（旧实现是已知歧义边界，已消除）。
+            while let Some((seq, front)) = self.queued.front().cloned() {
+                if self.injection_queue_contains(seq) {
                     self.queued.pop_front();
-                    self.remove_from_injection_queue(&front);
+                    self.remove_from_injection_queue(seq);
                     self.busy = true;
                     self.status = "Working...".to_string();
                     return Some(front);
@@ -764,7 +788,7 @@ impl AppState {
             }
             return None;
         }
-        if let Some(next) = self.queued.pop_front() {
+        if let Some((_, next)) = self.queued.pop_front() {
             self.busy = true;
             self.status = "Working...".to_string();
             return Some(next);
@@ -772,20 +796,19 @@ impl AppState {
         None
     }
 
-    /// 消息是否仍在注入队列中等待内核消费。内容比对在无重复内容时精确；
-    /// 重复内容跨边界并存是已知边界情形（观察等价或少数一条），不做计数对账。
-    fn injection_queue_contains(&self, prompt: &str) -> bool {
+    /// 序号是否仍在注入队列中等待内核消费（对账按序号，收敛J）。
+    fn injection_queue_contains(&self, seq: u64) -> bool {
         self.injection_queue
             .as_ref()
             .and_then(|queue| queue.lock().ok())
-            .is_some_and(|pending| pending.iter().any(|queued| queued == prompt))
+            .is_some_and(|pending| pending.iter().any(|queued| queued.seq == seq))
     }
 
     /// 从注入队列移除一条（转正投递时调用，防止该消息再被边界注入重复）。
-    fn remove_from_injection_queue(&self, prompt: &str) {
+    fn remove_from_injection_queue(&self, seq: u64) {
         if let Some(queue) = self.injection_queue.as_ref()
             && let Ok(mut pending) = queue.lock()
-            && let Some(position) = pending.iter().position(|queued| queued == prompt)
+            && let Some(position) = pending.iter().position(|queued| queued.seq == seq)
         {
             pending.remove(position);
         }
@@ -853,7 +876,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{AppState, BackendError, MessageRole};
-    use crate::runtime::SESSION_ERROR_TEXT;
+    use crate::SESSION_ERROR_TEXT;
 
     fn app_with_input(input: &str) -> AppState {
         AppState {
@@ -1289,8 +1312,9 @@ mod tests {
     fn finish_skips_injected_mirror_and_keeps_queue_hint() {
         // 有注入句柄的后端：busy 提交进 UI queued + 注入队列；finish 弹出镜像时
         // 发现内核还没消费（仍在注入队列队首）→ 不重复投递，但保持排队提示。
-        let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let queue: std::sync::Arc<
+            std::sync::Mutex<std::collections::VecDeque<dilu_core::agent::QueuedInjection>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let mut app = AppState {
             backend_available: true,
             busy: true,
@@ -1312,7 +1336,7 @@ mod tests {
 
         // 内核已消费注入（镜像不在注入队列）→ 镜像丢弃，不作为新回合重发。
         app.busy = true;
-        app.queued.push_back("already injected".to_owned());
+        app.queued.push_back((1, "already injected".to_owned()));
         let next = app.finish(Ok("answer 2".to_string()), false, None);
         assert_eq!(next, None);
         assert!(!app.busy);

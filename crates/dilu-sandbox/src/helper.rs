@@ -672,10 +672,9 @@ mod orchestration {
             wait_relay_ready(request.relay_port)?;
         }
 
-        // readiness 握手：namespace 与挂载就绪；exec 时 O_CLOEXEC 关闭握手 fd。
-        notify_parent_ready().map_err(|e| HelperStepError::Setup(e.to_string()))?;
-
         // Landlock + seccomp（复用 linux.rs 构造器，helper 进程内安装）。
+        // 装配失败在 readiness 之前：父侧按「readiness 前死亡」归因，不走
+        // exec 信号通道（P2 协议二义修复的前半：ready 语义后移到装配完成）。
         let policy = SandboxPolicy {
             workspace,
             // git 元数据已由挂载强制只读；Landlock 只读根再兜一层。
@@ -691,29 +690,49 @@ mod orchestration {
         linux::enforce_landlock_and_seccomp(ruleset, &filter)
             .map_err(|e| HelperStepError::Setup(e.to_string()))?;
 
-        // exec 前收尾：收 caps、关继承 fd（握手 fd 随之 EOF，但 exec 信号
-        // fd 必须保留——exec 成功 = 内核 O_CLOEXEC 关它，失败 = 本进程写字节）。
-        super::sys::drop_all_capabilities()
-            .map_err(|e| HelperStepError::Setup(format!("capdrop: {e}")))?;
-        super::sys::close_inherited_fds_except(super::HELPER_EXEC_FD)
-            .map_err(|e| HelperStepError::Setup(format!("close fds: {e}")))?;
-        // dup2 会清掉 HELPER_EXEC_FD 的 O_CLOEXEC（launcher 侧 pipe2 的标志管
-        // 不到 dup 出来的新 fd）；exec 成功必须由内核关它（EOF=成功信号），
-        // 否则信号 fd 泄漏进目标，launcher 等不到 EOF（真机复验发现）。
-        // SAFETY: fcntl 单调用；fd 为父侧注入的合法管道写端。
-        if unsafe { libc::fcntl(super::HELPER_EXEC_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(HelperStepError::Setup(
-                std::io::Error::last_os_error().to_string(),
-            ));
+        // readiness 握手（P2 协议二义修复）：语义 = 「全部装配就绪、即将
+        // exec」。此前放在 Landlock 之前，ready 后的装配失败静默 exit(1)
+        // 会让父侧把 EOF 误读为启动成功（死子进程 + 真实原因丢失）。
+        notify_parent_ready().map_err(|e| HelperStepError::Setup(e.to_string()))?;
+
+        // ready 之后的一切失败都必须先向 exec 信号 fd 写错误字节再退出：
+        // 父侧把 EOF 单义绑定「exec 成功」（O_CLOEXEC 内核关写端）。
+        let finalize = || -> Result<(), HelperStepError> {
+            // exec 前收尾：收 caps、关继承 fd（握手 fd 随之 EOF，但 exec 信号
+            // fd 必须保留——exec 成功 = 内核 O_CLOEXEC 关它，失败 = 本进程写字节）。
+            super::sys::drop_all_capabilities()
+                .map_err(|e| HelperStepError::Setup(format!("capdrop: {e}")))?;
+            super::sys::close_inherited_fds_except(super::HELPER_EXEC_FD)
+                .map_err(|e| HelperStepError::Setup(format!("close fds: {e}")))?;
+            // dup2 会清掉 HELPER_EXEC_FD 的 O_CLOEXEC（launcher 侧 pipe2 的标志管
+            // 不到 dup 出来的新 fd）；exec 成功必须由内核关它（EOF=成功信号），
+            // 否则信号 fd 泄漏进目标，launcher 等不到 EOF（真机复验发现）。
+            // SAFETY: fcntl 单调用；fd 为父侧注入的合法管道写端。
+            if unsafe { libc::fcntl(super::HELPER_EXEC_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(HelperStepError::Setup(
+                    std::io::Error::last_os_error().to_string(),
+                ));
+            }
+            Ok(())
+        };
+        if let Err(error) = finalize() {
+            notify_exec_failure();
+            return Err(error);
         }
         let exec_error = super::sys::exec_target(&request.target_argv);
         // exec 失败：向父进程发错误字节再退出（父侧据此与"目标正常退出"区分）。
-        // SAFETY: HELPER_EXEC_FD 为父侧注入的合法管道写端；写失败不影响退出码。
+        notify_exec_failure();
+        Err(HelperStepError::Exec(exec_error))
+    }
+
+    /// ready 之后统一错误字节：父侧 wait_exec_signal 据此与「exec 成功
+    /// （EOF）」区分，读 stderr 归因。SAFETY: HELPER_EXEC_FD 为父侧注入的
+    /// 合法管道写端；写失败不影响退出码。
+    fn notify_exec_failure() {
         unsafe {
             let byte = [1u8];
             let _ = libc::write(super::HELPER_EXEC_FD, byte.as_ptr().cast(), 1);
         }
-        Err(HelperStepError::Exec(exec_error))
     }
 
     /// relay 子进程主体（helper fork 出的分支）：收 capabilities 后在 namespace

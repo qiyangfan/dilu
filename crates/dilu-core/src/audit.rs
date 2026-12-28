@@ -6,18 +6,14 @@
 //! 丢条并告警，不阻断会话；但文件**创建**失败必须显式告警（不静默降级）。
 //! 每行含单调递增序号，供下游（SIEM）检测丢条/乱序。
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::events::{EventKind, EventSubscriber, LifecycleEvent};
-
-/// digest 前缀长度（16 hex 字符）：与 trace、决策事件同口径。
-const DIGEST_PREFIX_LEN: usize = 16;
+use crate::sink::{DropPolicy, JsonlSink};
 
 const AUDIT_CONFIG_PATH: &str = ".dilu/audit.json";
 
@@ -94,31 +90,6 @@ pub fn load_audit_config(workspace: &cap_std::fs::Dir) -> Result<Vec<String>, Au
     Ok(warnings)
 }
 
-/// AuditDetail → 审计行 detail 对象（与 events::to_json 的字段口径一致）。
-fn detail_to_object(detail: &crate::events::AuditDetail) -> Value {
-    match detail {
-        crate::events::AuditDetail::BackgroundTask { task_id, exit_code } => {
-            let mut object = serde_json::Map::new();
-            object.insert("task_id".to_owned(), json!(task_id));
-            if let Some(code) = exit_code {
-                object.insert("exit_code".to_owned(), json!(code));
-            }
-            Value::Object(object)
-        }
-        crate::events::AuditDetail::ProviderTurn {
-            model,
-            output_tokens,
-        } => {
-            let mut object = serde_json::Map::new();
-            object.insert("model".to_owned(), json!(model));
-            if let Some(tokens) = output_tokens {
-                object.insert("output_tokens".to_owned(), json!(tokens));
-            }
-            Value::Object(object)
-        }
-    }
-}
-
 fn now_unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -130,7 +101,7 @@ fn now_unix_millis() -> u64 {
 /// 序号单调递增；写失败丢条不关 sink（与 trace 不同：审计要尽量继续落盘，
 /// 磁盘满可能恢复，后续事件重新尝试）。
 pub struct AuditSubscriber {
-    sink: Mutex<Option<std::fs::File>>,
+    sink: JsonlSink,
     sequence: AtomicU64,
     pub dropped_events: AtomicU64,
 }
@@ -142,12 +113,8 @@ impl AuditSubscriber {
         if let Some(parent) = audit_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(audit_path)?;
         Ok(Self {
-            sink: Mutex::new(Some(file)),
+            sink: JsonlSink::open(audit_path)?,
             sequence: AtomicU64::new(0),
             dropped_events: AtomicU64::new(0),
         })
@@ -177,8 +144,11 @@ impl AuditSubscriber {
             object.insert("action".to_owned(), json!(tool));
         }
         if let Some(digest) = &event.tool_input_digest {
-            let prefix: String = digest.chars().take(DIGEST_PREFIX_LEN).collect();
-            object.insert("target_digest".to_owned(), json!(prefix));
+            // 截断单源（收敛F）：events::truncate_digest。
+            object.insert(
+                "target_digest".to_owned(),
+                json!(crate::events::truncate_digest(digest)),
+            );
         }
         if let Some(decision) = event.decision {
             object.insert("decision".to_owned(), json!(decision));
@@ -187,8 +157,9 @@ impl AuditSubscriber {
             object.insert("source".to_owned(), json!(source));
         }
         if let Some(detail) = &event.detail {
-            // 复用事件自带口径：字段与 events::to_json 一致（task_id/exit_code/model）。
-            object.insert("detail".to_owned(), detail_to_object(detail));
+            // 字段映射单源（收敛F）：events::EventPayload::as_object，
+            // events 加字段不再要求人肉同步本侧。
+            object.insert("detail".to_owned(), Value::Object(detail.as_object()));
         }
         Some(Value::Object(object))
     }
@@ -199,22 +170,28 @@ impl EventSubscriber for AuditSubscriber {
         let Some(line) = self.audit_json(event) else {
             return;
         };
-        let mut sink = match self.sink.lock() {
-            Ok(sink) => sink,
-            // 锁毒化只可能来自本模块 panic；审计口径取回内部值继续落盘。
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut line = line.to_string();
-        line.push('\n');
-        if let Some(file) = sink.as_mut() {
-            if let Err(error) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
-                // fail-open：丢该条、告警、会话继续；sink 保持打开，后续事件重试落盘。
-                self.dropped_events.fetch_add(1, Ordering::Relaxed);
-                eprintln!("audit write failed, event dropped: {error}");
-            }
-        } else {
+        // fail-open：丢该条、告警、会话继续；sink 保持打开（DropPolicy::
+        // KeepSink），磁盘满可能恢复，后续事件重试落盘。
+        if !self
+            .sink
+            .write_line(&line.to_string(), DropPolicy::KeepSink)
+        {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            eprintln!("audit write failed, event dropped");
         }
+    }
+}
+
+impl crate::plugins::NativePlugin for AuditSubscriber {
+    fn descriptor(&self) -> crate::plugins::PluginDescriptor {
+        crate::plugins::PluginDescriptor {
+            id: "audit",
+            permissions: &[],
+        }
+    }
+
+    fn capability(&self) -> crate::plugins::PluginCapability<'_> {
+        crate::plugins::PluginCapability::Subscriber(self)
     }
 }
 
@@ -227,11 +204,7 @@ impl EventSubscriber for std::sync::Arc<AuditSubscriber> {
 impl Drop for AuditSubscriber {
     fn drop(&mut self) {
         // 最后一次尝试冲刷；flush 已在每条写入后做过，这里兜底关闭即可。
-        if let Ok(mut sink) = self.sink.lock()
-            && let Some(file) = sink.as_mut()
-        {
-            let _ = file.flush();
-        }
+        self.sink.flush();
     }
 }
 
@@ -358,10 +331,7 @@ mod tests {
         assert_eq!(lines[1]["detail"]["exit_code"], json!(0));
 
         // sink 关闭后继续丢条不 panic。
-        {
-            let mut sink = subscriber.sink.lock().unwrap_or_else(|p| p.into_inner());
-            *sink = None;
-        }
+        subscriber.sink.close();
         subscriber.on_event(&LifecycleEvent::authorization_decision(
             "bash",
             Some(digest_prefix("x")),

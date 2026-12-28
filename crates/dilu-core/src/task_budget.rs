@@ -154,10 +154,8 @@ impl TaskBudget {
             *parent_remaining = parent_remaining.saturating_add(return_rounds);
         }
         drop(parent_inner);
-        // 归还后子预算基数清零，防重复结算。
-        if let Some(inner) = self.inner.lock().ok().as_mut() {
-            inner.forked_base = None;
-        }
+        // 防重复结算由上方 take() 完成（取走即清）；旧尾部再置 None 是
+        // 永假死分支 + .lock().ok() 静默毒化（全文件唯一异类锁口径），删除。
     }
 }
 
@@ -180,6 +178,7 @@ mod tests {
             child.record_round(Some(crate::TokenUsage {
                 input_tokens: 60,
                 output_tokens: 40,
+                ..Default::default()
             }));
         }
         assert!(!child.exhausted());

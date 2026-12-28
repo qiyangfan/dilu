@@ -13,20 +13,9 @@ use crate::compression::{
     SummaryOverlay,
 };
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
-use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
+use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 const SEARCH_MATCH_LIMIT: usize = 20;
-#[allow(dead_code)]
-const NO_CONTROL_MESSAGE: &str = "Context control is not available in this session.";
-#[allow(dead_code)]
-const NO_EXECUTOR_MESSAGE: &str = "No summary executor is registered.";
-#[allow(dead_code)]
-const RANGE_NOT_FOUND_MESSAGE: &str = "The requested message range does not exist.";
-#[allow(dead_code)]
-const OVERLAY_NOT_FOUND_MESSAGE: &str = "The requested overlay does not exist.";
-#[allow(dead_code)]
-const SEARCH_EMPTY_QUERY_MESSAGE: &str = "The query must be a non-empty string.";
-
 /// 对账写回指令：AgentLoop 按顺序重放到 journal。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OverlayUpdate {
@@ -261,19 +250,13 @@ fn with_state<T>(
 /// apply_summary_overlays 同语义，保证 view_messages 统计与真实模型视图
 /// 一致；定位失败的 overlay 跳过（与 apply 的 InvalidOverlay 校验分层）。
 fn hidden_indexes(state: &ContextControlState) -> Vec<bool> {
+    // 定位 + 吸附走 compression 单源（收敛D）：与 apply 同一实现，
+    // 定位失败的 overlay 跳过（工具路口径，旧注释对齐面消除）。
     let mut hidden = vec![false; state.messages.len()];
     for overlay in &state.overlays {
-        let start = state
-            .message_ids
-            .iter()
-            .position(|id| *id == overlay.source_start_id);
-        let end = state
-            .message_ids
-            .iter()
-            .position(|id| *id == overlay.source_end_id);
-        if let (Some(start), Some(end)) = (start, end) {
-            let (start, end) =
-                crate::compression::snap_range_to_tool_turns(&state.messages, start, end);
+        if let Some((start, end)) =
+            crate::compression::locate_overlay_range(&state.message_ids, &state.messages, overlay)
+        {
             for hidden_flag in &mut hidden[start..=end] {
                 *hidden_flag = true;
             }
@@ -335,6 +318,12 @@ impl NativePlugin for ContextStatusTool {
 }
 
 impl Tool for ContextCompressTool {
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        // 四工具只触 ContextControl 内部状态（不落盘不触工作区），统一挂
+        // ReadContextControl 只读授权面（收敛B：补齐 codemode 可用面与审计）。
+        Some(ToolAction::ReadContextControl)
+    }
+
     fn name(&self) -> &'static str {
         "context_compress"
     }
@@ -357,6 +346,13 @@ impl Tool for ContextCompressTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
+        // context_status 同口径（compress/decompress/search 旧实现零授权）。
+        context.read_authorized(
+            &self
+                .action(input, context)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
+        )?;
         let start_id = input
             .get("source_start_id")
             .and_then(Value::as_str)
@@ -387,29 +383,16 @@ impl Tool for ContextCompressTool {
             // 吸附后区间与既有 overlay 相交但不包含时提前拒绝（设计 D3）：
             // 否则 AgentLoop 对账时才被 apply 的部分重叠校验拦下，错误形态
             // 退化为 Session 而非类型化 InvalidInput。
+            // 冲突判定走单源 ranges_conflict + locate_overlay_range（收敛D）。
             let conflicts_existing = state.overlays.iter().any(|overlay| {
-                let Some(previous_start) = state
-                    .message_ids
-                    .iter()
-                    .position(|id| *id == overlay.source_start_id)
-                else {
-                    return false;
-                };
-                let Some(previous_end) = state
-                    .message_ids
-                    .iter()
-                    .position(|id| *id == overlay.source_end_id)
-                else {
-                    return false;
-                };
-                let (previous_start, previous_end) = crate::compression::snap_range_to_tool_turns(
+                let Some((previous_start, previous_end)) = crate::compression::locate_overlay_range(
+                    &state.message_ids,
                     &state.messages,
-                    previous_start,
-                    previous_end,
-                );
-                let overlaps = start <= previous_end && previous_start <= end;
-                let contains_previous = start <= previous_start && end >= previous_end;
-                overlaps && !contains_previous
+                    overlay,
+                ) else {
+                    return false;
+                };
+                crate::compression::ranges_conflict(start, end, previous_start, previous_end)
             });
             if conflicts_existing {
                 return Err(ToolError::new(ToolErrorKind::InvalidInput));
@@ -531,6 +514,17 @@ fn finish_compress(
     };
     let overlay = SummaryOverlay::new(start_id.to_owned(), end_id.to_owned(), summary)
         .map_err(|_| ToolError::new(ToolErrorKind::InvalidInput))?;
+    // 手动压缩同样入账（FoldLedger 口径补全）：status 的 folds/defers 统计
+    // 此前只记自动压缩路，模型经本工具发起的折叠整段漏记。
+    state.fold_ledger.record(crate::tools::FoldLedgerEvent {
+        estimated_tokens: 0,
+        effective_window_limit: 0,
+        folded_messages: end - start + 1,
+        folded_tokens: crate::compression::estimate_view_tokens(state.messages[start..=end].iter()),
+        folded: true,
+        guard: false,
+        defer_reason: None,
+    });
     state.overlays.push(overlay.clone());
     state.pending_updates.push(OverlayUpdate::Append(overlay));
     let hidden = hidden_indexes(state);
@@ -543,6 +537,12 @@ fn finish_compress(
 }
 
 impl Tool for ContextDecompressTool {
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        // 四工具只触 ContextControl 内部状态（不落盘不触工作区），统一挂
+        // ReadContextControl 只读授权面（收敛B：补齐 codemode 可用面与审计）。
+        Some(ToolAction::ReadContextControl)
+    }
+
     fn name(&self) -> &'static str {
         "context_decompress"
     }
@@ -561,6 +561,13 @@ impl Tool for ContextDecompressTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
+        // context_status 同口径（compress/decompress/search 旧实现零授权）。
+        context.read_authorized(
+            &self
+                .action(input, context)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
+        )?;
         let index = input
             .get("overlay_index")
             .and_then(Value::as_u64)
@@ -588,6 +595,12 @@ impl Tool for ContextDecompressTool {
 }
 
 impl Tool for ContextSearchTool {
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        // 四工具只触 ContextControl 内部状态（不落盘不触工作区），统一挂
+        // ReadContextControl 只读授权面（收敛B：补齐 codemode 可用面与审计）。
+        Some(ToolAction::ReadContextControl)
+    }
+
     fn name(&self) -> &'static str {
         "context_search"
     }
@@ -606,6 +619,13 @@ impl Tool for ContextSearchTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+        // 只读授权面（收敛B）：档位判定 + 审批拦截 + 审计落账，与
+        // context_status 同口径（compress/decompress/search 旧实现零授权）。
+        context.read_authorized(
+            &self
+                .action(input, context)
+                .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
+        )?;
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -636,12 +656,11 @@ impl Tool for ContextSearchTool {
                 let Some(position) = position else {
                     continue;
                 };
-                let snippet_start = position.saturating_sub(20);
-                let snippet_end = (position + needle.len() + 20).min(message.content.len());
+                let snippet = char_boundary_snippet(&message.content, position, needle.len());
                 matches.push(json!({
                     "message_id": state.message_ids[index],
                     "role": format!("{:?}", message.role),
-                    "snippet": message.content[snippet_start..snippet_end].to_owned(),
+                    "snippet": snippet,
                     "compressed": true,
                 }));
                 if matches.len() >= SEARCH_MATCH_LIMIT {
@@ -665,7 +684,32 @@ impl Tool for ContextSearchTool {
     }
 }
 
+/// 命中窗口按字符边界截取（P1-1）：匹配位置来自小写化串的字节偏移，
+/// 大小写变换可能改变字节长度、窗口两端都可能落在多字节字符内部，裸切片
+/// 会 panic 且无 catch_unwind 兜底。位置与两端统一吸附到原串字符边界后再
+/// 取；任何异常形态回退为整串预览，保证对任意输入不 panic。
+fn char_boundary_snippet(content: &str, position: usize, needle_len: usize) -> String {
+    let mut start = position.min(content.len());
+    while start > 0 && !content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = (start + needle_len + 20).min(content.len());
+    while end < content.len() && !content.is_char_boundary(end) {
+        end += 1;
+    }
+    match content.get(start..end) {
+        Some(snippet) => snippet.to_owned(),
+        None => content.chars().take(40).collect(),
+    }
+}
+
 impl Tool for ContextStatusTool {
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        // 四工具只触 ContextControl 内部状态（不落盘不触工作区），统一挂
+        // ReadContextControl 只读授权面（收敛B：补齐 codemode 可用面与审计）。
+        Some(ToolAction::ReadContextControl)
+    }
+
     fn name(&self) -> &'static str {
         "context_status"
     }
@@ -1188,6 +1232,32 @@ mod tests {
     // ---- 本地检索索引（auto-compression-economics 5.1/5.2）----
 
     use crate::compression::{InvertedSearchIndex, SearchIndex};
+
+    /// 多字节内容命中（P1-1）：snippet 窗口按字符边界截取，命中点回退
+    /// 20 字节落在字符内部时不得 panic（旧实现按裸字节切片，中文长句
+    /// 命中必炸且无 catch_unwind 兜底）。
+    #[test]
+    fn search_snippet_is_char_boundary_safe_for_multibyte_content() -> Result<(), ToolError> {
+        let control = ContextControl::new(
+            vec!["message-0".to_owned()],
+            vec![message(
+                Role::User,
+                "一二三四五六七八九十一这里出现目标词在中文长句里",
+            )],
+            Vec::new(),
+            None,
+        );
+        let workspace = TempWorkspace::new().map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+        let context =
+            ToolContext::with_context_control(&workspace.0, Arc::new(AllowAll), Arc::new(control))?;
+
+        let search = ContextSearchTool.execute(&json!({"query": "目标词"}), &context)?;
+        let snippet = search["matches"][0]["snippet"]
+            .as_str()
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+        assert!(snippet.contains("目标词"), "snippet: {snippet}");
+        Ok(())
+    }
 
     /// 5.1 先级单测：溢出条目（>50k 字符）按关键词可检索（截断上限内命中）；
     /// 索引删除后从会话记录重建且存储文件无改写（reload 全量重灌 + 目录快照对比）。

@@ -43,7 +43,8 @@ fn deepseek_preserves_text_tool_calls_and_usage() -> Result<(), Box<dyn std::err
         response.usage,
         Some(TokenUsage {
             input_tokens: 11,
-            output_tokens: 7
+            output_tokens: 7,
+            ..Default::default()
         })
     );
 
@@ -74,7 +75,8 @@ fn deepseek_missing_reasoning_content_is_optional() -> Result<(), Box<dyn std::e
         response.usage,
         Some(TokenUsage {
             input_tokens: 3,
-            output_tokens: 2
+            output_tokens: 2,
+            ..Default::default()
         })
     );
     Ok(())
@@ -94,7 +96,10 @@ fn deepseek_reports_usage_from_prompt_cache_fields() -> Result<(), Box<dyn std::
         response.usage,
         Some(TokenUsage {
             input_tokens: 15,
-            output_tokens: 4
+            output_tokens: 4,
+            // ADR-0004：缓存命中数随归一化透出为分解维度。
+            cache_read_tokens: Some(9),
+            cache_creation_tokens: None,
         })
     );
     Ok(())

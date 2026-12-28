@@ -6,7 +6,7 @@
 //! - 裁判建议永不直接放行或拦截：任何裁决结果都只用于组织询问文案，最终由用户定夺。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -202,49 +202,14 @@ pub fn persist_cache(dir: &Path, entries: &[CacheEntry]) -> std::io::Result<()> 
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     let target = dir.join(".dilu");
     std::fs::create_dir_all(&target)?;
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let mut temporary = None;
-    for _ in 0..16 {
-        let name = format!(
-            ".approvals-{}-{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        );
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(target.join(&name))
-        {
-            Ok(file) => {
-                temporary = Some((name, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    let (temporary_name, mut file) = temporary.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "temporary cache file collision",
-        )
-    })?;
-    let result = (|| {
-        use std::io::Write as _;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(target.join(&temporary_name));
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(target.join(&temporary_name), target.join("approvals.json"))
-    {
-        let _ = std::fs::remove_file(target.join(&temporary_name));
-        return Err(error);
-    }
-    Ok(())
+    // 原子替换走 fsutil 单源（收敛G）：临时文件循环/fsync/rename/清理
+    // 不再本模块手写；缓存文件不继承旧权限（首建回落 umask，口径不变）。
+    crate::fsutil::atomic_replace(
+        &target.join("approvals.json"),
+        text.as_bytes(),
+        false,
+        ".approvals",
+    )
 }
 
 /// 盘上缓存文件的 mtime（symlink 口径，与读路径一致）；读不到 = None。
@@ -569,10 +534,16 @@ impl CachingInterceptor {
     }
 }
 
+/// 审批缓存键构造（P2 单源）：decide 查询键与 note_approval 写入键必须
+/// 逐字节同源，漂移即命中率静默归零（写入键与查询键永不相等、无报错）。
+fn cache_key(action: &ToolAction) -> String {
+    let (kind, digest) = action_audit_fields(action);
+    format!("{kind}|{}", digest.as_deref().unwrap_or("none"))
+}
+
 impl ApprovalInterceptor for CachingInterceptor {
     fn decide(&self, action: &ToolAction, tier: PermissionTier) -> ApprovalDecision {
-        let (kind, digest) = action_audit_fields(action);
-        let key = format!("{kind}|{}", digest.as_deref().unwrap_or("none"));
+        let key = cache_key(action);
         let cache = self.cache();
         if cache.satisfies(&key, tier) {
             emit_audit(&self.event_bus, action, "allowed", "approval_cache");
@@ -590,8 +561,7 @@ impl ApprovalInterceptor for CachingInterceptor {
     /// 共享代路径：persist 成功后顺带清 corrupted 位并刷新 mtime——修后「删文件→
     /// 重新批准」会让 corrupted 残留到下次外部变更，成功落盘即恢复正常状态。
     fn note_approval(&self, action: &ToolAction, tier: PermissionTier) {
-        let (kind, digest) = action_audit_fields(action);
-        let key = format!("{kind}|{}", digest.as_deref().unwrap_or("none"));
+        let key = cache_key(action);
         let entry = || CacheEntry {
             key: key.clone(),
             tier,

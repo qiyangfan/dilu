@@ -9,7 +9,7 @@ use dilu_core::{ModelRequest, ModelResponse, ProviderError, Role, TokenUsage, To
 use serde_json::{Value, json};
 
 use crate::http::ProviderHttpClient;
-use crate::util::{invalid_response, required_string, required_u64};
+use crate::util::{invalid_response, is_empty_assistant, required_string, required_u64};
 
 /// provider 间的线协议差异配置。
 pub(crate) struct OpenAiCompatConfig {
@@ -26,6 +26,13 @@ impl OpenAiCompatConfig {
     };
 
     pub const DEEPSEEK: Self = Self {
+        max_tokens_field: "max_tokens",
+        usage_cache_fallback: true,
+    };
+
+    /// 本地/第三方网关旧口径（vLLM/ollama/llama.cpp 等不认 OpenAI 新口径
+    /// 字段）：max-token 走 "max_tokens"，usage 缓存拆分兜底同 DeepSeek。
+    pub const COMPAT: Self = Self {
         max_tokens_field: "max_tokens",
         usage_cache_fallback: true,
     };
@@ -104,6 +111,15 @@ fn serialize_messages(request: &ModelRequest) -> Result<Vec<Value>, ProviderErro
         .messages
         .iter()
         .map(|message| {
+            // 边界归一化（P2 契约）：空且无工具调用的 assistant 不发；
+            // Tool 消息缺 tool_call_id 属会话记录损坏，本地快速失败不
+            // 静默透传服务端（与另三家同口径）。
+            if is_empty_assistant(message) {
+                return Ok(None);
+            }
+            if message.role == Role::Tool && message.tool_call_id.is_none() {
+                return Err(invalid_response());
+            }
             let role = match message.role {
                 Role::System => "system",
                 Role::User => "user",
@@ -133,9 +149,10 @@ fn serialize_messages(request: &ModelRequest) -> Result<Vec<Value>, ProviderErro
                         .collect::<Result<Vec<_>, ProviderError>>()?,
                 );
             }
-            Ok(value)
+            Ok(Some(value))
         })
-        .collect()
+        .collect::<Result<Vec<Option<Value>>, ProviderError>>()
+        .map(|values| values.into_iter().flatten().collect())
 }
 
 fn parse_chat_response(
@@ -203,8 +220,24 @@ fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, Provid
         }
         None => return Err(invalid_response()),
     };
+    // ADR-0004 计量归一化：prompt_tokens 已含缓存命中，input_tokens 保持
+    // 全量口径；缓存读 = details.cached_tokens（OpenAI 系）或
+    // prompt_cache_hit_tokens（DeepSeek 系），缺字段 None 不猜。
+    let cache_read = match value
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+    {
+        Some(cached) => Some(cached),
+        None => value
+            .get("prompt_cache_hit_tokens")
+            .and_then(Value::as_u64)
+            .filter(|hit| *hit > 0),
+    };
     Ok(TokenUsage {
         input_tokens,
         output_tokens: required_u64(value, "completion_tokens")?,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: None,
     })
 }

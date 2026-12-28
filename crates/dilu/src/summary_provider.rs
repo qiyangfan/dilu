@@ -40,6 +40,8 @@ impl ProviderSummaryExecutor {
 
     /// 摘要请求：压缩提示词 + 被压缩原文（截断到字符边界）。
     fn summary_request(&self, input: &SummaryInput) -> ModelRequest {
+        // 保留原结构（Executor::summarize 消费 ModelRequest 全量字段），
+        // 组装不更换（complete_oneshot 只服务单发取文本场景）。
         let mut source = String::new();
         let mut remaining = SUMMARY_PROMPT_CHARS;
         for message in &input.messages {

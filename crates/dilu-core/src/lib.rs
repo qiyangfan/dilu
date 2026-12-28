@@ -4,10 +4,12 @@ pub mod audit;
 pub mod compression;
 pub mod docs_gen;
 pub mod events;
+pub mod fsutil;
 pub mod hooks;
 pub mod instructions;
 pub mod memory;
 pub mod plugins;
+pub mod sink;
 pub mod skills;
 pub mod symbol;
 pub mod syntax;
@@ -64,10 +66,17 @@ pub struct ModelRequest {
     pub temperature: Option<f32>,
 }
 
+/// 归一化用量（ADR-0004：计量归一化，四协议原文口径不外泄）：
+/// `input_tokens` 是全部输入 token（含缓存命中/写入，与 OpenAI/Gemini 的
+/// prompt 语义对齐）；Anthropic 的 base `input_tokens` 不含缓存，直连层
+/// 加总缓存读/写后归一。`cache_read/cache_creation` 是分解维度，厂商响应
+/// 缺字段时保持 None（不猜）。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -146,6 +155,9 @@ impl ModelRegistry {
 pub enum ProviderErrorKind {
     HttpStatus,
     Transport,
+    /// 整体/分相位超时（P2 细分）：与 DNS/TLS 等传输失败分开，上层按类
+    /// 分流（重试策略只重试超时类；超时通常值得重试，连接被拒不值得）。
+    Timeout,
     InvalidResponse,
     UnsupportedCapability,
     MissingCredential,
@@ -176,6 +188,7 @@ impl std::fmt::Display for ProviderError {
                 formatter.write_str("provider returned an HTTP error")
             }
             (ProviderErrorKind::Transport, _) => formatter.write_str("provider transport failed"),
+            (ProviderErrorKind::Timeout, _) => formatter.write_str("provider request timed out"),
             (ProviderErrorKind::InvalidResponse, _) => {
                 formatter.write_str("provider response was invalid")
             }
@@ -196,6 +209,26 @@ impl std::fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+/// 零工具单发调用（收敛J/P3）：三处手工组装（btw 视图、AI 代审、摘要）
+/// 共一形状，不再各自拼 `ModelRequest`。messages 由调用方组装（btw 是
+/// 多消息视图，其余为单条 prompt）。
+pub fn complete_oneshot(
+    provider: &dyn Provider,
+    model: &str,
+    messages: Vec<Message>,
+    max_output_tokens: Option<u32>,
+) -> Result<String, ProviderError> {
+    provider
+        .complete(&ModelRequest {
+            model: model.to_owned(),
+            messages,
+            tools: Vec::new(),
+            max_output_tokens,
+            temperature: None,
+        })
+        .map(|response| response.text)
+}
 
 pub trait Provider: NativePlugin + Send + Sync {
     fn id(&self) -> ProviderId;

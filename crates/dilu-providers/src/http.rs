@@ -58,6 +58,9 @@ impl ProviderHttpClient {
             .root_certs(ureq::tls::RootCerts::PlatformVerifier)
             .build();
         let agent = ureq::config::Config::builder()
+            // 整次请求预算（ADR-0010/0012：有限整次超时）：分相位超时各自
+            // 计时挡不住慢滴流（每次读都在窗口内、总量无界），全局预算兜底。
+            .timeout_global(Some(timeout))
             .timeout_connect(Some(timeout))
             .timeout_per_read(Some(timeout))
             .timeout_send_body(Some(timeout))
@@ -88,10 +91,17 @@ impl ProviderHttpClient {
                     Some(status),
                 ));
             }
+            // 超时细分（P2）：整体预算与分相位超时单独成类，供上层按类分流。
+            Err(ureq::Error::Timeout(_)) => {
+                return Err(ProviderError::new(ProviderErrorKind::Timeout, None));
+            }
             Err(_) => return Err(ProviderError::new(ProviderErrorKind::Transport, None)),
         };
 
         let status = response.status().as_u16();
+        // 4xx/5xx 已走 StatusCode 分支（默认 http_status_as_error）；3xx 在
+        // max_redirects(0) 下以响应形态返回，这里统一按 HttpStatus 归类
+        // （评审曾判该复查为死分支，redirect 测试实证 3xx 需要它）。
         if !(200..300).contains(&status) {
             return Err(ProviderError::new(
                 ProviderErrorKind::HttpStatus,
@@ -105,9 +115,24 @@ impl ProviderHttpClient {
             .1
             .into_reader()
             .take((MAX_RESPONSE_BYTES + 1) as u64);
-        reader
-            .read_to_end(&mut body)
-            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?;
+        if let Err(error) = reader.read_to_end(&mut body) {
+            // 读体阶段的超时（整体预算/相位窗口）同样归 Timeout 类：tcp 读
+            // 路径产 TimedOut/WouldBlock；预算兜底把 ureq::Error::Timeout 以
+            // io::Error::other 装箱，downcast 还原后再判。
+            let timed_out = matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) || error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+                .is_some_and(|wrapped| matches!(wrapped, ureq::Error::Timeout(_)));
+            let kind = if timed_out {
+                ProviderErrorKind::Timeout
+            } else {
+                ProviderErrorKind::Transport
+            };
+            return Err(ProviderError::new(kind, Some(status)));
+        }
         if body.len() > MAX_RESPONSE_BYTES {
             return Err(ProviderError::new(
                 ProviderErrorKind::ResponseTooLarge,
@@ -248,6 +273,35 @@ mod tests {
         worker.join().unwrap();
     }
 
+    /// 慢滴流命中全局预算（P1-4）：分相位超时各自计时，服务器每 30ms 滴
+    /// 一段即可让整次请求无界延长（每次读窗口都在相位限额内）；总预算
+    /// 50ms 必须把它断下来。
+    #[test]
+    fn slow_drip_response_hits_the_global_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{",
+            );
+            thread::sleep(Duration::from_millis(30));
+            let _ = stream.write_all(b"{\"");
+            thread::sleep(Duration::from_millis(30));
+            let _ = stream.write_all(b"ok\"}");
+        });
+
+        let error = client(Duration::from_millis(50))
+            .post_json(&format!("http://{address}/"), &[], &Value::Null)
+            .unwrap_err();
+
+        // 超时细分（P2）：超时不再与 DNS/TLS 等传输失败混为 Transport，
+        // 上层按错误类分流（如重试策略只重试超时类）。
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn stalled_response_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -263,7 +317,7 @@ mod tests {
             .post_json(&format!("http://{address}/"), &[], &Value::Null)
             .unwrap_err();
 
-        assert_eq!(error.kind, ProviderErrorKind::Transport);
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
         worker.join().unwrap();
     }
 }

@@ -9,6 +9,16 @@ use crate::ToolDefinition;
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
+/// 前台超时缺省（秒）：schema 文案与本值单源（P3 文案漂移消除）。
+const DEFAULT_FOREGROUND_TIMEOUT_SECONDS: u64 = 60;
+
+/// schema description 由本值插值生成，改值不再双写。
+fn foreground_timeout_description() -> String {
+    format!(
+        "Foreground timeout; an exceeded command moves to the background task table (default {DEFAULT_FOREGROUND_TIMEOUT_SECONDS})"
+    )
+}
+
 pub struct BashTool {
     executable: PathBuf,
     environment: Vec<(OsString, OsString)>,
@@ -50,7 +60,7 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Bash command text"},
-                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Foreground timeout; an exceeded command moves to the background task table (default 60)"}
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600, "description": foreground_timeout_description()}
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -71,7 +81,7 @@ impl Tool for BashTool {
     }
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
-        const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+        const DEFAULT_TIMEOUT_SECONDS: u64 = DEFAULT_FOREGROUND_TIMEOUT_SECONDS;
         const POLL_INTERVAL: Duration = Duration::from_millis(100);
         let command_text = input
             .get("command")
@@ -84,10 +94,10 @@ impl Tool for BashTool {
                 .filter(|seconds| (1..=600).contains(seconds))
                 .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?,
         };
-        let action = ToolAction::RunCommand {
-            command: command_text.to_owned(),
-            workspace: context.workspace_path().to_path_buf(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             let mut command = Command::new(&self.executable);
@@ -100,18 +110,15 @@ impl Tool for BashTool {
             }
             // 沙箱缝：注入了启动器时命令必须经沙箱执行（ADR-0005）；
             // 沙箱失败 fail closed 报错，不落回直连执行。
-            let sandbox_args: Vec<String> = ["--noprofile", "--norc", "-c", command_text]
+            // OsString 保真（收敛K）：非 UTF-8 参数/env 原样进沙箱缝。
+            let sandbox_args: Vec<std::ffi::OsString> = ["--noprofile", "--norc", "-c"]
                 .iter()
-                .map(|s| (*s).to_owned())
+                .map(|item| std::ffi::OsString::from(*item))
+                .chain(std::iter::once(std::ffi::OsString::from(command_text)))
                 .collect();
-            let sandbox_environment: Vec<(String, String)> =
+            let sandbox_environment: Vec<(std::ffi::OsString, std::ffi::OsString)> =
                 sanitized_environment(&self.environment)
-                    .map(|(name, value)| {
-                        (
-                            name.to_string_lossy().into_owned(),
-                            value.to_string_lossy().into_owned(),
-                        )
-                    })
+                    .map(|(name, value)| (name.clone(), value.clone()))
                     .collect();
             let mut child = match context.sandbox.as_ref() {
                 Some(sandbox) => sandbox
@@ -121,8 +128,9 @@ impl Tool for BashTool {
                         context.workspace_path(),
                         &sandbox_environment,
                     )
-                    .map_err(|why| {
-                        ToolError::new(ToolErrorKind::CommandUnavailable).with_message(why)
+                    .map_err(|error| {
+                        ToolError::new(ToolErrorKind::CommandUnavailable)
+                            .with_message(error.to_string())
                     })?,
                 None => command
                     .stdout(std::process::Stdio::piped())
@@ -282,14 +290,16 @@ mod tests {
         fn spawn_sandboxed(
             &self,
             program: &Path,
-            _args: &[String],
+            _args: &[std::ffi::OsString],
             cwd: &Path,
-            _environment: &[(String, String)],
-        ) -> Result<std::process::Child, String> {
+            _environment: &[(std::ffi::OsString, std::ffi::OsString)],
+        ) -> Result<std::process::Child, crate::tools::SandboxSpawnError> {
             *self.seen_program.lock().unwrap() = Some(program.to_path_buf());
             *self.seen_cwd.lock().unwrap() = Some(cwd.to_path_buf());
             if self.fail {
-                return Err("seatbelt compile refused".to_owned());
+                return Err(crate::tools::SandboxSpawnError::Setup(String::from(
+                    "seatbelt compile refused",
+                )));
             }
             std::process::Command::new(program)
                 .args(["-c", "exit 0"])
@@ -297,7 +307,7 @@ mod tests {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
-                .map_err(|e| e.to_string())
+                .map_err(|error| crate::tools::SandboxSpawnError::Exec(error.to_string()))
         }
     }
 

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ToolDefinition;
 use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
+use crate::tools::path::{normalize_relative_path, resolve_workspace_path};
 use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 /// 单次文件触达（file-pair-rollback D1）：只在工具成功改变工作区后记录，
@@ -91,15 +92,16 @@ impl Tool for ReadFileTool {
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
-        let action = ToolAction::ReadFile { path: path.clone() };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             // 读禁区策略（read-zones）：凭据形态 ∪ .dilu/** ∪ 项目追加项；
-            // 损坏全拒（fail closed）。拦截在授权后 operation 内，与凭据拦截同位。
+            // 损坏全拒（fail closed）。凭据命中由 enforce 内按 credential
+            // 口径落账，调用方不再重复补记（P2 死分支清理）。
             crate::tools::read_policy::enforce_read_policy(context, &action, &path)?;
-            if is_credential_like_path(&path) {
-                context.emit_credential_denial(&action);
-            }
             let window = pagination_window(input)?;
             let read = read_file_window(context.workspace(), &path, window)?;
             Ok(json!({
@@ -160,7 +162,10 @@ impl Tool for WriteFileTool {
             .get("content")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        let action = ToolAction::WriteFile { path: path.clone() };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             context.validate_syntax(&path, content)?;
@@ -234,15 +239,16 @@ impl Tool for EditFileTool {
         if replacement.contains('\n') || replacement.contains('\r') {
             return Err(ToolError::new(ToolErrorKind::InvalidInput));
         }
-        let action = ToolAction::EditFile { path: path.clone() };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             // 读禁区策略（read-zones）：edit 的读半段同样不得进禁区（禁区
             // 对通用读路径一致生效，写半段另有 reserved-memory 守护）。
+            // 凭据命中由 enforce 内按 credential 口径落账（P2 死分支清理）。
             crate::tools::read_policy::enforce_read_policy(context, &action, &path)?;
-            if is_credential_like_path(&path) {
-                context.emit_credential_denial(&action);
-            }
             let content = read_file(context.workspace(), &path)?;
             let updated = replace_line(&content, line, expected_hash, replacement)?;
             context.validate_syntax(&path, &updated)?;
@@ -313,17 +319,15 @@ pub(crate) fn is_credential_like_path(path: &Path) -> bool {
 
 /// 保留目录：`.dilu/memory` 只能经记忆三工具读写（行数守护 / .bak / 白名单），
 /// 通用写与编辑在此拦截，否则守护可被 `write_file` 直写绕过（memory-files P1）。
+/// 判定走归一化后的段序列（P0-1 单源 normalized_path_segments）：裸首段比对
+/// 会被 `./`、`a/../` 伪装前缀骗过（cap-std 打开时落点照常在保留区）。
 fn reject_reserved_memory_path(path: &Path) -> Result<(), ToolError> {
-    let mut components = path.components();
-    let is_reserved = match (components.next(), components.next()) {
-        (Some(first), Some(second)) => {
-            // 大小写不敏感：macOS/Windows 文件系统不区分大小写，
-            // 字节精确比较会被 `.DILU/memory` 绕过（review recycle-bin-delete P1）。
-            first.as_os_str().eq_ignore_ascii_case(".dilu")
-                && second.as_os_str().eq_ignore_ascii_case("memory")
-        }
-        _ => false,
-    };
+    let segments = crate::tools::read_policy::normalized_path_segments(path);
+    // 大小写不敏感：macOS/Windows 文件系统不区分大小写，
+    // 字节精确比较会被 `.DILU/memory` 绕过（review recycle-bin-delete P1）。
+    let is_reserved = segments.len() >= 2
+        && segments[0].is_some_and(|first| first.eq_ignore_ascii_case(".dilu"))
+        && segments[1].is_some_and(|second| second.eq_ignore_ascii_case("memory"));
     if is_reserved {
         return Err(
             ToolError::new(ToolErrorKind::InvalidInput).with_message(String::from(
@@ -750,57 +754,6 @@ fn create_entry_dir(trash: &Dir) -> Result<String, ToolError> {
     Err(ToolError::new(ToolErrorKind::Io))
 }
 
-fn normalize_relative_path(path: &Path) -> Result<PathBuf, ToolError> {
-    let mut components = Vec::<std::ffi::OsString>::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => components.push(part.to_owned()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if components.pop().is_none() {
-                    return Err(ToolError::new(ToolErrorKind::InvalidInput));
-                }
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                return Err(ToolError::new(ToolErrorKind::InvalidInput));
-            }
-        }
-    }
-    if components.is_empty() {
-        return Err(ToolError::new(ToolErrorKind::InvalidInput));
-    }
-    Ok(components.iter().collect())
-}
-
-fn resolve_workspace_path(
-    workspace: &Dir,
-    path: &Path,
-    allow_missing_tail: bool,
-) -> Result<PathBuf, ToolError> {
-    let normalized = normalize_relative_path(path)?;
-    let mut resolved = PathBuf::new();
-    let mut missing_tail = false;
-    for component in normalized.components() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(ToolError::new(ToolErrorKind::InvalidInput));
-        };
-        if missing_tail {
-            resolved.push(name);
-            continue;
-        }
-        let candidate = resolved.join(name);
-        match workspace.canonicalize(&candidate) {
-            Ok(canonical) => resolved = canonical,
-            Err(error) if allow_missing_tail && error.kind() == std::io::ErrorKind::NotFound => {
-                resolved = candidate;
-                missing_tail = true;
-            }
-            Err(_) => return Err(ToolError::new(ToolErrorKind::Io)),
-        }
-    }
-    Ok(resolved)
-}
-
 fn open_workspace_parent(
     workspace: &Dir,
     path: &Path,
@@ -858,15 +811,9 @@ fn write_trash_manifest(trash: &Dir, entry_id: &str, bytes: &[u8]) -> Result<(),
 }
 
 fn path_starts_with_dilu(path: &Path) -> bool {
-    normalize_relative_path(path)
-        .ok()
-        .and_then(|normalized| {
-            normalized
-                .components()
-                .next()
-                .map(|part| part.as_os_str().to_owned())
-        })
-        .is_some_and(|first| first.eq_ignore_ascii_case(".dilu"))
+    crate::tools::read_policy::first_segment_is_dilu(
+        &crate::tools::read_policy::normalized_path_segments(path),
+    )
 }
 
 pub struct DeleteFileTool;
@@ -912,7 +859,10 @@ impl Tool for DeleteFileTool {
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let path = input_path(input)?;
-        let action = ToolAction::DeleteFile { path: path.clone() };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             let workspace = context.workspace();
@@ -1033,9 +983,10 @@ impl Tool for RestoreFileTool {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?
             .to_owned();
-        let action = ToolAction::RestoreFile {
-            entry: entry.clone(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             // 条目 id 只允许安全字符：防路径穿越（id 拼 .dilu/trash/<id>）。
@@ -1212,6 +1163,45 @@ mod tests {
                 .execute(&json!({"path": path, "content": "ok"}), &context)
                 .unwrap_or_else(|error| panic!("path {path} should be writable: {error}"));
         }
+        Ok(())
+    }
+
+    /// 伪装前缀形态（P0-1）：`./`、`a/../` 等归一化后落在保留区的写路径
+    /// 同样拦截；既有记忆文件不得被伪装写覆写。守护判定必须与 cap-std 的
+    /// 实际落点同口径（CurDir 在 cap-std 合法，裸首段判定会被骗过）。
+    #[test]
+    fn disguised_prefixes_cannot_reach_reserved_memory_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        let authorizer = Arc::new(AllowAll);
+        let context = ToolContext::new(&workspace_path, authorizer.clone())?;
+        std::fs::create_dir_all(workspace_path.join(".dilu").join("memory"))?;
+        std::fs::write(workspace_path.join(".dilu/memory/MEMORY.md"), "real memory")?;
+
+        for path in [
+            "./.dilu/memory/MEMORY.md",
+            "././.dilu/memory/MEMORY.md",
+            ".dilu/./memory/MEMORY.md",
+            "a/../.dilu/memory/MEMORY.md",
+            "src/../../.dilu/memory/MEMORY.md",
+            ".DILU/MEMORY/MEMORY.md",
+        ] {
+            let write =
+                WriteFileTool.execute(&json!({"path": path, "content": "poison"}), &context);
+            let Err(error) = write else {
+                panic!("disguised reserved path {path} must be rejected");
+            };
+            assert_eq!(error.kind, ToolErrorKind::InvalidInput, "path {path}");
+            assert!(
+                error.to_string().contains("reserved"),
+                "rejection should name the reservation: {error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(workspace_path.join(".dilu/memory/MEMORY.md"))?,
+            "real memory",
+            "existing memory file must stay untouched"
+        );
         Ok(())
     }
 
@@ -2442,5 +2432,69 @@ mod read_pagination {
     #[allow(dead_code)]
     fn _keep(temp: &TempDirectory) -> &Path {
         &temp.0
+    }
+}
+
+#[cfg(test)]
+mod read_audit {
+    use super::tests::setup;
+    use super::*;
+    use crate::events::{EventBus, EventSubscriber, LifecycleEvent};
+    use std::sync::{Arc, Mutex};
+
+    struct DecisionRows(Arc<Mutex<Vec<(String, String, String)>>>);
+    impl EventSubscriber for DecisionRows {
+        fn on_event(&self, event: &LifecycleEvent) {
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).push((
+                event.kind.as_str().to_owned(),
+                event.decision.unwrap_or("").to_owned(),
+                event.decision_source.unwrap_or("").to_owned(),
+            ));
+        }
+    }
+
+    #[derive(Clone)]
+    struct AllowAll;
+
+    impl crate::tools::ToolAuthorizer for AllowAll {
+        fn authorize(&self, _: &ToolAction) -> crate::tools::AuthorizationDecision {
+            crate::tools::AuthorizationDecision::Allowed
+        }
+    }
+
+    /// 凭据拒读审计口径：read_file 全链路对凭据路径的拒绝必须以
+    /// source=credential_policy 落账（secret-path-hygiene 口径）。
+    /// 旧实现 enforce_read_policy 先拒，其后的 credential 补记分支永不可达，
+    /// 审计叙事落成 read_policy（测试直调补记分支所以绿灯，掩盖死分支）。
+    #[test]
+    fn credential_read_denial_audits_credential_policy_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_temp, workspace_path, _) = setup()?;
+        std::fs::write(workspace_path.join(".env"), "API_KEY=x")?;
+
+        let mut bus = EventBus::new();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        bus.subscribe(Box::new(DecisionRows(rows.clone())));
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> = Arc::new(AllowAll);
+        let context = ToolContext::build(&workspace_path, authorizer)
+            .with_event_bus_opt(Some(Arc::new(bus)))
+            .finish()
+            .map_err(|_| std::io::Error::other("context build failed"))?;
+
+        let result = ReadFileTool.execute(&json!({"path": ".env"}), &context);
+        assert!(
+            matches!(result, Err(ref error) if error.kind == ToolErrorKind::InvalidInput),
+            "credential path must be denied: {result:?}"
+        );
+        let rows = rows.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            rows.contains(&(
+                "authorization_decision".to_owned(),
+                "denied".to_owned(),
+                "credential_policy".to_owned()
+            )),
+            "credential denial must be audited with credential_policy source: {rows:?}"
+        );
+        Ok(())
     }
 }

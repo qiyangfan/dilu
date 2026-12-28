@@ -79,9 +79,10 @@ impl Tool for WebSearchTool {
             .and_then(Value::as_str)
             .filter(|query| !query.is_empty())
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        let action = ToolAction::WebSearch {
-            query: query.to_owned(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             let provider = self

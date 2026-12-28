@@ -6,13 +6,20 @@ use dilu_core::{
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
-use crate::util::{invalid_response, require_api_key, required_string, required_u64};
+use crate::util::{
+    invalid_response, is_empty_assistant, optional_u64, parse_named_usage, require_api_key,
+    required_string,
+};
 
 pub struct AnthropicProvider {
     client: ProviderHttpClient,
     endpoint: String,
     api_key: String,
 }
+
+/// Anthropic API 的 max_tokens 必填；缺省 1024 是防超长输出计费的既定
+/// 下限（其余三家缺省不发字段交服务端默认），显式化为常量锁定跨厂商差异。
+const ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS: u32 = 1024;
 
 impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>) -> Result<Self, ProviderError> {
@@ -64,6 +71,10 @@ impl Provider for AnthropicProvider {
         let mut system = Vec::new();
         let mut messages = Vec::new();
         for message in &request.messages {
+            // 边界归一化（P2 契约）：空且无工具调用的 assistant 不发。
+            if is_empty_assistant(message) {
+                continue;
+            }
             match message.role {
                 Role::System => system.push(message.content.clone()),
                 Role::User => messages.push(json!({
@@ -103,7 +114,9 @@ impl Provider for AnthropicProvider {
 
         let mut body = json!({
             "model": request.model,
-            "max_tokens": request.max_output_tokens.unwrap_or(1024),
+            "max_tokens": request
+                .max_output_tokens
+                .unwrap_or(ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS),
             "messages": messages,
         });
         if !system.is_empty() {
@@ -177,8 +190,17 @@ fn parse_response(response: Value) -> Result<ModelResponse, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
-    Ok(TokenUsage {
-        input_tokens: required_u64(value, "input_tokens")?,
-        output_tokens: required_u64(value, "output_tokens")?,
-    })
+    let mut usage = parse_named_usage(value, "input_tokens", "output_tokens")?;
+    // ADR-0004 计量归一化：Anthropic 的 base input_tokens 不含缓存，
+    // 加总缓存读/写归一为「全部输入」口径（对齐 OpenAI/Gemini 的 prompt
+    // 语义）；缓存维度随分解字段透出，缺字段保持 None 不猜。
+    let cache_read = optional_u64(value, "cache_read_input_tokens");
+    let cache_creation = optional_u64(value, "cache_creation_input_tokens");
+    usage.input_tokens = usage
+        .input_tokens
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_creation.unwrap_or(0));
+    usage.cache_read_tokens = cache_read;
+    usage.cache_creation_tokens = cache_creation;
+    Ok(usage)
 }

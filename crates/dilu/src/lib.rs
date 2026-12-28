@@ -19,6 +19,9 @@ pub fn harness_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// runtime 与 tui 共用的会话错误文案（收敛J：断 tui→runtime 逆向 include）。
+pub(crate) const SESSION_ERROR_TEXT: &str = "Session error; conversation may be incomplete.";
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

@@ -24,7 +24,12 @@ mod bridge;
 pub use bridge::McpBridge;
 
 /// 与一个 MCP 服务器的活动连接。
-/// drop 时关闭底层子进程（rmcp 进程组清理）。
+///
+/// drop 语义（源码级证据，rmcp 升级时的回归检查锚点）：`TokioChildProcess`
+/// 持有 `ChildWithCleanup`，其 `Drop` 显式 kill 子进程（rmcp
+/// `transport/child_process.rs`，注释明言 kill 而非 start_kill 以避免僵尸）；
+/// 本结构 drop 连接即回收 MCP 子进程，无僵尸窗口。子进程 pid 在本层不可
+/// 观测（TokioChildProcess 字段私有），故以源码证据钉住而非运行时断言。
 pub struct McpConnection {
     inner: McpInner,
     server_name: String,

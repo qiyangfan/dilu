@@ -166,6 +166,15 @@ fn count_lines(content: &str) -> usize {
     }
 }
 
+/// memory_read 的授权动作推导（收敛B）：与 memory_read 内构建同源。
+fn memory_read_action(input: &Value) -> Option<ToolAction> {
+    let raw = input.get("path").and_then(Value::as_str)?;
+    let (first, name) = validate_memory_rel_path(raw, true).ok()?;
+    Some(ToolAction::ReadFile {
+        path: Path::new(".dilu").join("memory").join(first).join(name),
+    })
+}
+
 fn memory_read(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
     let raw = input
         .get("path")
@@ -199,6 +208,16 @@ fn read_to_string(dir: &Dir, name: &str) -> Result<String, ToolError> {
 
 use std::io::Read as _;
 
+/// memory_write 的授权动作推导（收敛B）：与 memory_write 内构建同源。
+fn memory_write_action(input: &Value) -> Option<ToolAction> {
+    let raw = input.get("path").and_then(Value::as_str)?;
+    input.get("content").and_then(Value::as_str)?;
+    let (first, name) = validate_memory_rel_path(raw, false).ok()?;
+    Some(ToolAction::WriteFile {
+        path: Path::new(".dilu").join("memory").join(first).join(name),
+    })
+}
+
 fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
     let raw = input
         .get("path")
@@ -219,6 +238,13 @@ fn memory_write(input: &Value, context: &ToolContext) -> Result<Value, ToolError
         backup_before_overwrite(&topics, &name)?;
         write_direct(&topics, &name, content.as_bytes())?;
         Ok(json!({"bytes_written": content.len()}))
+    })
+}
+
+/// memory_index 的授权动作推导（收敛B）：索引写入固定落 MEMORY.md。
+fn memory_index_action(_: &Value) -> Option<ToolAction> {
+    Some(ToolAction::WriteFile {
+        path: Path::new(".dilu").join("memory").join("MEMORY.md"),
     })
 }
 
@@ -254,7 +280,7 @@ fn write_direct(dir: &Dir, name: &str, content: &[u8]) -> Result<(), ToolError> 
 }
 
 macro_rules! memory_tool_common {
-    ($tool:ident, $id:literal, $permission:ident, $description:expr, $schema:expr, $run:ident) => {
+    ($tool:ident, $id:literal, $permission:ident, $description:expr, $schema:expr, $run:ident, $action_fn:ident) => {
         pub struct $tool;
 
         impl NativePlugin for $tool {
@@ -283,6 +309,12 @@ macro_rules! memory_tool_common {
                 }
             }
 
+            // 动作单源（收敛B）：动作推导独立成函数，codemode 门面可预授权，
+            // execute 内不再留第二份构建。
+            fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+                $action_fn(input)
+            }
+
             fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
                 $run(input, context)
             }
@@ -301,7 +333,8 @@ memory_tool_common!(
         "required": ["path"],
         "additionalProperties": false
     }),
-    memory_read
+    memory_read,
+    memory_read_action
 );
 
 memory_tool_common!(
@@ -318,7 +351,8 @@ memory_tool_common!(
         "required": ["path", "content"],
         "additionalProperties": false
     }),
-    memory_write
+    memory_write,
+    memory_write_action
 );
 
 memory_tool_common!(
@@ -332,7 +366,8 @@ memory_tool_common!(
         "required": ["content"],
         "additionalProperties": false
     }),
-    memory_index
+    memory_index,
+    memory_index_action
 );
 
 #[cfg(test)]

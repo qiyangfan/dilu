@@ -514,6 +514,35 @@ pub fn guard_decision(
     }
 }
 
+/// 覆盖层区间定位 + 工具轮次吸附（收敛D 单源）：视图隐藏矩阵与 apply
+/// 的定位段共用同一实现，消除「注释对齐」式的双份语义。
+pub(crate) fn locate_overlay_range(
+    message_ids: &[String],
+    messages: &[Message],
+    overlay: &SummaryOverlay,
+) -> Option<(usize, usize)> {
+    let start = message_ids
+        .iter()
+        .position(|id| *id == overlay.source_start_id)?;
+    let end = message_ids
+        .iter()
+        .position(|id| *id == overlay.source_end_id)?;
+    Some(snap_range_to_tool_turns(messages, start, end))
+}
+
+/// 区间冲突判定（收敛D 单源）：相交但不包含 = 部分重叠（apply 拒绝、
+/// 工具路提前拒，同一公式）。
+pub(crate) fn ranges_conflict(
+    start: usize,
+    end: usize,
+    previous_start: usize,
+    previous_end: usize,
+) -> bool {
+    let overlaps = start <= previous_end && previous_start <= end;
+    let contains_previous = start <= previous_start && end >= previous_end;
+    overlaps && !contains_previous
+}
+
 pub fn apply_summary_overlays(
     message_ids: &[String],
     messages: &[Message],
@@ -538,20 +567,12 @@ pub fn apply_summary_overlays_with_projection(
     for overlay in overlays {
         overlay
             .validate_source_range(&message_ids.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let start = message_ids
-            .iter()
-            .position(|id| id == &overlay.source_start_id)
+        // 定位 + 边界吸附（设计 D1/D2）走单源 locate_overlay_range；磁盘
+        // 端点已过 validate_source_range，定位必然成功（None 不可能）。
+        let (start, end) = locate_overlay_range(message_ids, messages, overlay)
             .ok_or(SummaryError::InvalidOverlay)?;
-        let end = message_ids
-            .iter()
-            .position(|id| id == &overlay.source_end_id)
-            .ok_or(SummaryError::InvalidOverlay)?;
-        // 边界吸附到完整工具轮次（设计 D1/D2）：磁盘端点不变，生效范围对齐。
-        let (start, end) = snap_range_to_tool_turns(messages, start, end);
         for (previous_start, previous_end, _) in &active {
-            let overlaps = start <= *previous_end && *previous_start <= end;
-            let contains_previous = start <= *previous_start && end >= *previous_end;
-            if overlaps && !contains_previous {
+            if ranges_conflict(start, end, *previous_start, *previous_end) {
                 return Err(SummaryError::InvalidOverlay);
             }
         }
@@ -794,10 +815,7 @@ pub fn verify_summary_retention(
     for message in source {
         for line in message.content.lines() {
             for token in line.split_whitespace() {
-                if token.contains('/')
-                    && token.len() >= 6
-                    && !samples.iter().any(|sample| sample == token)
-                {
+                if token.contains('/') && token.len() >= 6 && !samples.contains(&token.to_owned()) {
                     samples.push(token.to_owned());
                 }
             }
@@ -806,7 +824,10 @@ pub fn verify_summary_retention(
                 && line.len() >= 8
             {
                 let sample: String = line.chars().take(80).collect();
-                if !samples.iter().any(|sample| *sample == sample.as_str()) {
+                // 去重闭包参数不得遮蔽候选值（P2-8）：旧写法
+                // `|sample| *sample == sample.as_str()` 是元素与自身比较，
+                // 恒真 → 样本集非空后错误行样本永不入集。
+                if !samples.contains(&sample) {
                     samples.push(sample);
                 }
             }
@@ -816,7 +837,7 @@ pub fn verify_summary_retention(
         for token in overlay.summary.split_whitespace() {
             if token.len() >= 2
                 && token.chars().any(|character| character.is_ascii_digit())
-                && !samples.iter().any(|sample| sample == token)
+                && !samples.contains(&token.to_owned())
             {
                 samples.push(token.to_owned());
             }
@@ -1908,6 +1929,24 @@ mod tests {
             tool_call_id: None,
         }];
         let bad = "the build failed somewhere in the core crate; retry later";
+        assert!(!verify_summary_retention(&source, &[], bad));
+    }
+
+    /// P2-8 回归：错误行样本与前序路径样本并存时都要生效——旧实现去重
+    /// 闭包参数遮蔽外层 `sample` 自比较恒真，样本集非空后错误行样本永不
+    /// 入集（空集首个样本可入，故既有三例带路径样本的用例全绿，掩盖了
+    /// 「路径在前、错误行在后」这一常见形态的失效）。
+    #[test]
+    fn verification_enforces_error_line_after_path_sample() {
+        let source = vec![Message {
+            role: Role::User,
+            content: "see build/atlassian.log\nthe deploy failed with exit code 137".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }];
+        let good = "kept build/atlassian.log; the deploy failed with exit code 137 as recorded";
+        assert!(verify_summary_retention(&source, &[], good));
+        let bad = "kept build/atlassian.log but dropped the failure detail";
         assert!(!verify_summary_retention(&source, &[], bad));
     }
 

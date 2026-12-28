@@ -7,8 +7,8 @@ use std::io::Read;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 
-use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor};
-use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
+use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
+use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 struct BackgroundTask {
     command: String,
@@ -19,12 +19,24 @@ struct BackgroundTask {
     exit_event_emitted: bool,
 }
 
+/// 委托型后台任务记录（收敛E 统一表）：delegate 后台任务与 bash 后台
+/// 同表同 id 空间，background_status 统一展示；只存 prompt 摘要（与审计
+/// 同口径），完成时落摘要文本。
+struct DelegateTask {
+    /// 委托 prompt 摘要（digest_prefix 口径，不落原文）。
+    prompt_digest: String,
+    done: bool,
+    summary: Option<String>,
+}
+
 /// 生命周期事件回调类型（D4 发射缝）：回调而非持总线，避免表 → 总线 → 订阅者持表的 Arc 环。
 type LifecycleSink = Arc<dyn Fn(&crate::events::LifecycleEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct BackgroundTaskTable {
     tasks: Arc<Mutex<BTreeMap<u64, BackgroundTask>>>,
+    /// 委托型任务段（收敛E）：与 bash 任务共用同一 id 序列与展示面。
+    delegate_tasks: Arc<Mutex<BTreeMap<u64, DelegateTask>>>,
     next_id: Arc<Mutex<u64>>,
     /// 生命周期事件发射缝（audit-event-stream D4）；None = 不发射（测试构造）。
     event_sink: Arc<Mutex<Option<LifecycleSink>>>,
@@ -84,6 +96,60 @@ impl BackgroundTaskTable {
         Ok(id)
     }
 
+    /// 登记委托型后台任务（收敛E）：启动即入表（running），返回任务 id；
+    /// background_status 与 bash 任务同面可见。只落 prompt 摘要。
+    pub fn insert_delegate(&self, prompt_digest: String) -> Result<u64, ToolError> {
+        let id = {
+            let mut next_id = self
+                .next_id
+                .lock()
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
+            *next_id += 1;
+            *next_id
+        };
+        self.delegate_tasks
+            .lock()
+            .map_err(|_| ToolError::new(ToolErrorKind::Io))?
+            .insert(
+                id,
+                DelegateTask {
+                    prompt_digest: prompt_digest.clone(),
+                    done: false,
+                    summary: None,
+                },
+            );
+        self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+            id,
+            None,
+            Some(prompt_digest),
+        ));
+        Ok(id)
+    }
+
+    /// 委托任务完成落账（收敛E）：摘要进表，background_status 可查；
+    /// 事件缝按 exited 边沿发一次（exit_code None = 委托无退出码语义）。
+    pub fn complete_delegate(&self, id: u64, summary: String) {
+        let digest = {
+            let mut tasks = match self.delegate_tasks.lock() {
+                Ok(tasks) => tasks,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match tasks.get_mut(&id) {
+                Some(task) => {
+                    task.done = true;
+                    task.summary = Some(summary);
+                    task.prompt_digest.clone()
+                }
+                None => return,
+            }
+        };
+        self.emit_lifecycle(crate::events::LifecycleEvent::background_task(
+            id,
+            None,
+            Some(digest),
+        ));
+    }
+
     /// 收割一个任务：try_wait 试等待；已退出时把管道输出收进任务内并返回退出码。
     /// 输出存回 task，重复收割不丢（幂等）；运行中返回 None。
     fn reap(task: &mut BackgroundTask) -> Option<Option<i32>> {
@@ -104,7 +170,27 @@ impl BackgroundTaskTable {
     }
 
     /// 单任务状态：运行中只给 running 与命令；已退出附 exit_code 与输出。
+    /// 委托型任务同面查询（收敛E）：running 只给摘要，完成附 summary。
     pub fn status(&self, id: u64) -> Option<Value> {
+        if let Ok(threads) = self.delegate_tasks.lock()
+            && let Some(task) = threads.get(&id)
+        {
+            return Some(match task.done {
+                false => json!({
+                    "task_id": id,
+                    "command": task.prompt_digest,
+                    "kind": "delegate",
+                    "running": true,
+                }),
+                true => json!({
+                    "task_id": id,
+                    "command": task.prompt_digest,
+                    "kind": "delegate",
+                    "running": false,
+                    "summary": task.summary,
+                }),
+            });
+        }
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.get_mut(&id)?;
         let command = task.command.clone();
@@ -136,12 +222,23 @@ impl BackgroundTaskTable {
     }
 
     /// 全任务列表：顺带收割；新观测到退出同样发 exited 事件（与 status 同边沿）。
+    /// 委托型任务段一并列出（收敛E 统一展示面）。
     pub fn list(&self) -> Value {
+        let mut items = Vec::new();
+        if let Ok(threads) = self.delegate_tasks.lock() {
+            for (id, task) in threads.iter() {
+                items.push(json!({
+                    "task_id": id,
+                    "command": task.prompt_digest,
+                    "kind": "delegate",
+                    "running": !task.done,
+                }));
+            }
+        }
         let mut tasks = match self.tasks.lock() {
             Ok(tasks) => tasks,
-            Err(_) => return json!([]),
+            Err(_) => return Value::Array(items),
         };
-        let mut items = Vec::new();
         for (id, task) in tasks.iter_mut() {
             let reaped = Self::reap(task);
             let running = reaped.is_none();
@@ -181,7 +278,9 @@ impl NativePlugin for BackgroundStatusTool {
     fn descriptor(&self) -> PluginDescriptor {
         PluginDescriptor {
             id: "background_status",
-            permissions: &[],
+            // 声明性元数据对齐（ADR-0027）：状态查询是 Read 类动作，
+            // 声明 ReadWorkspace（旧空声明与实际能力不符）。
+            permissions: &[PluginPermission::ReadWorkspace],
         }
     }
 
@@ -208,11 +307,19 @@ impl Tool for BackgroundStatusTool {
         }
     }
 
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        Some(crate::tools::ToolAction::ReadBackgroundTasks)
+    }
+
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let table = context
             .background_tasks()
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        context.read_authorized(&crate::tools::ToolAction::ReadBackgroundTasks)?;
+        // 动作单源（收敛B）：复用 action() 推导。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+        context.read_authorized(&action)?;
         match input.get("task_id").and_then(Value::as_u64) {
             Some(id) => table
                 .status(id)

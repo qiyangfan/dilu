@@ -49,7 +49,8 @@ fn gemini_preserves_text_function_calls_and_usage() -> Result<(), Box<dyn std::e
         response.usage,
         Some(TokenUsage {
             input_tokens: 11,
-            output_tokens: 7
+            output_tokens: 7,
+            ..Default::default()
         })
     );
 
@@ -69,6 +70,35 @@ fn gemini_preserves_text_function_calls_and_usage() -> Result<(), Box<dyn std::e
         "read_file"
     );
     assert_eq!(body["generationConfig"]["maxOutputTokens"], 512);
+    Ok(())
+}
+
+/// ADR-0004 计量归一化：promptTokenCount 已含缓存命中，input_tokens 保持
+/// 全量口径，cachedContentTokenCount 映射为缓存读分解维度。
+#[test]
+fn gemini_usage_normalizes_cached_content_dimension() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":7,"cachedContentTokenCount":30}}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gemini-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 50,
+            output_tokens: 7,
+            cache_read_tokens: Some(30),
+            cache_creation_tokens: None,
+        })
+    );
     Ok(())
 }
 
@@ -153,5 +183,49 @@ fn live_gemini_smoke() -> Result<(), Box<dyn std::error::Error>> {
     };
     let response = provider.complete(&request)?;
     assert!(!response.text.trim().is_empty());
+    Ok(())
+}
+
+/// 边界归一化契约（P2）：空且无工具调用的 assistant 不进请求体（Gemini
+/// 对空 parts 数组会 400）。
+#[test]
+fn gemini_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gemini-test".to_owned(),
+        messages: vec![
+            Message {
+                role: Role::User,
+                content: "first".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::User,
+                content: "second".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ],
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value =
+        serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    let contents = body["contents"].as_array().ok_or("contents array")?;
+    assert_eq!(contents.len(), 2, "empty assistant must be skipped: {body}");
     Ok(())
 }

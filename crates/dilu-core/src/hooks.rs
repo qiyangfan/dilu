@@ -7,6 +7,7 @@
 //! 安全口径（宪法 Article 2）：一切不确定 = 拒绝，不猜。
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -145,16 +146,9 @@ fn parse_hooks_config(content: &str) -> Result<HooksConfig, HooksLoadError> {
             .get("on")
             .and_then(Value::as_str)
             .ok_or_else(|| HooksLoadError::InvalidFormat("hook missing \"on\"".to_owned()))?;
-        let on = match on {
-            "session_start" => EventKind::SessionStart,
-            "pre_tool_use" => EventKind::PreToolUse,
-            "post_tool_use" => EventKind::PostToolUse,
-            other => {
-                return Err(HooksLoadError::InvalidFormat(format!(
-                    "unknown hook event \"{other}\""
-                )));
-            }
-        };
+        // 字面量单源（收敛F/P3）：EventKind::parse，事件类型扩展不再两处同步。
+        let on = EventKind::parse(on)
+            .ok_or_else(|| HooksLoadError::InvalidFormat(format!("unknown hook event \"{on}\"")))?;
         let command = entry
             .get("command")
             .and_then(Value::as_array)
@@ -242,12 +236,19 @@ pub fn load_hooks_config(
                 "sha256": digest,
                 "recorded_at_unix": now_unix_seconds(),
             });
-            let mut lock = workspace
-                .create(HOOKS_LOCK_PATH)
-                .map_err(|error| HooksLoadError::Io(error.to_string()))?;
-            writeln!(lock, "{lock_line}")
-                .and_then(|()| lock.flush())
-                .map_err(|error| HooksLoadError::Io(error.to_string()))?;
+            // 首录基线改走原子替换（收敛G）：崩溃不再留半截 lock JSON；
+            // fail-closed 方向不变（半截文件本就被 TrustGate 拒载）。
+            // hooks.lock 在工作区内：走 cap-std 能力句柄版（tools::file::
+            // atomic_write，保留权限 + 临时 + rename），std::fs 版（fsutil）
+            // 只服务工作区外状态文件。
+            let mut line = lock_line.to_string();
+            line.push('\n');
+            crate::tools::file::atomic_write(
+                workspace,
+                Path::new(HOOKS_LOCK_PATH),
+                line.as_bytes(),
+            )
+            .map_err(|error| HooksLoadError::Io(error.to_string()))?;
             Ok(config)
         }
         Some(lock_text) => {
@@ -379,6 +380,19 @@ impl crate::events::VetoSubscriber for HookSubscriber {
             return None;
         }
         self.deny_hooks(event)
+    }
+}
+
+impl crate::plugins::NativePlugin for HookSubscriber {
+    fn descriptor(&self) -> crate::plugins::PluginDescriptor {
+        crate::plugins::PluginDescriptor {
+            id: "hooks",
+            permissions: &[],
+        }
+    }
+
+    fn capability(&self) -> crate::plugins::PluginCapability<'_> {
+        crate::plugins::PluginCapability::Subscriber(self)
     }
 }
 

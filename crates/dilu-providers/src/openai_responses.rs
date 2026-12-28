@@ -6,7 +6,7 @@ use dilu_core::{
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
-use crate::util::{invalid_response, require_api_key, required_string, required_u64};
+use crate::util::{invalid_response, parse_named_usage, require_api_key, required_string};
 
 pub struct OpenAiResponsesProvider {
     client: ProviderHttpClient,
@@ -185,8 +185,12 @@ fn parse_response(response: Value) -> Result<ModelResponse, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
-    Ok(TokenUsage {
-        input_tokens: required_u64(value, "input_tokens")?,
-        output_tokens: required_u64(value, "output_tokens")?,
-    })
+    let mut usage = parse_named_usage(value, "input_tokens", "output_tokens")?;
+    // ADR-0004 计量归一化：input_tokens 已含缓存命中，分解维度随
+    // input_tokens_details.cached_tokens 透出。
+    usage.cache_read_tokens = value
+        .get("input_tokens_details")
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    Ok(usage)
 }

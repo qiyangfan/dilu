@@ -67,7 +67,8 @@ fn responses_preserves_text_tools_usage_and_function_history()
         response.usage,
         Some(TokenUsage {
             input_tokens: 13,
-            output_tokens: 5
+            output_tokens: 5,
+            ..Default::default()
         })
     );
 
@@ -84,6 +85,35 @@ fn responses_preserves_text_tools_usage_and_function_history()
     assert_eq!(body["input"][2]["type"], "function_call_output");
     assert_eq!(body["tools"][0]["name"], "read_file");
     assert_eq!(body["max_output_tokens"], 256);
+    Ok(())
+}
+
+/// ADR-0004 计量归一化：Responses 的 input_tokens 已含缓存命中，
+/// input_tokens_details.cached_tokens 映射为缓存读分解维度。
+#[test]
+fn responses_usage_normalizes_cached_tokens_dimension() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":13,"output_tokens":5,"input_tokens_details":{"cached_tokens":8}}}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 13,
+            output_tokens: 5,
+            cache_read_tokens: Some(8),
+            cache_creation_tokens: None,
+        })
+    );
     Ok(())
 }
 

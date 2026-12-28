@@ -18,11 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 
 /// 命令启动请求：argv、工作目录、环境（调用方已做密钥减法，本层再兜一层）。
+/// args/environment 用 `OsString` 保真（收敛K）：非 UTF-8 参数/env 不再被
+/// 上游 lossy 改写，helper 协议的原始字节设计在整条链路成立。
 pub struct CommandSpec {
     pub program: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<std::ffi::OsString>,
     pub cwd: PathBuf,
-    pub environment: Vec<(String, String)>,
+    pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// 平台沙箱启动器统一入口。
@@ -53,14 +55,10 @@ pub fn default_policy(workspace: &Path) -> SandboxPolicy {
     let workspace = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
-    let readonly_roots = match std::env::consts::OS {
-        "macos" => readonly_roots([
-            PathBuf::from("/System"),
-            PathBuf::from("/private/var/db/dyld"),
-            workspace.join(".git"),
-        ]),
-        _ => readonly_roots([workspace.join(".git")]),
-    };
+    // 只读根统一为 .git 一项（P2 死配置清理）：读全树决策下 /System 与
+    // dyld 目录在 macOS 无执行语义（file-read* 已放行全树），空转条目
+    // 误导「macOS 有读围栏」的判断；写拒绝两侧平台都从 readonly_roots 派生。
+    let readonly_roots = readonly_roots([workspace.join(".git")]);
     SandboxPolicy {
         workspace: workspace.to_path_buf(),
         readonly_roots,

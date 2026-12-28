@@ -4,8 +4,7 @@
 //! 委托深度 +1、档位只能比父会话严（只减不增，宪法 Article 6）。
 //! 同步路径返回最终摘要；后台路径线程执行、回执进事件槽（design D3/D4）。
 
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -198,6 +197,73 @@ pub struct SubagentRunSpec<'a> {
     pub token_budget: Option<u64>,
 }
 
+/// 跨线程继承面（P2-1 参数对象）：同步组装、后台捕获、线程内重建三点
+/// 共用同一结构——新增继承字段只改 capture 与 apply_to_context 两处，
+/// 不再逐点手工对齐（delegation_depth 忘穿 ToolContext 与后台档位绕过
+/// 收敛两次失手的结构性根因）。
+struct InheritedSeams {
+    /// 收敛后的生效档位（请求更严则生效，P1-2 同口径）。
+    tier: PermissionTier,
+    parent_depth: usize,
+    approval: Option<Arc<dyn crate::approval::ApprovalInterceptor>>,
+    gateway: Option<Arc<dyn crate::approval::ApprovalGateway>>,
+    budget: Option<Arc<crate::agent::TaskBudget>>,
+    bus: Option<Arc<crate::events::EventBus>>,
+    sandbox: Option<Arc<dyn crate::tools::SandboxSpawn>>,
+    enhancer: Option<Arc<dyn crate::symbol::SymbolNavigationEnhancer>>,
+    project_instructions: Option<String>,
+    context_token_limit: Option<u32>,
+    fold_gate_config: crate::compression::FoldGateConfig,
+    guard_tier_config: crate::compression::GuardTierConfig,
+    background_tasks: Option<crate::tools::BackgroundTaskTable>,
+}
+
+impl InheritedSeams {
+    /// 从父上下文捕获继承面（tier 由调用方按收敛结果传入）。
+    fn capture(context: &ToolContext, tier: PermissionTier) -> Self {
+        let seam = context.approval();
+        Self {
+            tier,
+            parent_depth: context.delegation_depth(),
+            approval: seam.interceptor,
+            gateway: seam.gateway,
+            budget: context.task_budget(),
+            bus: context.event_bus(),
+            sandbox: context.sandbox.clone(),
+            enhancer: context.symbol_enhancer().cloned(),
+            project_instructions: context.project_instructions(),
+            context_token_limit: context.context_token_limit(),
+            fold_gate_config: context.fold_gate_config.clone(),
+            guard_tier_config: context.guard_tier_config.clone(),
+            background_tasks: context.background_tasks().cloned(),
+        }
+    }
+
+    /// 线程内重建子代理 ToolContext：继承面全量落地（补齐旧后台链缺失的
+    /// 项目指令/压缩阈值/闸门参数/后台任务表/事件总线等项，P2-2）。
+    fn apply_to_context(&self, workspace: std::path::PathBuf) -> Result<ToolContext, ToolError> {
+        let authorizer: Arc<dyn crate::tools::ToolAuthorizer> =
+            Arc::new(crate::tools::ApplicationAuthorizer::new(self.tier));
+        let builder = ToolContext::build(workspace, authorizer)
+            .with_delegation_depth(self.parent_depth)
+            .with_sandbox_opt(self.sandbox.clone())
+            .with_symbol_enhancer_opt(self.enhancer.clone())
+            .with_event_bus_opt(self.bus.clone())
+            .with_approval_opt(self.approval.clone())
+            .with_approval_gateway_opt(self.gateway.clone())
+            .with_task_budget_opt(self.budget.clone())
+            .with_project_instructions_opt(self.project_instructions.clone())
+            .with_context_token_limit(self.context_token_limit)
+            .with_fold_gate_config_param(self.fold_gate_config.clone())
+            .with_guard_tier_config_param(self.guard_tier_config.clone());
+        let builder = match self.background_tasks.as_ref() {
+            Some(tasks) => builder.with_background_tasks(tasks.clone()),
+            None => builder,
+        };
+        builder.finish()
+    }
+}
+
 /// 子代理执行器：持注册表与工作区，按判定面结果组装受限 AgentLoop。
 /// 注册表延迟填充（attach）：DelegateTool 与其目标注册表互为循环引用，
 /// 注册完成后再冻结（design D5）。
@@ -293,6 +359,12 @@ impl SubagentRunner {
         .with_sandbox_opt(context.sandbox.clone())
         // 语义缝随链继承（父开 LSP，子代理同源，行为不随深度漂移）。
         .with_symbol_enhancer_opt(context.symbol_enhancer().cloned());
+        // 后台任务表随链继承（P2-2）：子代理内 bash 超时同样转后台而非
+        // 直接超时失败，父子行为不漂移。
+        let agent = match context.background_tasks() {
+            Some(tasks) => agent.with_background_tasks(tasks.clone()),
+            None => agent,
+        };
         // 审批缝随链继承（built-in-subagent-roles 1.5）：拦截器收紧 + 网关问答
         // 与父代理同一套，委托不构成审批旁路。
         let seam = context.approval();
@@ -376,9 +448,6 @@ pub struct DelegateTool {
     runner: Arc<SubagentRunner>,
     provider_id: String,
     model: String,
-    /// 后台回执通道；None 时后台请求降级为同步执行（M1 最小形态）。
-    background_sender: Option<Sender<u64>>,
-    completed_events: Arc<Mutex<Vec<Value>>>,
 }
 
 impl DelegateTool {
@@ -391,22 +460,6 @@ impl DelegateTool {
             runner,
             provider_id: provider_id.into(),
             model: model.into(),
-            background_sender: None,
-            completed_events: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    /// 接入后台回执通道（design D3）：任务 id 发给宿主事件泵。
-    pub fn with_background_sender(mut self, sender: Sender<u64>) -> Self {
-        self.background_sender = Some(sender);
-        self
-    }
-
-    /// 取走全部已完成的子代理事件（下轮 respond 头部注入用）。
-    pub fn take_completed_events(&self) -> Vec<Value> {
-        match self.completed_events.lock() {
-            Ok(mut events) => std::mem::take(&mut *events),
-            Err(_) => Vec::new(),
         }
     }
 
@@ -480,18 +533,20 @@ impl Tool for DelegateTool {
 
     /// 轻量解析：与 execute 同口径但只到能构造动作为止；非法输入返回 None
     /// fail closed（门面预授权拒），execute 内再做完整校验并返回类型化错误。
-    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+    /// 档位同样收敛到生效档（P1-2）：动作与执行同口径。
+    fn action(&self, input: &Value, context: &ToolContext) -> Option<ToolAction> {
         let prompt = input.get("prompt").and_then(Value::as_str)?;
         if prompt.is_empty() {
             return None;
         }
-        let tier = match input.get("tier").and_then(Value::as_str) {
+        let requested_tier = match input.get("tier").and_then(Value::as_str) {
             None => None,
             Some(raw) => match raw.parse::<PermissionTier>() {
                 Ok(tier) => Some(tier),
                 Err(_) => return None,
             },
         };
+        let (tier, _) = PermissionTier::resolve_delegation_tier(context.tier(), requested_tier);
         let profile = match input.get("profile").and_then(Value::as_str) {
             None => None,
             Some(raw) => match SubagentProfile::resolve(raw) {
@@ -501,7 +556,7 @@ impl Tool for DelegateTool {
         };
         Some(ToolAction::Delegate {
             prompt: prompt.to_owned(),
-            tier,
+            tier: Some(tier),
             background: input
                 .get("background")
                 .and_then(Value::as_bool)
@@ -583,37 +638,34 @@ impl Tool for DelegateTool {
             ));
         }
 
-        let action = ToolAction::Delegate {
-            prompt: prompt.clone(),
-            tier: requested_tier,
-            background,
-            profile: profile.map(|profile| profile.id),
-        };
+        // 动作记录生效档位（P1-2）：审计与授权主体必须反映实际执行的档位，
+        // 请求档位与生效档位的偏差已由 clamped 注记落账（Article 8 叙事一致）。
+        // 动作单源（收敛B）：复用 action() 推导（同口径收敛，无第二份构建）。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+
+        // 继承面单点捕获（P2-1）：同步组装、后台捕获、线程内重建共用同一
+        // 结构，新增继承字段不再逐点对齐。
+        let seams = InheritedSeams::capture(context, tier);
 
         if background {
-            // 后台路径（design D3）：线程执行，回执进事件槽；打断不波及。
+            // 后台路径（design D3）：线程执行，完成态进统一后台任务表
+            // （收敛E）；无表 = 后台任务对 background_status 不可见，类型化
+            // 拒绝（fail closed，不静默降级为不可观测的后台）。
+            let Some(task_table) = context.background_tasks().cloned() else {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput).with_message(
+                    "background delegation requires the background task table".to_owned(),
+                ));
+            };
+            let task_id = task_table
+                .insert_delegate(crate::events::digest_prefix(&prompt))
+                .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
             let provider_id = self.provider_id.clone();
             let model = self.model.clone();
-            let events = Arc::clone(&self.completed_events);
             let prompt = prompt.clone();
-            let sender = self.background_sender.clone();
-            let inherited_tier = context.tier();
-            let parent_depth = context.delegation_depth();
-            let inherited_sandbox = context.sandbox.clone();
             let workspace = self.runner.workspace.clone();
             let runner = Arc::clone(&self.runner);
-            // 审批缝随链继承（P0-1）：后台路径与同步路径同一拦截器/网关/预算，
-            // 委托不构成审批旁路。Arc clone 跨线程（引用不可跨线程边界）。
-            let seam = context.approval();
-            let inherited_approval = seam.interceptor;
-            let inherited_gateway = seam.gateway;
-            let inherited_budget = context.task_budget();
-            let inherited_enhancer = context.symbol_enhancer().cloned();
-            let inherited_bus = context.event_bus();
-            // 上下文阈值随链继承（1.6）：后台路径同样同口径。
-            let inherited_context_limit = context.context_token_limit();
-            let inherited_fold_gate = context.fold_gate_config.clone();
-            let inherited_guard_tier = context.guard_tier_config.clone();
             // 动作级审批/审计在 spawn 前（P0-1）：后台委托与同步路径同样经
             // run_authorized，拒绝/Ask 不启动线程，审计账本两路径一致。
             context.run_authorized(&action, || -> Result<(), ToolError> { Ok(()) })?;
@@ -621,9 +673,9 @@ impl Tool for DelegateTool {
             let profile_id: Option<&'static str> = profile.map(|profile| profile.id);
             // 线程内 fork 子预算（P1-2）：从父预算 fork 请求的显式子预算（预扣归还），
             // 无父预算时自建。fork 不能在 spawn 前做：会借用父预算跨线程。
-            let thread_budget = match inherited_budget {
+            let thread_budget = match seams.budget.as_ref() {
                 Some(parent_budget) => crate::agent::TaskBudget::fork(
-                    &parent_budget,
+                    parent_budget,
                     requested_token_budget,
                     Some(SUBAGENT_TOOL_CALL_LIMIT as u64),
                 ),
@@ -632,40 +684,34 @@ impl Tool for DelegateTool {
                     Some(SUBAGENT_TOOL_CALL_LIMIT as u64),
                 ),
             };
+            // 预算 fork 后替换继承面里的预算为子预算（run 内不再重复 fork）。
+            let seams = InheritedSeams {
+                budget: Some(Arc::clone(&thread_budget)),
+                ..seams
+            };
             std::thread::spawn(move || {
-                let authorizer: Arc<dyn crate::tools::ToolAuthorizer> =
-                    Arc::new(crate::tools::ApplicationAuthorizer::new(inherited_tier));
-                let agent_context = ToolContext::build(workspace, authorizer)
-                    .with_delegation_depth(parent_depth)
-                    .with_sandbox_opt(inherited_sandbox)
-                    .with_symbol_enhancer_opt(inherited_enhancer)
-                    .with_event_bus_opt(inherited_bus)
-                    .with_approval_opt(inherited_approval)
-                    .with_approval_gateway_opt(inherited_gateway)
-                    .with_task_budget_opt(Some(Arc::clone(&thread_budget)))
-                    .finish();
-                let agent_context = match agent_context {
+                // 继承面全量重建（P2-1/P2-2）：项目指令、压缩阈值、闸门参数、
+                // 后台任务表随结构补齐，不再逐字段手工清单。
+                let agent_context = match seams.apply_to_context(workspace) {
                     Ok(context) => context,
                     Err(_) => {
                         // workspace 构建失败也须归还预扣（同上：两条路径都要归还）。
                         thread_budget.settle_fork();
-                        if let Ok(mut events) = events.lock() {
-                            events.push(json!({"status": "failed", "error": "workspace"}));
-                        }
+                        task_table.complete_delegate(task_id, String::from("failed: workspace"));
                         return;
                     }
                 };
                 let result = runner.run(SubagentRunSpec {
                     provider_id: &provider_id,
                     model: &model,
-                    parent_tier: inherited_tier,
-                    parent_depth,
+                    parent_tier: seams.tier,
+                    parent_depth: seams.parent_depth,
                     prompt: &prompt,
                     context: &agent_context,
                     profile: profile_id.and_then(SubagentProfile::resolve_find),
-                    context_token_limit: inherited_context_limit,
-                    fold_gate_config: inherited_fold_gate.clone(),
-                    guard_tier_config: inherited_guard_tier.clone(),
+                    context_token_limit: seams.context_token_limit,
+                    fold_gate_config: seams.fold_gate_config.clone(),
+                    guard_tier_config: seams.guard_tier_config.clone(),
                     // 预算已在线程内 fork 进 agent_context；入参置 None 避免重复 fork。
                     token_budget: None,
                 });
@@ -674,30 +720,19 @@ impl Tool for DelegateTool {
                 // 外层 base 无人归还会让父预算随每次后台委托永久缩水（A1）。
                 // 成败两条路径都要归还（Article 6 只减不增），先结算再发事件。
                 thread_budget.settle_fork();
-                let (task_id, event) = match result {
+                match result {
                     Ok(value) => {
-                        let id = rand_task_id();
-                        (
-                            id,
-                            json!({"task_id": id, "status": "completed", "summary": value["summary"]}),
-                        )
+                        let summary = value["summary"].as_str().unwrap_or_default().to_owned();
+                        task_table.complete_delegate(task_id, summary);
                     }
-                    Err(_) => {
-                        let id = rand_task_id();
-                        (id, json!({"task_id": id, "status": "failed"}))
-                    }
-                };
-                if let Ok(mut pending) = events.lock() {
-                    pending.push(event);
-                }
-                if let Some(sender) = sender {
-                    let _ = sender.send(task_id);
+                    Err(_) => task_table.complete_delegate(task_id, String::from("failed")),
                 }
             });
 
             return Ok(json!({
                 "status": "started",
                 "background": true,
+                "task_id": task_id,
             }));
         }
 
@@ -705,14 +740,14 @@ impl Tool for DelegateTool {
             self.runner.run(SubagentRunSpec {
                 provider_id: &self.provider_id,
                 model: &self.model,
-                parent_tier: tier,
-                parent_depth: context.delegation_depth(),
+                parent_tier: seams.tier,
+                parent_depth: seams.parent_depth,
                 prompt: &prompt,
                 context,
                 profile,
-                context_token_limit: context.context_token_limit(),
-                fold_gate_config: context.fold_gate_config.clone(),
-                guard_tier_config: context.guard_tier_config.clone(),
+                context_token_limit: seams.context_token_limit,
+                fold_gate_config: seams.fold_gate_config.clone(),
+                guard_tier_config: seams.guard_tier_config.clone(),
                 token_budget: requested_token_budget,
             })
         }) {
@@ -741,16 +776,42 @@ impl Tool for DelegateTool {
     }
 }
 
-fn rand_task_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// 带后台任务表的测试上下文（收敛E）：后台委托必须有表（fail-closed）。
+#[cfg(test)]
+fn context_with_task_table(
+    tier: PermissionTier,
+) -> (ToolContext, crate::tools::BackgroundTaskTable) {
+    let authorizer = Arc::new(crate::tools::ApplicationAuthorizer::new(tier));
+    let table = crate::tools::BackgroundTaskTable::default();
+    let context = ToolContext::build(std::env::temp_dir(), authorizer)
+        .with_background_tasks(table.clone())
+        .finish()
+        .unwrap_or_else(|error| unreachable!("{error}"));
+    (context, table)
+}
+
+/// 轮询等委托任务完成（收敛E：状态查统一表而非事件槽）。
+#[cfg(test)]
+fn wait_delegate_done(
+    table: &crate::tools::BackgroundTaskTable,
+    task_id: u64,
+) -> serde_json::Value {
+    for _ in 0..200 {
+        if let Some(status) = table.status(task_id)
+            && status["running"] == json!(false)
+        {
+            return status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("background delegation did not finish in time");
 }
 
 #[cfg(test)]
 mod tests {
     // delegate 测试用 unwrap/expect 断言装配与剧本推进，非生产路径。
     #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+    use super::context_with_task_table;
     use super::*;
     use crate::tools::ApplicationAuthorizer;
 
@@ -769,12 +830,14 @@ mod tests {
         fn spawn_sandboxed(
             &self,
             _program: &std::path::Path,
-            _args: &[String],
+            _args: &[std::ffi::OsString],
             _cwd: &std::path::Path,
-            _environment: &[(String, String)],
-        ) -> Result<std::process::Child, String> {
+            _environment: &[(std::ffi::OsString, std::ffi::OsString)],
+        ) -> Result<std::process::Child, crate::tools::SandboxSpawnError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err("test sandbox call recorded".to_owned())
+            Err(crate::tools::SandboxSpawnError::Setup(String::from(
+                "test sandbox call recorded",
+            )))
         }
     }
 
@@ -1111,32 +1174,153 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// 后台启动即回 started，不打断、不阻塞；完成事件落事件槽（此处 provider 缺失，
-    /// 事件应为 failed）。
+    /// 后台启动即回 started，不打断、不阻塞；完成态落统一后台任务表
+    /// （收敛E；此处 provider 缺失，终态应带 failed 摘要）。
     #[test]
     fn background_start_returns_immediately_and_records_event() {
-        let (sender, _receiver) = std::sync::mpsc::channel();
-        let tool = DelegateTool::new(Arc::new(runner()), "provider.none", "model")
-            .with_background_sender(sender);
-        let context = context(PermissionTier::CommandExecution);
+        let tool = DelegateTool::new(Arc::new(runner()), "provider.none", "model");
+        let (context, table) = context_with_task_table(PermissionTier::CommandExecution);
         let value = match tool.execute(&json!({"prompt": "hi", "background": true}), &context) {
             Ok(value) => value,
             Err(_) => unreachable!(),
         };
         assert_eq!(value["status"], "started");
-        // 轮询等线程落地，固定 sleep 在慢环境易偶发红（评审 P2）。
-        let mut events = Vec::new();
-        for _ in 0..50 {
-            events = tool.take_completed_events();
-            if events.iter().any(|event| event["status"] == "failed") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let task_id = value["task_id"].as_u64().expect("task id");
+        let status = wait_delegate_done(&table, task_id);
+        assert_eq!(status["kind"], "delegate");
+        let summary = status["summary"].as_str().unwrap_or_default();
         assert!(
-            events.iter().any(|event| event["status"] == "failed"),
-            "provider-missing background task must record failed: {events:?}"
+            summary.contains("failed"),
+            "provider-missing background task must record failed: {status}"
         );
+    }
+
+    /// P1-2 回归：后台委托必须与同步路径同用「收敛后的档位」——父档
+    /// command_execution + 请求 read_only 时，后台子代理的生效档位是
+    /// read_only（更严请求生效，schema 契约 "can only be stricter"）。
+    /// 旧实现后台路重新拾取父档，绕过收敛结果。
+    #[test]
+    fn background_delegate_applies_requested_stricter_tier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::plugins::{PluginRegistry, PluginRegistryError};
+        use crate::{
+            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
+            ProviderId,
+        };
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        struct ScriptedProvider(StdMutex<std::collections::VecDeque<ModelResponse>>);
+        impl NativePlugin for ScriptedProvider {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "provider.tier_probe",
+                    permissions: &[],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Provider(self)
+            }
+        }
+        impl Provider for ScriptedProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::OpenAiChat
+            }
+            fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pop_front()
+                    .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+            }
+            fn metadata(&self, _: &str) -> ModelMetadata {
+                ModelMetadata::default()
+            }
+        }
+
+        struct TierProbeTool(StdArc<StdMutex<Option<PermissionTier>>>);
+        impl NativePlugin for TierProbeTool {
+            fn descriptor(&self) -> PluginDescriptor {
+                PluginDescriptor {
+                    id: "tier_probe",
+                    permissions: &[PluginPermission::ReadWorkspace],
+                }
+            }
+            fn capability(&self) -> PluginCapability<'_> {
+                PluginCapability::Tool(self)
+            }
+        }
+        impl Tool for TierProbeTool {
+            fn name(&self) -> &'static str {
+                "tier_probe"
+            }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: self.name().to_owned(),
+                    description: "Record the effective tier.".to_owned(),
+                    input_schema: json!({"type": "object", "properties": {}}),
+                }
+            }
+            fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context.tier());
+                Ok(json!({"ok": true}))
+            }
+        }
+
+        let observed: StdArc<StdMutex<Option<PermissionTier>>> = StdArc::new(StdMutex::new(None));
+        let provider = ScriptedProvider(StdMutex::new(
+            [
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![crate::ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "tier_probe".to_owned(),
+                        arguments: json!({}),
+                        provider_metadata: None,
+                    }],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ]
+            .into(),
+        ));
+        let mut registry = PluginRegistry::default();
+        registry
+            .register(provider)
+            .unwrap_or_else(|error: PluginRegistryError| unreachable!("{error}"));
+        registry
+            .register(TierProbeTool(StdArc::clone(&observed)))
+            .unwrap_or_else(|error: PluginRegistryError| unreachable!("{error}"));
+        let registry = StdArc::new(registry);
+        let runner = StdArc::new(SubagentRunner::new(std::env::temp_dir()));
+        runner.attach(StdArc::clone(&registry));
+
+        let tool = DelegateTool::new(runner, "provider.tier_probe", "model");
+        let (parent, table) = context_with_task_table(PermissionTier::CommandExecution);
+        let value = tool
+            .execute(
+                &json!({"prompt": "report tier", "tier": "read_only", "background": true}),
+                &parent,
+            )
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        assert_eq!(value["status"], "started");
+        let task_id = value["task_id"].as_u64().expect("task id");
+        wait_delegate_done(&table, task_id);
+        let seen = *observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            seen,
+            Some(PermissionTier::ReadOnly),
+            "background child must run under the converged stricter tier, got {seen:?}"
+        );
+        Ok(())
     }
 
     /// P0-1 回归（tasks 1.5 后台半边）：父拦截器 Deny web_search + research
@@ -1150,7 +1334,6 @@ mod tests {
         };
         use std::sync::Arc as StdArc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
 
         struct DenyWebSearch;
         impl NativePlugin for DenyWebSearch {
@@ -1262,13 +1445,12 @@ mod tests {
         let registry = StdArc::new(registry);
         assert!(runner.attach(StdArc::clone(&registry)));
 
-        let (sender, _receiver) = std::sync::mpsc::channel();
         let tool = DelegateTool::new(
             StdArc::clone(&runner),
             "provider.deny_web_search_test",
             "model",
-        )
-        .with_background_sender(sender);
+        );
+        let table = crate::tools::BackgroundTaskTable::default();
 
         let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let interceptor: StdArc<dyn crate::approval::ApprovalInterceptor> =
@@ -1276,6 +1458,7 @@ mod tests {
         let context = match ToolContext::build(std::env::temp_dir(), authorizer)
             .with_approval_opt(Some(interceptor))
             .with_approval_gateway_opt(None)
+            .with_background_tasks(table.clone())
             .finish()
         {
             Ok(context) => context,
@@ -1293,14 +1476,9 @@ mod tests {
         };
         assert_eq!(started["status"], "started");
 
-        // 轮询等后台线程落地（完成事件槽）。
-        for _ in 0..100 {
-            let events = tool.take_completed_events();
-            if !events.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // 轮询等后台线程落地（统一表终态）。
+        let task_id = started["task_id"].as_u64().expect("task id");
+        wait_delegate_done(&table, task_id);
         assert_eq!(
             search_calls.load(Ordering::SeqCst),
             0,
@@ -1422,8 +1600,10 @@ mod tests {
 
         let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let workspace = std::env::temp_dir();
+        let table = crate::tools::BackgroundTaskTable::default();
         let context = match ToolContext::build(&workspace, authorizer)
             .with_sandbox_opt(Some(sandbox))
+            .with_background_tasks(table.clone())
             .finish()
         {
             Ok(context) => context,
@@ -1436,19 +1616,13 @@ mod tests {
         let started = delegate.execute(&json!({"prompt": "probe", "background": true}), &context);
         assert!(started.is_ok());
 
-        for _ in 0..100 {
-            let events = match registry
-                .tool("delegate")
-                .and_then(|tool| tool.as_delegate_tool())
-            {
-                Some(tool) => tool.take_completed_events(),
-                None => Vec::new(),
-            };
-            if events.iter().any(|event| event["status"] == "completed") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // 轮询等后台线程落地（统一表终态）。
+        let task_id = started
+            .as_ref()
+            .ok()
+            .and_then(|value| value["task_id"].as_u64())
+            .expect("task id");
+        wait_delegate_done(&table, task_id);
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             sandbox_calls.load(Ordering::SeqCst),
@@ -2520,4 +2694,171 @@ mod tests {
                     && message.content.contains("\"profile\":\"implement\""))
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 后台继承面全量回归（P2-2）
+// ---------------------------------------------------------------------------
+
+/// P2-2 回归：后台委托继承链全量——压缩阈值、经济闸门参数、后台任务表
+/// 随 InheritedSeams 重建落地。旧实现线程内裸 context 只带 7 项，孙代理
+/// 压缩口径回落默认值、bash 超时不能转后台。
+#[test]
+fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plugins::{PluginRegistry, PluginRegistryError};
+    use crate::tools::ApplicationAuthorizer;
+    use crate::{
+        ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
+        ProviderId,
+    };
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    struct ScriptedProvider(StdMutex<std::collections::VecDeque<ModelResponse>>);
+    impl NativePlugin for ScriptedProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.seam_probe",
+                permissions: &[],
+            }
+        }
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+    impl Provider for ScriptedProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAiChat
+        }
+        fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            ModelMetadata::default()
+        }
+    }
+
+    #[derive(Default)]
+    struct SeamSnapshot {
+        context_token_limit: StdMutex<Option<u32>>,
+        has_background_tasks: StdMutex<bool>,
+    }
+    struct SeamProbeTool(StdArc<SeamSnapshot>);
+    impl NativePlugin for SeamProbeTool {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "seam_probe",
+                permissions: &[PluginPermission::ReadWorkspace],
+            }
+        }
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Tool(self)
+        }
+    }
+    impl Tool for SeamProbeTool {
+        fn name(&self) -> &'static str {
+            "seam_probe"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: self.name().to_owned(),
+                description: "Record inherited seams.".to_owned(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            }
+        }
+        fn execute(&self, _: &Value, context: &ToolContext) -> Result<Value, ToolError> {
+            *self
+                .0
+                .context_token_limit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = context.context_token_limit();
+            *self
+                .0
+                .has_background_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                context.background_tasks().is_some();
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    let snapshot = StdArc::new(SeamSnapshot::default());
+    let provider = ScriptedProvider(StdMutex::new(
+        [
+            ModelResponse {
+                text: String::new(),
+                tool_calls: vec![crate::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "seam_probe".to_owned(),
+                    arguments: json!({}),
+                    provider_metadata: None,
+                }],
+                usage: None,
+            },
+            ModelResponse {
+                text: "done".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+        ]
+        .into(),
+    ));
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(provider)
+        .unwrap_or_else(|error: PluginRegistryError| unreachable!("{error}"));
+    registry
+        .register(SeamProbeTool(StdArc::clone(&snapshot)))
+        .unwrap_or_else(|error: PluginRegistryError| unreachable!("{error}"));
+    let registry = StdArc::new(registry);
+    let runner = StdArc::new(SubagentRunner::new(std::env::temp_dir()));
+    runner.attach(StdArc::clone(&registry));
+
+    // 父上下文带非默认继承面：压缩阈值 + 经济闸门参数 + 后台任务表。
+    let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let table = crate::tools::BackgroundTaskTable::default();
+    let parent = ToolContext::build(std::env::temp_dir(), authorizer)
+        .with_context_token_limit(Some(4_321))
+        .with_fold_gate_config_param(crate::compression::FoldGateConfig {
+            effective_window_ratio: 0.42,
+            min_fold_tokens: 777,
+            protect_recent_turns: 5,
+        })
+        .with_background_tasks(table)
+        .finish()
+        .unwrap_or_else(|error| unreachable!("{error}"));
+
+    let tool = DelegateTool::new(runner, "provider.seam_probe", "model");
+    let value = tool
+        .execute(&json!({"prompt": "probe", "background": true}), &parent)
+        .unwrap_or_else(|error| unreachable!("{error}"));
+    assert_eq!(value["status"], "started");
+    let task_id = value["task_id"]
+        .as_u64()
+        .ok_or_else(|| unreachable!("task id present"))?;
+    let table = parent
+        .background_tasks()
+        .cloned()
+        .ok_or_else(|| unreachable!("task table present"))?;
+    wait_delegate_done(&table, task_id);
+
+    assert_eq!(
+        *snapshot
+            .context_token_limit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        Some(4_321),
+        "background child must inherit the compression threshold"
+    );
+    assert!(
+        *snapshot
+            .has_background_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        "background child must inherit the background task table"
+    );
+    Ok(())
 }

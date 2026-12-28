@@ -39,7 +39,8 @@ struct PolicyFile {
 }
 
 impl ReadPolicy {
-    /// 构造期装载一次：ToolContext 每回合新建，装载即最新（design D6 的
+    /// 构造期装载一次：ToolContext 实际随每次工具调用重建（tools.rs 字段
+    /// 注释同口径），装载即最新（design D6 的
     /// mtime 热生效由此天然成立；运行期无跨回合缓存）。
     /// 磁盘读失败（非不存在）= Poisoned 全拒，不 panic。
     pub(crate) fn load(workspace: &Dir) -> Self {
@@ -130,29 +131,13 @@ impl ReadPolicy {
         if crate::tools::file::is_credential_like_path(path) {
             return DenyDecision::Denied;
         }
-        // 归一化后再判保留区（review P0-1）：`./.dilu/x`、`a/../.dilu/x` 的
-        // 原始首段不是 `.dilu`，不过滤 CurDir、不解析 ParentDir 就判首段
-        // 会被绕过；cap-std 打开时这些形态在 workspace 内照常落到保留区。
-        let mut segments: Vec<Option<&str>> = Vec::new();
-        for component in path.components() {
-            match component {
-                std::path::Component::Normal(part) => {
-                    if segments.is_empty() && part.eq_ignore_ascii_case(".dilu") {
-                        return DenyDecision::Denied;
-                    }
-                    segments.push(part.to_str());
-                }
-                // CurDir（"./"）在凭据清单口径同样容忍，这里对齐。
-                std::path::Component::CurDir => {}
-                // `..` 弹上一段；弹空后仍拒弹（`..` 不出 workspace 由 Io 层
-                // 拦截，这里只需保证归一后的首段判定不被 ParentDir 骗过）。
-                std::path::Component::ParentDir => {
-                    segments.pop();
-                }
-                _ => {
-                    segments.push(None);
-                }
-            }
+        // 归一化后再判保留区（review P0-1，单源 normalized_path_segments）：
+        // `./.dilu/x`、`a/../.dilu/x` 的原始首段不是 `.dilu`，不过滤 CurDir、
+        // 不解析 ParentDir 就判首段会被绕过；cap-std 打开时这些形态在
+        // workspace 内照常落到保留区。
+        let segments = normalized_path_segments(path);
+        if first_segment_is_dilu(&segments) {
+            return DenyDecision::Denied;
         }
         for pattern in &self.additional_denied {
             let pattern_segments: Vec<&str> = pattern.split('/').collect();
@@ -164,13 +149,43 @@ impl ReadPolicy {
     }
 }
 
+/// 路径段归一化（保留区判定的单源纯函数，file.rs 守卫与 ReadPolicy 共用）：
+/// 过滤 CurDir（`./` 合法且落点不变）；`..` 弹上一段（弹空后仍拒弹，`..`
+/// 出 workspace 由 Io 层拦截，这里只需保证归一后首段判定不被骗过）；
+/// RootDir/Prefix 记 None（非工作区相对形态，非 UTF-8 段同为 None）。
+/// 只做纯形态归一，不触文件系统。
+pub(crate) fn normalized_path_segments(path: &Path) -> Vec<Option<&str>> {
+    let mut segments: Vec<Option<&str>> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => segments.push(part.to_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                segments.pop();
+            }
+            _ => segments.push(None),
+        }
+    }
+    segments
+}
+
+/// 归一化后首段是否 `.dilu`（大小写不敏感，OsStr 字节比对口径与文件系统
+/// 一致）；入参取 `normalized_path_segments` 的产物。
+pub(crate) fn first_segment_is_dilu(segments: &[Option<&str>]) -> bool {
+    segments
+        .first()
+        .is_some_and(|segment| segment.is_some_and(|part| part.eq_ignore_ascii_case(".dilu")))
+}
+
 /// 策略文件损坏时的统一拒读文案（fail closed）：read/edit/search 三处共用。
 pub(crate) const POISONED_POLICY_MESSAGE: &str =
     "read policy is corrupted; fix or remove .dilu/read-policy.json";
 
-/// 通用读路径的读禁区统一判定：命中禁区发策略拒事件并返回类型化错误，
+/// 通用读路径的读禁区统一判定：命中禁区按拒因落账并返回类型化错误，
 /// 策略损坏返回统一文案。read_file / edit_file 的读半段共用同一执行链路，
-/// 防止两份复制在新增分支时漂移。
+/// 防止两份复制在新增分支时漂移。拒因判定与 is_denied 的清单顺序同构
+/// （凭据形态先查），凭据命中以 credential_policy 口径落账（P2：旧实现
+/// 把补记分支留在调用方 enforce 之后，形成永不可达的死分支）。
 pub(crate) fn enforce_read_policy(
     context: &crate::tools::ToolContext,
     action: &crate::tools::ToolAction,
@@ -182,7 +197,11 @@ pub(crate) fn enforce_read_policy(
     {
         DenyDecision::Allowed => {}
         DenyDecision::Denied => {
-            context.emit_read_policy_denial(action);
+            if crate::tools::file::is_credential_like_path(path) {
+                context.emit_credential_denial(action);
+            } else {
+                context.emit_read_policy_denial(action);
+            }
             return Err(
                 crate::tools::ToolError::new(crate::tools::ToolErrorKind::InvalidInput)
                     .with_message(format!("path is denied by read policy: {}", path.display())),

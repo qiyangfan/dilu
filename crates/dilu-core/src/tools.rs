@@ -1,5 +1,6 @@
 mod context;
 pub(crate) mod file;
+pub(crate) mod path;
 mod permissions;
 mod process;
 pub(crate) mod read_policy;
@@ -68,7 +69,8 @@ pub enum ToolAction {
         query: String,
     },
     ReadBackgroundTasks,
-    /// 委托子代理：prompt + 请求档位（只能比父会话严）+ 是否后台。
+    /// 委托子代理：prompt + 生效档位（父档与请求档取严后的收敛结果，审计
+    /// 与同步/后台两路执行同口径；请求档偏差由 clamped 注记落账）+ 是否后台。
     /// profile：可选内置角色 id（built-in-subagent-roles）；审计透传角色标识。
     Delegate {
         prompt: String,
@@ -80,6 +82,9 @@ pub enum ToolAction {
     /// 插件热启停（plugin_manager，ADR-0016 决策 3/7）：改模型可见工具面，
     /// 按执行类审批——只读/写档不得变更能力面（权限只减不增）。
     ManagePlugins,
+    /// code_mode 沙箱入口（P2-5）：JS 可批量驱动工具面，入口本身按执行类
+    /// 审批+审计；内层逐调用授权保留（各工具内部授权仍是唯一效果判定面）。
+    RunCodeMode,
     /// MCP 服务器工具调用（mcp.<server>.<tool>）；按执行类审批（mcp-client D0）。
     McpCall {
         server: String,
@@ -106,17 +111,49 @@ pub trait ToolAuthorizer: Send + Sync {
     }
 }
 
+/// 沙箱启动错误三分类（收敛K）：跨缝保留 fail-closed 判定所需语义，不再
+/// 退化为字符串——Unsupported 应触发平台降级警告，与装配/启动失败分流。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SandboxSpawnError {
+    /// 平台/工具不支持（如无 sandbox-exec）。
+    Unsupported(String),
+    /// 装配失败（namespace / Landlock / 策略装配）：目标未执行。
+    Setup(String),
+    /// 进程启动失败（exec / 权限）：目标未执行。
+    Exec(String),
+}
+
+impl fmt::Display for SandboxSpawnError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SandboxSpawnError::Unsupported(why) => {
+                write!(formatter, "sandbox unsupported on this platform: {why}")
+            }
+            SandboxSpawnError::Setup(why) => write!(
+                formatter,
+                "sandbox setup failed (target not executed): {why}"
+            ),
+            SandboxSpawnError::Exec(why) => {
+                write!(formatter, "sandboxed command failed to start: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SandboxSpawnError {}
+
 /// 沙箱启动缝（ADR-0005 / os-sandbox）：把平台沙箱启动器接进 bash 执行路径。
-/// 返回 Ok(()) 表示子进程已经按沙箱策略启动；Err 文案必须含原因（fail closed）。
+/// 返回 Ok 表示子进程已经按沙箱策略启动；Err 带三分类原因（fail closed）。
+/// args/environment 用 OsString 保真（收敛K），非 UTF-8 不再被上游改写。
 pub trait SandboxSpawn: Send + Sync {
     /// 以给定 argv/cwd/环境启动沙箱子进程，返回已 spawn 的子进程。
     fn spawn_sandboxed(
         &self,
         program: &std::path::Path,
-        args: &[String],
+        args: &[std::ffi::OsString],
         cwd: &std::path::Path,
-        environment: &[(String, String)],
-    ) -> Result<std::process::Child, String>;
+        environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<std::process::Child, SandboxSpawnError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,6 +251,9 @@ pub struct ToolContext {
     approval_gateway: Option<Arc<dyn ApprovalGateway>>,
     /// 读禁区策略（read-zones）：构造期无条件装载（缺省 = 凭据 ∪ .dilu/**）。
     /// 非 Option：安全默认不依赖接线，任何构造路径行为一致（fail closed）。
+    /// 装载时机实测为**每工具调用一次**（AgentLoop.execute_tool 每次重建
+    /// ToolContext；read_policy.rs:41 注释口径「每回合」与实现不符——
+    /// 安全方向无害，IO 放大记为已知边界，收敛空间见评审 P3-15）。
     read_policy: crate::tools::read_policy::ReadPolicy,
     /// 父任务预算（built-in-subagent-roles 1.4）：子代理从这 fork 子预算。
     /// Option：缝关闭 = 子代理自建受限预算（行为可预期，不依赖接线）。
@@ -337,6 +377,16 @@ impl ToolContext {
     /// 当前授权档位（委托档位继承的基准）。
     pub fn tier(&self) -> PermissionTier {
         self.authorizer.tier()
+    }
+
+    /// 经济闸门参数读取（P2-1 继承面捕获用）。
+    pub fn fold_gate_config(&self) -> &crate::compression::FoldGateConfig {
+        &self.fold_gate_config
+    }
+
+    /// 守护层参数读取（P2-1 继承面捕获用）。
+    pub fn guard_tier_config(&self) -> &crate::compression::GuardTierConfig {
+        &self.guard_tier_config
     }
 
     /// 当前委托深度（父会话 0）。
@@ -485,13 +535,14 @@ impl ToolContext {
         action: &ToolAction,
         operation: impl FnOnce() -> Result<T, ToolError>,
     ) -> Result<T, ToolError> {
-        self.emit_decision(action);
-        authorize(self.authorizer.as_ref(), action)?;
+        // 授权单次判定（P2 收敛）：决策同时供审计与闸门，不再三连调用
+        // authorizer（隐含「authorize 必须纯函数」的未声明契约随之解除）。
+        let decision = self.authorizer.authorize(action);
+        self.emit_decision_with(action, decision);
+        authorize_decision(decision)?;
         self.enforce_approval(action)?;
-        with_authorization(self.authorizer.as_ref(), action, || {
-            self.capture_file_touch_prior(action);
-            operation()
-        })
+        self.capture_file_touch_prior(action);
+        operation()
     }
 
     fn capture_file_touch_prior(&self, action: &ToolAction) {
@@ -527,26 +578,10 @@ impl ToolContext {
         *pending = Some(touch);
     }
 
-    /// 把输入路径折算成「工作区内绝对路径 + 是否已存在」：目标已存在直接
-    /// canonicalize；NotFound 时用父目录解析 + 文件名拼装（新建文件场景）；
-    /// 父目录也解析不了或其他错误退回原路径并按已存在处理（后续读取自然
-    /// 失败）。拿不到文件名的路径（根/尾段 `..`）返回 None 放弃捕获。
+    /// 把输入路径折算成「工作区内绝对路径 + 是否已存在」：解析规则集中在
+    /// tools::path::resolve_touch_target（收敛C 单一入口），方法保留为委托。
     fn resolve_touch_target(&self, path: &Path) -> Option<(PathBuf, bool)> {
-        match self.workspace.canonicalize(path) {
-            Ok(resolved) => Some((resolved, true)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let file_name = path.file_name()?;
-                let parent = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty());
-                let parent = parent.unwrap_or_else(|| Path::new("."));
-                match self.workspace.canonicalize(parent) {
-                    Ok(parent) => Some((parent.join(file_name), false)),
-                    Err(_) => Some((path.to_path_buf(), true)),
-                }
-            }
-            Err(_) => Some((path.to_path_buf(), true)),
-        }
+        crate::tools::path::resolve_touch_target(&self.workspace, path)
     }
 
     /// 已存在目标的改动前快照：返回 (快照字节, 是否超限)。只对策略放行的
@@ -589,10 +624,11 @@ impl ToolContext {
             .take()
     }
 
-    /// 只读授权：状态查询类动作走这里。
+    /// 只读授权：状态查询类动作走这里（单次判定，同 run_authorized）。
     pub fn read_authorized(&self, action: &ToolAction) -> Result<(), ToolError> {
-        self.emit_decision(action);
-        authorize(self.authorizer.as_ref(), action)?;
+        let decision = self.authorizer.authorize(action);
+        self.emit_decision_with(action, decision);
+        authorize_decision(decision)?;
         self.enforce_approval(action)
     }
 
@@ -631,12 +667,13 @@ impl ToolContext {
     }
 
     /// 审计决策事件（audit-event-stream）：记决策而非调用——只落动作类型 +
-    /// 目标摘要 + 决策 + 来源，不含命令原文与凭据。
-    fn emit_decision(&self, action: &ToolAction) {
+    /// 目标摘要 + 决策 + 来源，不含命令原文与凭据。决策由 run_authorized /
+    /// read_authorized 单次判定后传入，不再二次调用 authorizer。
+    fn emit_decision_with(&self, action: &ToolAction, decision: AuthorizationDecision) {
         let Some(bus) = self.event_bus.as_ref() else {
             return;
         };
-        let decision = match self.authorizer.authorize(action) {
+        let decision = match decision {
             AuthorizationDecision::Allowed => "allowed",
             AuthorizationDecision::Denied => "denied",
             AuthorizationDecision::Indeterminate => "indeterminate",
@@ -712,8 +749,10 @@ pub trait Tool: NativePlugin + Send + Sync {
     }
 }
 
-fn authorize(authorizer: &dyn ToolAuthorizer, action: &ToolAction) -> Result<(), ToolError> {
-    match authorizer.authorize(action) {
+/// 决策到结果的唯一映射（P2 单次判定的共用尾部）：Allowed 放行，
+/// Denied/Indeterminate 类型化拒绝。
+fn authorize_decision(decision: AuthorizationDecision) -> Result<(), ToolError> {
+    match decision {
         AuthorizationDecision::Allowed => Ok(()),
         AuthorizationDecision::Denied => Err(ToolError::new(ToolErrorKind::AuthorizationDenied)),
         AuthorizationDecision::Indeterminate => {
@@ -749,6 +788,7 @@ pub(crate) fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<
             ("web_search", Some(crate::events::digest_prefix(query)))
         }
         ToolAction::ReadBackgroundTasks => ("read_background_tasks", None),
+        ToolAction::RunCodeMode => ("code_mode", None),
         ToolAction::Delegate { prompt, .. } => {
             ("delegate", Some(crate::events::digest_prefix(prompt)))
         }
@@ -771,15 +811,6 @@ pub(crate) fn audit_action_fields(action: &ToolAction) -> (&'static str, Option<
             )
         }
     }
-}
-
-fn with_authorization<T>(
-    authorizer: &dyn ToolAuthorizer,
-    action: &ToolAction,
-    operation: impl FnOnce() -> Result<T, ToolError>,
-) -> Result<T, ToolError> {
-    authorize(authorizer, action)?;
-    operation()
 }
 
 impl ToolContextBuilder {
@@ -902,14 +933,13 @@ impl ToolContextBuilder {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used))] // 测试代码 crate 内放行（项目规范）
 mod tests {
-    use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::Mutex;
 
     use super::{
         AuthorizationDecision, ToolAction, ToolAuthorizer, ToolContext, ToolError, ToolErrorKind,
-        with_authorization,
+        authorize_decision,
     };
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -1156,19 +1186,11 @@ mod tests {
         ));
     }
 
+    /// 决策→结果映射（P2 单次判定收敛后 authorize_decision 是唯一尾部）：
+    /// Denied/Indeterminate 类型化拒绝，Allowed 放行。
     #[test]
-    fn denied_authorization_does_not_run_the_action() {
-        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Denied));
-        let action = ToolAction::SearchFiles {
-            query: "needle".to_owned(),
-        };
-        let executed = Cell::new(false);
-
-        let result = with_authorization(authorizer.as_ref(), &action, || {
-            executed.set(true);
-            Ok(())
-        });
-
+    fn denied_decision_is_typed_rejection() {
+        let result = authorize_decision(AuthorizationDecision::Denied);
         assert!(matches!(
             result,
             Err(ToolError {
@@ -1176,22 +1198,11 @@ mod tests {
                 detail: None,
             })
         ));
-        assert!(!executed.get());
     }
 
     #[test]
-    fn indeterminate_authorization_does_not_run_the_action() {
-        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Indeterminate));
-        let action = ToolAction::SearchFiles {
-            query: "needle".to_owned(),
-        };
-        let executed = Cell::new(false);
-
-        let result = with_authorization(authorizer.as_ref(), &action, || {
-            executed.set(true);
-            Ok(())
-        });
-
+    fn indeterminate_decision_is_typed_rejection() {
+        let result = authorize_decision(AuthorizationDecision::Indeterminate);
         assert!(matches!(
             result,
             Err(ToolError {
@@ -1199,18 +1210,42 @@ mod tests {
                 detail: None,
             })
         ));
-        assert!(!executed.get());
     }
 
     #[test]
-    fn authorized_action_runs_and_returns_its_result() {
-        let authorizer = Arc::new(FixedAuthorizer(AuthorizationDecision::Allowed));
+    fn allowed_decision_is_pass_through() {
+        assert_eq!(authorize_decision(AuthorizationDecision::Allowed), Ok(()));
+    }
+
+    /// 授权单次判定（P2 收敛回归）：一次 run_authorized 全程只调一次
+    /// authorizer——旧实现 emit_decision/闸门/with_authorization 三连调用。
+    #[test]
+    fn run_authorized_invokes_authorizer_exactly_once() {
+        static NEXT_WS: AtomicU64 = AtomicU64::new(0);
+        let ws = std::env::temp_dir().join(format!(
+            "dilu-single-auth-{}-{}",
+            std::process::id(),
+            NEXT_WS.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        std::fs::create_dir(&ws).unwrap();
+
+        struct Counting(Arc<AtomicU64>);
+        impl ToolAuthorizer for Counting {
+            fn authorize(&self, _: &ToolAction) -> AuthorizationDecision {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+                AuthorizationDecision::Allowed
+            }
+        }
+        let calls = Arc::new(AtomicU64::new(0));
+        let context = ToolContext::build(ws.clone(), Arc::new(Counting(calls.clone())))
+            .finish()
+            .unwrap();
         let action = ToolAction::SearchFiles {
             query: "needle".to_owned(),
         };
-
-        let result = with_authorization(authorizer.as_ref(), &action, || Ok(7));
-
+        let result = context.run_authorized(&action, || Ok::<u8, ToolError>(7));
         assert_eq!(result, Ok(7));
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1, "exactly once");
+        std::fs::remove_dir_all(&ws).ok();
     }
 }

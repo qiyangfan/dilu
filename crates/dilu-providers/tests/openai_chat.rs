@@ -44,7 +44,8 @@ fn chat_completions_preserves_text_tool_calls_and_usage() -> Result<(), Box<dyn 
         response.usage,
         Some(TokenUsage {
             input_tokens: 11,
-            output_tokens: 7
+            output_tokens: 7,
+            ..Default::default()
         })
     );
 
@@ -58,6 +59,28 @@ fn chat_completions_preserves_text_tool_calls_and_usage() -> Result<(), Box<dyn 
     let body: Value = serde_json::from_str(body)?;
     assert_eq!(body["tools"][0]["function"]["name"], "read_file");
     assert_eq!(body["max_completion_tokens"], 512);
+    Ok(())
+}
+
+/// ADR-0004 计量归一化：chat-completions 的 prompt_tokens 已含缓存命中，
+/// input_tokens 保持全量口径，缓存读作为分解维度单独透出。
+#[test]
+fn chat_usage_normalizes_cached_tokens_dimension() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":50,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":32}}}"#,
+    )?;
+    let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+    let response = provider.complete(&request())?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 50,
+            output_tokens: 7,
+            cache_read_tokens: Some(32),
+            cache_creation_tokens: None,
+        })
+    );
     Ok(())
 }
 
@@ -83,5 +106,87 @@ fn local_unavailable_endpoint_returns_transport_error_without_fallback()
         result,
         Err(error) if error.kind == dilu_core::ProviderErrorKind::Transport
     ));
+    Ok(())
+}
+/// COMPAT 档位（P2）：OpenAiCompatibleProvider 面向本地/第三方网关，
+/// max-token 字段走旧口径 "max_tokens"（vLLM/ollama 等不认新口径字段），
+/// usage 缓存拆分兜底同样开启。
+#[test]
+fn local_compatible_endpoint_uses_legacy_max_tokens_field() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (endpoint, worker) =
+        support::serve_once("200 OK", r#"{"choices":[{"message":{"content":"local"}}]}"#)?;
+    let provider = OpenAiCompatibleProvider::new(&endpoint, None)?;
+    provider.complete(&request())?;
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value =
+        serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    assert_eq!(body["max_tokens"], 512, "legacy field expected: {body}");
+    assert!(
+        body.get("max_completion_tokens").is_none(),
+        "new-field name must not be sent to compatible endpoints"
+    );
+    Ok(())
+}
+
+/// 边界归一化契约（P2）：Tool 消息缺 tool_call_id 属会话记录损坏，本地
+/// InvalidResponse 快速失败，不静默透传给服务端（与另三家同口径）。
+#[test]
+fn chat_tool_message_without_call_id_fails_locally() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) =
+        support::serve_once("200 OK", r#"{"choices":[{"message":{"content":"done"}}]}"#)?;
+    let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: vec![Message {
+            role: Role::Tool,
+            content: "orphan result".to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let error = match provider.complete(&request) {
+        Err(error) => error,
+        Ok(_) => return Err("missing tool_call_id must fail locally".into()),
+    };
+    assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    Ok(())
+}
+
+/// 边界归一化契约（P2）：空且无工具调用的 assistant 不进请求体。
+#[test]
+fn chat_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) =
+        support::serve_once("200 OK", r#"{"choices":[{"message":{"content":"done"}}]}"#)?;
+    let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: vec![
+            Message {
+                role: Role::User,
+                content: "first".to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+        ],
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw_request = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value =
+        serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    let messages = body["messages"].as_array().ok_or("messages array")?;
+    assert_eq!(messages.len(), 1, "empty assistant must be skipped: {body}");
     Ok(())
 }

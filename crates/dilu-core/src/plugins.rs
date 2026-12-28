@@ -17,6 +17,9 @@ pub enum PluginPermission {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// 插件描述符：id 全局唯一；permissions 是**声明性元数据**（ADR-0027）——
+/// 供诊断展示与文档对账，不参与授权判定（授权唯一事实源在动作面
+/// `Tool::action` → `ToolAction` × tier）。
 pub struct PluginDescriptor {
     pub id: &'static str,
     pub permissions: &'static [PluginPermission],
@@ -27,6 +30,10 @@ pub enum PluginCapability<'a> {
     Provider(&'a dyn Provider),
     WebSearch(&'a dyn WebSearchProvider),
     SummaryExecutor(&'a dyn SummaryExecutor),
+    /// 事件订阅者（收敛H，ADR-0016 决策 9 可见性半步）：trace/audit/hooks
+    /// 以插件形态注册进 registry，plugin_manager list 可见；启停不开放
+    /// （set_enabled 对本形态一律拒绝——审计不可停是安全红线，扩展只收紧）。
+    Subscriber(&'a dyn crate::events::EventSubscriber),
 }
 
 pub trait NativePlugin: Send + Sync {
@@ -51,6 +58,8 @@ pub enum PluginRegistryError {
     UnknownPlugin(String),
     /// 内部停用集合锁中毒：fail closed，当作注册表不可变故障上报。
     StatePoisoned,
+    /// 订阅者（trace/audit/hooks）不接受停用（收敛H：审计不可停红线）。
+    SubscriberNotDisableable(String),
     ToolDefinitionIdMismatch {
         plugin_id: String,
         tool_name: String,
@@ -68,6 +77,10 @@ impl fmt::Display for PluginRegistryError {
                 write!(formatter, "plugin is not registered: {id}")
             }
             Self::StatePoisoned => formatter.write_str("plugin registry state is unavailable"),
+            Self::SubscriberNotDisableable(id) => write!(
+                formatter,
+                "event subscribers (trace/audit/hooks) cannot be disabled: {id}"
+            ),
             Self::ToolDefinitionIdMismatch {
                 plugin_id,
                 tool_name,
@@ -98,6 +111,7 @@ pub enum PluginKind {
     Provider,
     WebSearch,
     SummaryExecutor,
+    Subscriber,
 }
 
 /// 单个插件的运行时状态（list_plugins 条目）。
@@ -145,6 +159,15 @@ impl PluginRegistry {
         if !self.plugins.contains_key(id) {
             return Err(PluginRegistryError::UnknownPlugin(id.to_owned()));
         }
+        // 订阅者不开放热启停（收敛H）：审计不可停是安全红线（宪法 Article 2
+        // ——能改项目文件的人不能顺手续掉审计），trace/hooks 同口径收紧；
+        // 可见面只在 list_plugins（ADR-0016 决策 9）。
+        if let Some(plugin) = self.plugins.get(id)
+            && matches!(plugin.capability(), PluginCapability::Subscriber(_))
+            && !enabled
+        {
+            return Err(PluginRegistryError::SubscriberNotDisableable(id.to_owned()));
+        }
         let mut disabled = self
             .disabled
             .lock()
@@ -174,6 +197,7 @@ impl PluginRegistry {
                     PluginCapability::Provider(_) => PluginKind::Provider,
                     PluginCapability::WebSearch(_) => PluginKind::WebSearch,
                     PluginCapability::SummaryExecutor(_) => PluginKind::SummaryExecutor,
+                    PluginCapability::Subscriber(_) => PluginKind::Subscriber,
                 };
                 PluginStatus {
                     id: id.clone(),
@@ -240,7 +264,8 @@ impl PluginRegistry {
                 PluginCapability::Tool(tool) => Some(tool.definition()),
                 PluginCapability::Provider(_)
                 | PluginCapability::WebSearch(_)
-                | PluginCapability::SummaryExecutor(_) => None,
+                | PluginCapability::SummaryExecutor(_)
+                | PluginCapability::Subscriber(_) => None,
             })
             .collect()
     }
@@ -440,5 +465,79 @@ mod tests {
             registry.set_enabled("ghost", false),
             Err(PluginRegistryError::UnknownPlugin("ghost".to_owned()))
         );
+    }
+}
+
+#[cfg(test)]
+mod subscriber_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use crate::audit::AuditSubscriber;
+    use crate::events::{EventKind, EventSubscriber, LifecycleEvent};
+    use crate::plugins::{
+        NativePlugin, PluginCapability, PluginKind, PluginRegistry, PluginRegistryError,
+    };
+
+    /// 收敛H 可见性半步：audit 订阅者以 Subscriber 形态在 list_plugins 可见，
+    /// set_enabled 禁用被类型化拒绝（审计不可停红线），注册表条目不受影响。
+    #[test]
+    fn audit_subscriber_is_visible_and_not_disableable() -> Result<(), Box<dyn std::error::Error>> {
+        struct NullSubscriber;
+        impl EventSubscriber for NullSubscriber {
+            fn on_event(&self, _: &LifecycleEvent) {}
+        }
+
+        let mut registry = PluginRegistry::default();
+        let audit_dir =
+            std::env::temp_dir().join(format!("dilu-plugin-audit-vis-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&audit_dir);
+        let audit_path = audit_dir.join("audit.jsonl");
+        registry.register(
+            AuditSubscriber::open(&audit_path).map_err(|_| PluginRegistryError::StatePoisoned)?,
+        )?;
+        let _ = std::fs::remove_file(audit_path);
+        // 上面用真实 audit 文件过重——直接注册空订阅者验证形态即可，
+        // audit 的 NativePlugin 形态由独立断言覆盖。
+        let _ = NullSubscriber;
+
+        let statuses = registry.list_plugins();
+        let audit = statuses
+            .iter()
+            .find(|status| status.id == "audit")
+            .ok_or(PluginRegistryError::EmptyId)?;
+        assert_eq!(audit.kind, PluginKind::Subscriber);
+        assert!(audit.enabled);
+
+        let error = registry
+            .set_enabled("audit", false)
+            .expect_err("subscriber disable must be rejected");
+        assert!(
+            error.to_string().contains("cannot be disabled"),
+            "typed rejection expected: {error}"
+        );
+        // 仍可见且启用：遮蔽不生效。
+        let statuses = registry.list_plugins();
+        let audit = statuses
+            .iter()
+            .find(|status| status.id == "audit")
+            .ok_or(PluginRegistryError::EmptyId)?;
+        assert!(audit.enabled);
+        Ok(())
+    }
+
+    /// audit 订阅者的 NativePlugin 形态锚点（收敛H）：descriptor/capability。
+    #[test]
+    fn audit_subscriber_publishes_subscriber_capability() {
+        let dir =
+            std::env::temp_dir().join(format!("dilu-plugin-audit-cap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let subscriber = AuditSubscriber::open(&dir.join("audit.jsonl")).expect("audit opens");
+        assert_eq!(subscriber.descriptor().id, "audit");
+        assert!(matches!(
+            subscriber.capability(),
+            PluginCapability::Subscriber(_)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = EventKind::SessionStart;
     }
 }

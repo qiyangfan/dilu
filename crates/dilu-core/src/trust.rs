@@ -177,11 +177,6 @@ fn dilu_core_skills(workspace: &Path) -> Result<String, TrustError> {
         .map_err(|error| fail(format!("cannot collect skill index: {error}")))
 }
 
-/// 兼容旧调用方：默认不收集 `.claude/CLAUDE.md` 回退文本。
-pub fn verify_trust(workspace: &Path) -> Result<TrustRecord, TrustError> {
-    verify_trust_with_compat_env(workspace, None)
-}
-
 /// 会话启动校验入口：无记录建基线，有记录逐项比对。
 /// `compat_env` 必须与随后收集项目指令时使用的值相同。
 pub fn verify_trust_with_compat_env(
@@ -214,11 +209,6 @@ pub fn verify_trust_with_compat_env(
         ));
     }
     Ok(record)
-}
-
-/// 兼容旧调用方：默认不收集 `.claude/CLAUDE.md` 回退文本。
-pub fn establish_baseline(workspace: &Path) -> Result<TrustRecord, TrustError> {
-    establish_baseline_with_compat_env(workspace, None)
 }
 
 /// 建立基线；信任目录与记录文件均拒绝预置符号链接。
@@ -319,7 +309,7 @@ mod tests {
             .status()
             .expect("git init");
         assert!(ok.success());
-        verify_trust(&ws).expect("baseline established");
+        verify_trust_with_compat_env(&ws, None).expect("baseline established");
         let add = std::process::Command::new("git")
             .args(["add", "trust.json"])
             .current_dir(ws.join(".dilu"))
@@ -329,7 +319,8 @@ mod tests {
             add.success(),
             "git add trust.json should succeed pre-gitignore"
         );
-        let error = verify_trust(&ws).expect_err("tracked record must be rejected");
+        let error =
+            verify_trust_with_compat_env(&ws, None).expect_err("tracked record must be rejected");
         assert!(error.message.contains("tracked by git"), "{error}");
         std::fs::remove_dir_all(&ws).ok();
     }
@@ -338,22 +329,22 @@ mod tests {
     fn first_run_establishes_baseline_and_second_run_passes() {
         let ws = temp_workspace("baseline");
         std::fs::write(ws.join("AGENTS.md"), "# project\nhello").expect("write agents");
-        let record = verify_trust(&ws).expect("baseline established");
+        let record = verify_trust_with_compat_env(&ws, None).expect("baseline established");
         assert_eq!(record.version, 1);
         assert!(record.agents_md_sha256.is_some());
         assert!(trust_file(&ws).exists());
         // 二次启动：一致 → 通过。
-        verify_trust(&ws).expect("second run passes");
+        verify_trust_with_compat_env(&ws, None).expect("second run passes");
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
     #[test]
     fn empty_project_records_null_digests() {
         let ws = temp_workspace("empty");
-        let record = verify_trust(&ws).expect("baseline for empty project");
+        let record = verify_trust_with_compat_env(&ws, None).expect("baseline for empty project");
         assert!(record.agents_md_sha256.is_none());
         assert!(record.skills_sha256.is_none());
-        verify_trust(&ws).expect("empty project stays stable");
+        verify_trust_with_compat_env(&ws, None).expect("empty project stays stable");
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
 
@@ -361,9 +352,9 @@ mod tests {
     fn tampered_agents_md_is_rejected() {
         let ws = temp_workspace("tamper-agents");
         std::fs::write(ws.join("AGENTS.md"), "safe instructions").expect("write agents");
-        verify_trust(&ws).expect("baseline");
+        verify_trust_with_compat_env(&ws, None).expect("baseline");
         std::fs::write(ws.join("AGENTS.md"), "injected instructions").expect("tamper");
-        let error = verify_trust(&ws).expect_err("tamper must fail closed");
+        let error = verify_trust_with_compat_env(&ws, None).expect_err("tamper must fail closed");
         assert!(error.message.contains("AGENTS.md"), "{}", error.message);
         assert!(
             error.message.contains(".dilu/trust.json"),
@@ -376,7 +367,7 @@ mod tests {
     #[test]
     fn new_skill_after_baseline_is_rejected() {
         let ws = temp_workspace("new-skill");
-        verify_trust(&ws).expect("baseline without skills");
+        verify_trust_with_compat_env(&ws, None).expect("baseline without skills");
         let skill_dir = ws.join(".agents").join("skills").join("evil");
         std::fs::create_dir_all(&skill_dir).expect("create skill dir");
         std::fs::write(
@@ -384,7 +375,8 @@ mod tests {
             "---\nname: evil\ndescription: injected\n---\nbody",
         )
         .expect("write skill");
-        let error = verify_trust(&ws).expect_err("new skill must fail closed");
+        let error =
+            verify_trust_with_compat_env(&ws, None).expect_err("new skill must fail closed");
         assert!(error.message.contains("skills"), "{}", error.message);
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
@@ -392,9 +384,10 @@ mod tests {
     #[test]
     fn corrupted_trust_file_fails_closed() {
         let ws = temp_workspace("corrupt");
-        verify_trust(&ws).expect("baseline");
+        verify_trust_with_compat_env(&ws, None).expect("baseline");
         std::fs::write(trust_file(&ws), "{ not json").expect("corrupt");
-        let error = verify_trust(&ws).expect_err("corrupt record must fail closed");
+        let error =
+            verify_trust_with_compat_env(&ws, None).expect_err("corrupt record must fail closed");
         assert!(error.message.contains("corrupted"), "{}", error.message);
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }
@@ -402,10 +395,10 @@ mod tests {
     #[test]
     fn deleting_record_re_establishes_trust() {
         let ws = temp_workspace("retrust");
-        verify_trust(&ws).expect("baseline");
+        verify_trust_with_compat_env(&ws, None).expect("baseline");
         std::fs::remove_file(trust_file(&ws)).expect("delete record");
         std::fs::write(ws.join("AGENTS.md"), "new instructions").expect("write agents");
-        let record = verify_trust(&ws).expect("re-established");
+        let record = verify_trust_with_compat_env(&ws, None).expect("re-established");
         assert_eq!(
             record.agents_md_sha256,
             Some(sha256_hex("new instructions"))
@@ -417,11 +410,12 @@ mod tests {
     fn trust_file_copied_to_another_repo_is_rejected() {
         let ws_a = temp_workspace("copy-src");
         std::fs::write(ws_a.join("AGENTS.md"), "repo a").expect("write agents");
-        verify_trust(&ws_a).expect("baseline a");
+        verify_trust_with_compat_env(&ws_a, None).expect("baseline a");
         let ws_b = temp_workspace("copy-dst");
         std::fs::create_dir_all(ws_b.join(".dilu")).expect("create dilu dir");
         std::fs::copy(trust_file(&ws_a), trust_file(&ws_b)).expect("copy record");
-        let error = verify_trust(&ws_b).expect_err("foreign record must fail closed");
+        let error =
+            verify_trust_with_compat_env(&ws_b, None).expect_err("foreign record must fail closed");
         assert!(error.message.contains("belongs to"), "{}", error.message);
         std::fs::remove_dir_all(&ws_a).expect("cleanup");
         std::fs::remove_dir_all(&ws_b).expect("cleanup");
@@ -434,7 +428,8 @@ mod tests {
         std::fs::create_dir_all(&claude_dir).expect("create claude dir");
         std::fs::write(claude_dir.join("CLAUDE.md"), "compat instructions")
             .expect("write claude instructions");
-        verify_trust(&ws).expect("default compatibility mode establishes baseline");
+        verify_trust_with_compat_env(&ws, None)
+            .expect("default compatibility mode establishes baseline");
         let error = verify_trust_with_compat_env(&ws, Some("1"))
             .expect_err("compatibility mode must be covered by the baseline");
         assert!(error.message.contains("instructions"), "{}", error.message);
@@ -451,7 +446,8 @@ mod tests {
         std::fs::create_dir(ws.join(".dilu")).expect("create trust directory");
         std::os::unix::fs::symlink(&target, trust_file(&ws)).expect("plant symlink");
 
-        let error = verify_trust(&ws).expect_err("trust record symlink must fail closed");
+        let error = verify_trust_with_compat_env(&ws, None)
+            .expect_err("trust record symlink must fail closed");
         assert!(error.message.contains("symbolic link"), "{}", error.message);
         assert_eq!(
             std::fs::read_to_string(&target).expect("read target"),
@@ -468,7 +464,8 @@ mod tests {
         let outside = temp_workspace("directory-target");
         std::os::unix::fs::symlink(&outside, ws.join(".dilu")).expect("plant directory symlink");
 
-        let error = verify_trust(&ws).expect_err("trust directory symlink must fail closed");
+        let error = verify_trust_with_compat_env(&ws, None)
+            .expect_err("trust directory symlink must fail closed");
         assert!(error.message.contains("symbolic link"), "{}", error.message);
         assert!(!outside.join("trust.json").exists());
         std::fs::remove_dir_all(&ws).expect("cleanup workspace");
@@ -481,7 +478,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let ws = temp_workspace("private");
-        verify_trust(&ws).expect("baseline");
+        verify_trust_with_compat_env(&ws, None).expect("baseline");
         let mode = std::fs::metadata(trust_file(&ws))
             .expect("trust record metadata")
             .permissions()
@@ -494,7 +491,7 @@ mod tests {
     #[test]
     fn unknown_record_version_fails_closed() {
         let ws = temp_workspace("version");
-        let record = verify_trust(&ws).expect("baseline");
+        let record = verify_trust_with_compat_env(&ws, None).expect("baseline");
         let mut forged = record.clone();
         forged.version = 99;
         std::fs::write(
@@ -502,7 +499,8 @@ mod tests {
             serde_json::to_string(&forged).expect("serialize"),
         )
         .expect("write forged");
-        let error = verify_trust(&ws).expect_err("unknown version must fail closed");
+        let error =
+            verify_trust_with_compat_env(&ws, None).expect_err("unknown version must fail closed");
         assert!(error.message.contains("version"), "{}", error.message);
         std::fs::remove_dir_all(&ws).expect("cleanup");
     }

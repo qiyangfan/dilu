@@ -62,6 +62,9 @@ impl SessionJournal {
             overlays,
             overlay_slots,
         } = view;
+        // 经复核不收敛（评审小瑕误判）：records 是 store 初始读副本，open
+        // 期可能 append 过 root，store 末记录 ≠ records.last()；语义必须
+        // 以 store 实时态为准。
         let last_record_id = store.read_all()?.last().map(|record| record.id.clone());
         let last_user_record_id = message_record_ids
             .iter()

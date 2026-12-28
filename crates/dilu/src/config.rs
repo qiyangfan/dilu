@@ -474,8 +474,9 @@ impl RuntimeConfig {
         // （spec：注册表恒有摘要器）。provider 可用且选中 provider → 模型摘要
         // 执行器；否则本地执行器（显式 local 或 provider 缺 key 降级）。
         // 注意：若未来同时注册多个 SummaryExecutor 插件，
-        // first_summary_executor 按 ID 字典序取（summary.local < summary.provider），
-        // 互斥注册是当前约定（评审 P2-1）。
+        // first_summary_executor 按「注册顺序」取第一个（plugins.iter()
+        // .find_map 实现，plugins.rs:221 注释同口径）；互斥注册是当前约定
+        // （评审 P2-1），顺序在互斥前提下无行为差异。
         match (self.summary_executor, provider.as_ref()) {
             (SummaryExecutorChoice::Provider, Some(provider)) => {
                 registry.register(crate::summary_provider::ProviderSummaryExecutor::new(
@@ -694,22 +695,18 @@ struct ProviderReviewTransport {
 
 impl ReviewTransport for ProviderReviewTransport {
     fn review_completion(&self, prompt: &str) -> Result<String, String> {
-        let response = self
-            .provider
-            .complete(&dilu_core::ModelRequest {
-                model: self.model.clone(),
-                messages: vec![dilu_core::Message {
-                    role: dilu_core::Role::User,
-                    content: prompt.to_owned(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                }],
-                tools: Vec::new(),
-                max_output_tokens: None,
-                temperature: None,
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(response.text)
+        dilu_core::complete_oneshot(
+            self.provider.as_ref(),
+            &self.model.clone(),
+            vec![dilu_core::Message {
+                role: dilu_core::Role::User,
+                content: prompt.to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            None,
+        )
+        .map_err(|error| error.to_string())
     }
 }
 

@@ -17,9 +17,6 @@ use crate::tools::{
 };
 use crate::{Message, ModelRequest, ProviderError, Role, ToolCall};
 
-#[allow(dead_code)] // 保留：外部 crate 曾引用的公共常量，删除会破坏兼容
-pub const MAX_TOOL_CALLS_PER_TURN: usize = 16;
-
 const SYSTEM_PROMPT: &str = "You are a coding agent working in the selected workspace. Use the available tools to inspect and change files. Follow tool permissions. Do not claim an action succeeded unless its tool result confirms it.";
 const BUDGET_EXHAUSTED_MESSAGE: &str =
     "The task budget is exhausted. Stop here and report the completed work.";
@@ -43,6 +40,14 @@ impl TurnStop {
             budget_exhausted: false,
         }
     }
+}
+
+/// 运行中注入元素（收敛J）：seq 供 UI 镜像与注入队列按序号对账（消除
+/// 重复内容的镜像歧义），prompt 是投递原文；drain 组装只用 prompt。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedInjection {
+    pub seq: u64,
+    pub prompt: String,
 }
 
 /// 硬打断标志：TUI/后端持有句柄触发，agent 循环在自然边界轮询。
@@ -185,7 +190,7 @@ pub struct AgentLoop {
     /// 生命周期事件总线（hooks 等订阅者挂在上面；空总线发射成本趋零）。
     event_bus: Arc<crate::events::EventBus>,
     /// 运行中注入队列：TUI/后端 push，respond 在工具边界 drain（ADR-0017 时机插入）。
-    pending_injections: Option<Arc<Mutex<std::collections::VecDeque<String>>>>,
+    pending_injections: Option<Arc<Mutex<std::collections::VecDeque<QueuedInjection>>>>,
     /// Provider 可见工具面（code-mode 渐进披露；默认全量）。
     visible_tools: VisibleTools,
     /// 审批拦截器（approval-engine）：Some 时执行类动作经其收紧；None = 缝关闭。
@@ -276,7 +281,7 @@ impl AgentLoop {
     /// 挂运行中注入队列（时机插入；None = 不支持，行为与无句柄一致）。
     pub fn with_pending_injection(
         mut self,
-        queue: Arc<Mutex<std::collections::VecDeque<String>>>,
+        queue: Arc<Mutex<std::collections::VecDeque<QueuedInjection>>>,
     ) -> Self {
         self.pending_injections = Some(queue);
         self
@@ -540,13 +545,13 @@ impl AgentLoop {
 
         // 回合开始前已触发打断：直接收尾，不发起模型请求。
         if self.interrupted() {
-            return self.finish_interrupted(Vec::new(), journal);
+            return self.finish_interrupted(journal);
         }
 
         loop {
             // 模型请求前的自然边界：打断即收尾，不再发请求。
             if self.interrupted() {
-                return self.finish_interrupted(Vec::new(), journal);
+                return self.finish_interrupted(journal);
             }
             // 任务预算熔断（1.4）：token/轮次耗尽即停，不再发起模型请求；
             // 工具次数只统计，不构成独立停止条件（design D6）。
@@ -565,9 +570,10 @@ impl AgentLoop {
                 && let Ok(mut pending) = queue.lock()
                 && !pending.is_empty()
             {
+                // drain 组装只用 prompt；seq 是 UI 对账标识，不进 journal。
                 let joined = pending
                     .drain(..)
-                    .map(|prompt| format!("[queued] {prompt}"))
+                    .map(|injection| format!("[queued] {}", injection.prompt))
                     .collect::<Vec<_>>()
                     .join("\n");
                 journal.append_message(&Message {
@@ -642,8 +648,8 @@ impl AgentLoop {
             }
 
             let stop = self.execute_tool_turn(&assistant.tool_calls, journal)?;
-            if let Some(skipped) = stop.interrupt {
-                return self.finish_interrupted(skipped, journal);
+            if stop.interrupt.is_some() {
+                return self.finish_interrupted(journal);
             }
             // 预算在回合内耗尽（含最后一个工具执行后）：不再回到循环顶发起新
             // 模型请求，直接记录预算答案收尾（spec 场景：停止后续模型与工具执行）。
@@ -753,12 +759,9 @@ impl AgentLoop {
     }
 
     /// 打断收尾：补齐的待处理调用错误结果已入 journal，再追加打断通知
-    /// assistant 消息并以 Ok 结束（打断是正常收尾，不是错误）。
-    fn finish_interrupted(
-        &self,
-        _skipped_call_ids: Vec<String>,
-        journal: &mut dyn AgentJournal,
-    ) -> Result<String, AgentError> {
+    /// assistant 消息并以 Ok 结束（打断是正常收尾，不是错误）。被跳过调用
+    /// id 已随 INTERRUPTED_TOOL_ERROR 消息落账，无需再传。
+    fn finish_interrupted(&self, journal: &mut dyn AgentJournal) -> Result<String, AgentError> {
         self.finish_with_notice(INTERRUPTED_NOTICE, journal)
     }
 
@@ -851,7 +854,6 @@ impl AgentLoop {
         // 摘要路（D5 优先）：闸门 Fold 且执行器可用时执行；未发生则进守护路。
         let summarized = match fold_range {
             Some((start_index, end_index)) => self.run_summary_fold(
-                &view,
                 &view_sources,
                 start_index,
                 end_index,
@@ -880,12 +882,10 @@ impl AgentLoop {
 
     /// 摘要路：闸门候选区间执行摘要折叠（熔断器/嵌套摘要/账本记账，原逻辑
     /// 搬移）。返回 None = 摘要未发生（无执行器或执行失败），调用方进守护路。
-    /// view 仅为签名对称保留（与 run_guard_evict 同参序），折叠坐标全部来自
-    /// view_sources 折算后的源区间。
-    #[allow(clippy::too_many_arguments)]
+    /// 折叠坐标全部来自 view_sources 折算后的源区间。
+    #[allow(clippy::too_many_arguments)] // 坐标/源/覆盖层/账本同源，合参反而遮蔽
     fn run_summary_fold(
         &self,
-        _view: &[Message],
         view_sources: &[(usize, usize)],
         start_index: usize,
         end_index: usize,
@@ -1291,7 +1291,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{AgentJournal, AgentLoop, TaskBudget};
+    use super::{AgentJournal, AgentLoop, QueuedInjection, TaskBudget};
     use crate::compression::{SummaryError, SummaryExecutor, SummaryInput};
     use crate::plugins::{
         NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
@@ -1634,7 +1634,10 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            "focus on file A".to_owned(),
+            QueuedInjection {
+                seq: 1,
+                prompt: "focus on file A".to_owned(),
+            },
         ])));
         let agent = AgentLoop::new(
             "provider.test",
@@ -1689,8 +1692,14 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            "second thought A".to_owned(),
-            "second thought B".to_owned(),
+            QueuedInjection {
+                seq: 1,
+                prompt: "second thought A".to_owned(),
+            },
+            QueuedInjection {
+                seq: 2,
+                prompt: "second thought B".to_owned(),
+            },
         ])));
         let agent = AgentLoop::new(
             "provider.test",
@@ -1735,7 +1744,10 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (registry, _authorizer) = injection_agent_fixture(requests.clone());
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            "too late".to_owned()
+            QueuedInjection {
+                seq: 1,
+                prompt: "too late".to_owned(),
+            },
         ])));
         let flag = crate::agent::InterruptFlag::new();
         flag.trigger();
@@ -1757,7 +1769,7 @@ mod tests {
             .lock()
             .map_err(|_| std::io::Error::other("queue lock poisoned"))?;
         assert_eq!(still_queued.len(), 1);
-        assert_eq!(still_queued[0], "too late");
+        assert_eq!(still_queued[0].prompt, "too late");
         drop(still_queued);
         let captured = requests
             .lock()
@@ -1796,7 +1808,10 @@ mod tests {
         ))?;
 
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            "mid-turn nudge".to_owned(),
+            QueuedInjection {
+                seq: 1,
+                prompt: "mid-turn nudge".to_owned(),
+            },
         ])));
         let agent = AgentLoop::new(
             "provider.test",
@@ -1818,7 +1833,7 @@ mod tests {
             .lock()
             .map_err(|_| std::io::Error::other("queue lock poisoned"))?;
         assert_eq!(still_queued.len(), 1);
-        assert_eq!(still_queued[0], "mid-turn nudge");
+        assert_eq!(still_queued[0].prompt, "mid-turn nudge");
         drop(still_queued);
         let captured = requests
             .lock()
@@ -3120,6 +3135,7 @@ mod tests {
                 usage: Some(crate::TokenUsage {
                     input_tokens: 700,
                     output_tokens: 400,
+                    ..Default::default()
                 }),
             })
             .collect();

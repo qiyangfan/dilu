@@ -6,17 +6,14 @@
 //! 默认关闭（零行为），显式开启才挂载。写入 fail-open：诊断数据丢条不阻断会话，
 //! 与会话 JSONL（原始记录，fail closed）严格区分。
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::events::{EventKind, EventSubscriber, LifecycleEvent};
-
-/// digest 前缀长度（16 hex 字符）：足以关联会话树记录，降低敏感面。
-const DIGEST_PREFIX_LEN: usize = 16;
+use crate::sink::{DropPolicy, JsonlSink};
 
 /// trace 配置（`.dilu/trace.json`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,24 +105,21 @@ fn now_unix_millis() -> u64 {
 }
 
 /// trace 订阅者：纯观测（不实现 VetoSubscriber——诊断口径无判定权）。
-/// 内部 Mutex<File> 追加写；单条写失败丢条计数，不向会话传播。
+/// sink 骨架走共享 JsonlSink（收敛F）；写失败丢条并关 sink（连续失败
+/// 不刷屏），不向会话传播。
 pub struct TraceSubscriber {
-    sink: Mutex<Option<std::fs::File>>,
+    sink: JsonlSink,
     turn: std::sync::atomic::AtomicU32,
-    pub dropped_events: std::sync::atomic::AtomicU32,
+    pub dropped_events: AtomicU64,
 }
 
 impl TraceSubscriber {
     /// 打开 trace 文件（append）；打开失败返回 Err（装配期失败 = 不启用 trace）。
     pub fn open(trace_path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(trace_path)?;
         Ok(Self {
-            sink: Mutex::new(Some(file)),
+            sink: JsonlSink::open(trace_path)?,
             turn: std::sync::atomic::AtomicU32::new(0),
-            dropped_events: std::sync::atomic::AtomicU32::new(0),
+            dropped_events: AtomicU64::new(0),
         })
     }
 
@@ -150,9 +144,12 @@ impl TraceSubscriber {
             object.insert("tool".to_owned(), json!(tool));
         }
         if let Some(digest) = &event.tool_input_digest {
-            // 只落 16 hex 前缀；短于 16（测试注入）按原样。
-            let prefix: String = digest.chars().take(DIGEST_PREFIX_LEN).collect();
-            object.insert("tool_input_digest".to_owned(), json!(prefix));
+            // 只落 16 hex 前缀（截断单源 events::truncate_digest）；短于
+            // 16（测试注入）按原样。
+            object.insert(
+                "tool_input_digest".to_owned(),
+                json!(crate::events::truncate_digest(digest)),
+            );
         }
         if let Some(duration) = event.duration_ms {
             object.insert("duration_ms".to_owned(), json!(duration));
@@ -164,29 +161,28 @@ impl TraceSubscriber {
 impl EventSubscriber for TraceSubscriber {
     fn on_event(&self, event: &LifecycleEvent) {
         let span = self.span_json(event);
-        let mut sink = match self.sink.lock() {
-            Ok(sink) => sink,
-            // 锁毒化只可能来自本模块 panic；诊断口径下取回内部值继续丢条，
-            // 不把毒化传播成会话错误。
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut line = span.to_string();
-        line.push('\n');
-        match sink.as_mut() {
-            Some(file) => {
-                if let Err(error) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
-                    // fail-open：写失败丢条（含本条），记数后关闭 sink 防连续失败刷屏。
-                    self.dropped_events
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *sink = None;
-                    let _ = error;
-                }
-            }
-            None => {
-                self.dropped_events
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+        // fail-open：写失败丢条（含本条）计数，sink 关闭防连续失败刷屏
+        // （骨架共享，方向差异见 sink::DropPolicy）。
+        if !self
+            .sink
+            .write_line(&span.to_string(), DropPolicy::CloseSink)
+        {
+            self.dropped_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+impl crate::plugins::NativePlugin for TraceSubscriber {
+    fn descriptor(&self) -> crate::plugins::PluginDescriptor {
+        crate::plugins::PluginDescriptor {
+            id: "trace",
+            permissions: &[],
+        }
+    }
+
+    fn capability(&self) -> crate::plugins::PluginCapability<'_> {
+        crate::plugins::PluginCapability::Subscriber(self)
     }
 }
 
@@ -199,11 +195,7 @@ impl EventSubscriber for std::sync::Arc<TraceSubscriber> {
 impl Drop for TraceSubscriber {
     fn drop(&mut self) {
         // 最后一次 flush 尽力而为；进程退出未 flush 最多丢尾部事件（诊断可容忍）。
-        if let Ok(mut sink) = self.sink.lock()
-            && let Some(file) = sink.as_mut()
-        {
-            let _ = file.flush();
-        }
+        self.sink.flush();
     }
 }
 
@@ -342,7 +334,7 @@ mod tests {
         let subscriber = TraceSubscriber::open(&trace_path)?;
 
         // 直接关闭 sink 模拟「写失败后 sink 置 None」的后续路径。
-        *subscriber.sink.lock().expect("lock only poisons on panic") = None;
+        subscriber.sink.close();
         subscriber.on_event(&LifecycleEvent::session_start());
         subscriber.on_event(&LifecycleEvent::post_tool_use("bash", 1));
 

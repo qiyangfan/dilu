@@ -16,7 +16,7 @@ use dilu_core::plugins::{
 };
 use dilu_core::tools::{
     ApplicationAuthorizer, CodeModeLimits, CodeModeTool, PermissionTier, Tool, ToolContext,
-    ToolError,
+    ToolError, ToolErrorKind,
 };
 
 static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
@@ -97,7 +97,8 @@ fn sandbox_denies_host_direct_access() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
     let registry = PluginRegistry::default();
     let tool = attached_tool(&registry).expect("tool");
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    // 入口按执行类审批（P2-5）：进入沙箱本身要求命令档。
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let result = tool_result(tool.execute(&json!({"code": "typeof require"}), &context));
     assert_eq!(result, json!("undefined"));
@@ -116,7 +117,7 @@ fn script_return_value_round_trips() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
     let registry = PluginRegistry::default();
     let tool = attached_tool(&registry).expect("tool");
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     // 脚本 stringify 的对象字符串经外层 stringify 回传后仍能解析回对象。
     let result =
@@ -133,17 +134,44 @@ fn script_return_value_round_trips() -> std::io::Result<()> {
 // Requirement 2：门面同一审批引擎
 // ---------------------------------------------------------------------------
 
-/// 只读档位下 call_tool("write_file") 必须被拒且宿主文件不被修改；
-/// 拒绝以 JSON 回传沙箱（脚本可继续执行）。
+/// 门面同一审批引擎（per-call 收紧语义）：入口已按执行档放行（P2-5）后，
+/// 拦截器对单个动作 Deny 时该调用被拒、宿主文件不被修改、脚本继续执行；
+/// 拒绝以 JSON 回传沙箱。
 #[test]
-fn readonly_tier_rejects_write_via_facade() -> std::io::Result<()> {
+fn facade_authorization_denies_blocked_action_and_keeps_script_running() -> std::io::Result<()> {
+    use dilu_core::approval::{ApprovalDecision, ApprovalInterceptor};
+
+    struct DenyWrites;
+    impl ApprovalInterceptor for DenyWrites {
+        fn decide(
+            &self,
+            action: &dilu_core::tools::ToolAction,
+            _: PermissionTier,
+        ) -> ApprovalDecision {
+            match action {
+                dilu_core::tools::ToolAction::WriteFile { .. } => {
+                    ApprovalDecision::Deny("writes are denied by session policy".to_owned())
+                }
+                _ => ApprovalDecision::Allow,
+            }
+        }
+    }
+
     let ws = TempWorkspace::new()?;
     let mut registry = PluginRegistry::default();
     registry
         .register(dilu_core::tools::WriteFileTool)
         .expect("register write tool");
     let tool = attached_tool(&registry).expect("tool");
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let authorizer =
+        std::sync::Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+    let context = match ToolContext::build(&ws.0, authorizer)
+        .with_approval_opt(Some(std::sync::Arc::new(DenyWrites)))
+        .finish()
+    {
+        Ok(context) => context,
+        Err(_) => unreachable!(),
+    };
 
     let code = r#"
         const outcome = call_tool("write_file", JSON.stringify({path: "evil.txt", content: "pwned"}));
@@ -159,6 +187,7 @@ fn readonly_tier_rejects_write_via_facade() -> std::io::Result<()> {
 /// 命令档位下同一调用走授权引擎成功——证明门面真的执行了注册表工具。
 #[test]
 fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
+    // 入口按执行类审批（P2-5）：WorkspaceWrite 档不再能进沙箱，改命令档。
     let ws = TempWorkspace::new()?;
     let mut registry = PluginRegistry::default();
     registry
@@ -168,7 +197,7 @@ fn authorized_tier_executes_via_facade() -> std::io::Result<()> {
         .register(dilu_core::tools::ReadFileTool)
         .expect("register read tool");
     let tool = attached_tool(&registry).expect("tool");
-    let context = context_with(PermissionTier::WorkspaceWrite, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let code = r#"
         const wrote = call_tool("write_file", JSON.stringify({path: "ok.txt", content: "hello"}));
@@ -187,7 +216,7 @@ fn unknown_tool_returns_error_json() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
     let registry = PluginRegistry::default();
     let tool = attached_tool(&registry).expect("tool");
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let code = r#"
         const outcome = call_tool("no_such_tool", "{}");
@@ -213,7 +242,7 @@ fn infinite_loop_hits_hard_timeout() -> std::io::Result<()> {
         ..CodeModeLimits::default()
     });
     tool.attach(&registry);
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let result = tool_result(tool.execute(&json!({"code": "while(true){}"}), &context));
     let text = result["error"].as_str().unwrap_or_default().to_owned();
@@ -234,7 +263,7 @@ fn call_budget_exhausted() -> std::io::Result<()> {
         ..CodeModeLimits::default()
     });
     tool.attach(&registry);
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let code = r#"
         let failures = 0;
@@ -260,7 +289,7 @@ fn memory_breach_returns_error() -> std::io::Result<()> {
         ..CodeModeLimits::default()
     });
     tool.attach(&registry);
-    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let context = context_with(PermissionTier::CommandExecution, &ws);
 
     let code = r#"JSON.stringify({big: "x".repeat(8 * 1024 * 1024).length});"#;
     let result = tool_result(tool.execute(&json!({"code": code}), &context));
@@ -303,4 +332,20 @@ fn code_mode_tool_descriptor_and_definition() {
     assert_eq!(name, "code_mode");
     assert!(description.contains("JavaScript"));
     assert_eq!(input_schema["required"], json!(["code"]));
+}
+
+/// 入口级授权（P2-5）：code_mode 本身是执行类动作（JS 沙箱可批量驱动
+/// 工具面），只读档不得进入；旧实现入口零授权零审计，仅靠内层逐调用
+/// 钳制效果面，ReadOnly 会话可消耗 64 次内层调用预算。
+#[test]
+fn code_mode_entry_is_denied_for_read_only_tier() {
+    let ws = TempWorkspace::new().unwrap();
+    let registry = PluginRegistry::default();
+    let tool = attached_tool(&registry).unwrap();
+    let context = context_with(PermissionTier::ReadOnly, &ws);
+    let result = tool.execute(&json!({"code": "1+1"}), &context);
+    assert!(
+        matches!(result, Err(ref error) if error.kind == ToolErrorKind::AuthorizationDenied),
+        "read-only tier must not enter the sandbox: {result:?}"
+    );
 }

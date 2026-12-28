@@ -72,7 +72,7 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// 生成 SBPL：`(deny default)` 起步，放行工作区写、只读根读、`.git` 读不写、
+/// 生成 SBPL：`(deny default)` 起步，放行工作区写、只读根读、只读根写拒绝、
 /// 拒网络；执行链必需的 process 条目最小集。
 /// 读面说明（ADR-0005）：「默认不可读全盘」的读权限差异化单列工期；本版
 /// `file-read*` 放行 `/` 全树（dyld/共享缓存/编译链需要），写与网络严格围栏。
@@ -85,9 +85,15 @@ pub fn generate_sbpl(policy: &SandboxPolicy) -> String {
     sb.push_str("(allow file-read* (subpath \"/\"))\n");
     let workspace = display(&policy.workspace);
     sb.push_str(&format!("(allow file-write* (subpath \"{workspace}\"))\n"));
-    // .git 只读：workspace 放行了写，需单列 (deny file-write*) 拒掉。
-    let git = display(&policy.workspace.join(".git"));
-    sb.push_str(&format!("(deny file-write* (subpath \"{git}\"))\n"));
+    // 只读根派生写拒绝（P2 语义对齐）：readonly_roots 是 SandboxPolicy 的
+    // 平台间共享契约，SBPL 侧同样消费（旧实现只 Linux Landlock 消费，
+    // macOS 静默忽略且 .git 走硬编码双口径）。
+    for root in &policy.readonly_roots {
+        sb.push_str(&format!(
+            "(deny file-write* (subpath \"{}\"))\n",
+            display(root)
+        ));
+    }
     if policy.network_enabled {
         sb.push_str("(allow network*)\n");
     } else {
@@ -204,9 +210,12 @@ mod tests {
         };
         let spec = |args: Vec<String>| CommandSpec {
             program: PathBuf::from("/usr/bin/curl"),
-            args,
+            args: args.into_iter().map(std::ffi::OsString::from).collect(),
             cwd: workspace.path().to_path_buf(),
-            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            environment: vec![(
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/usr/bin:/bin"),
+            )],
         };
         let proxied_url = format!("http://127.0.0.1:{target_port}/");
         let proxied = launcher
@@ -278,9 +287,12 @@ mod tests {
         let outside_path = outside.path().join("child-write-probe");
         let spec = |program: &str, args: &[&str]| CommandSpec {
             program: PathBuf::from(program),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            args: args.iter().map(std::ffi::OsString::from).collect(),
             cwd: dir.path().to_path_buf(),
-            environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            environment: vec![(
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/usr/bin:/bin"),
+            )],
         };
         // 写工作区内：成功
         let inside = launcher
@@ -288,7 +300,7 @@ mod tests {
             .map(|mut c| c.wait().expect("wait"))
             .expect("launch inside");
         assert!(inside.success(), "write inside workspace must succeed");
-        let outside_args = [outside_path.to_string_lossy().into_owned()];
+        let outside_args = [std::ffi::OsString::from(&outside_path)];
         let outside = launcher
             .launch(
                 &CommandSpec {
@@ -330,8 +342,14 @@ mod tests {
             .launch(
                 &CommandSpec {
                     environment: vec![
-                        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-                        ("DILU_SANDBOX_TEST".to_owned(), "visible".to_owned()),
+                        (
+                            std::ffi::OsString::from("PATH"),
+                            std::ffi::OsString::from("/usr/bin:/bin"),
+                        ),
+                        (
+                            std::ffi::OsString::from("DILU_SANDBOX_TEST"),
+                            std::ffi::OsString::from("visible"),
+                        ),
                     ],
                     ..spec("/usr/bin/env", &[])
                 },
@@ -353,6 +371,25 @@ mod tests {
                         .starts_with(".dilu-sandbox-")
                 }),
             "launch left a sandbox policy file behind"
+        );
+    }
+    /// 只读根契约跨平台对齐（P2）：readonly_roots 是 SandboxPolicy 的共享
+    /// 字段，SBPL 侧同样消费——workspace 内自定义只读根派生 (deny
+    /// file-write*)。旧实现字段在 macOS 静默忽略、.git 硬编码双口径。
+    #[test]
+    fn sbpl_profile_derives_write_denies_from_readonly_roots() {
+        let policy = SandboxPolicy {
+            readonly_roots: vec![PathBuf::from("/ws/.git"), PathBuf::from("/ws/vendor")],
+            ..default_policy_fixture()
+        };
+        let profile = generate_sbpl(&policy);
+        assert!(
+            profile.contains("(deny file-write* (subpath \"/ws/.git\"))"),
+            ".git readonly root must derive a write deny: {profile}"
+        );
+        assert!(
+            profile.contains("(deny file-write* (subpath \"/ws/vendor\"))"),
+            "custom readonly root must derive a write deny: {profile}"
         );
     }
 }

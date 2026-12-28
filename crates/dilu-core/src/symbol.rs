@@ -198,14 +198,19 @@ fn visit_nodes<'a>(node: tree_sitter::Node<'a>, visit: &mut dyn FnMut(tree_sitte
 }
 
 /// 工作区符号查询：同文件未命中时缩候选逐个解析（D1/D2）。
-pub fn find_definition_in_workspace(
+/// 读禁区对通用读路径一致生效（P2-6）：hint 与候选逐文件问询策略，
+/// 命中禁区不读取、不回显（与 search_files 同口径）。
+pub(crate) fn find_definition_in_workspace(
     query: &SymbolQuery,
     workspace: &Dir,
     hint: Option<&Path>,
     symbol: &str,
+    policy: &crate::tools::read_policy::ReadPolicy,
 ) -> Result<Vec<DefinitionHit>, SymbolError> {
+    use crate::tools::read_policy::DenyDecision;
     // hint 文件优先。
     if let Some(hint) = hint
+        && policy.is_denied(hint) == DenyDecision::Allowed
         && let Some(content) = read_workspace_file(workspace, hint)
         && let Some(hit) = query.definition_in_file(hint, &content, symbol)?
     {
@@ -213,6 +218,9 @@ pub fn find_definition_in_workspace(
     }
     let mut hits = Vec::new();
     for path in candidate_files(workspace, hint) {
+        if policy.is_denied(&path) != DenyDecision::Allowed {
+            continue;
+        }
         let Some(content) = read_workspace_file(workspace, &path) else {
             continue;
         };
@@ -224,12 +232,16 @@ pub fn find_definition_in_workspace(
 }
 
 /// 工作区引用查询：候选文件逐个解析，解析失败跳过计 skipped；上限截断（D4）。
-pub fn find_references_in_workspace(
+/// 读禁区对通用读路径一致生效（P2-6）：hint 与候选逐文件问询策略，命中
+/// 禁区只计 skipped 不回显路径（与 search_files 同口径）。
+pub(crate) fn find_references_in_workspace(
     query: &SymbolQuery,
     workspace: &Dir,
     hint: Option<&Path>,
     symbol: &str,
+    policy: &crate::tools::read_policy::ReadPolicy,
 ) -> Result<ReferenceReport, SymbolError> {
+    use crate::tools::read_policy::DenyDecision;
     let mut hits = Vec::new();
     let mut skipped = 0usize;
     let mut truncated = false;
@@ -238,6 +250,10 @@ pub fn find_references_in_workspace(
         if hits.len() >= MAX_REFERENCES {
             truncated = true;
             break;
+        }
+        if policy.is_denied(&path) != DenyDecision::Allowed {
+            skipped += 1;
+            continue;
         }
         let Some(content) = read_workspace_file(workspace, &path) else {
             skipped += 1;
@@ -383,14 +399,31 @@ impl Tool for FindDefinitionTool {
             }),
         }
     }
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        // 候选收集与逐文件读取都经 read_policy 把关（P2-6），外显动作锚在
+        // hint 文件的 ReadFile 授权面（与旧 execute 内构建同源）。
+        let hint = input_hint(input);
+        Some(ToolAction::ReadFile {
+            path: hint.unwrap_or_default(),
+        })
+    }
+
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let symbol = input_symbol(input)?;
         let hint = input_hint(input);
-        let action = ToolAction::ReadFile {
-            path: hint.clone().unwrap_or_default(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
+            // 读禁区对通用读路径一致生效（P2-6）：策略损坏全拒（与
+            // search_files 同口径 fail closed），候选读取前逐文件问询策略。
+            let policy = context.read_policy();
+            if policy.is_poisoned() {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                    .with_message(crate::tools::read_policy::POISONED_POLICY_MESSAGE.to_owned()));
+            }
             // LSP 前置缝（spec lsp-bridge）：命中标 source=lsp；不可用/未配置
             // 静默降级 AST（结果仍带 source=ast，透明不猜）。
             let lsp_hit = match context
@@ -419,6 +452,7 @@ impl Tool for FindDefinitionTool {
                 context.workspace(),
                 hint.as_deref(),
                 &symbol,
+                policy,
             )
             .map_err(|error| match error {
                 SymbolError::UnsupportedLanguage => ToolError::new(ToolErrorKind::InvalidInput)
@@ -478,14 +512,29 @@ impl Tool for FindReferencesTool {
             }),
         }
     }
+    fn action(&self, input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        let hint = input_hint(input);
+        Some(ToolAction::ReadFile {
+            path: hint.unwrap_or_default(),
+        })
+    }
+
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let symbol = input_symbol(input)?;
         let hint = input_hint(input);
-        let action = ToolAction::ReadFile {
-            path: hint.clone().unwrap_or_default(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
+            // 读禁区对通用读路径一致生效（P2-6）：策略损坏全拒（与
+            // search_files 同口径 fail closed），候选读取前逐文件问询策略。
+            let policy = context.read_policy();
+            if policy.is_poisoned() {
+                return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                    .with_message(crate::tools::read_policy::POISONED_POLICY_MESSAGE.to_owned()));
+            }
             // LSP 前置缝同 find_definition：命中 source=lsp，否则降级 AST。
             let lsp_report = context
                 .symbol_enhancer()
@@ -513,6 +562,7 @@ impl Tool for FindReferencesTool {
                 context.workspace(),
                 hint.as_deref(),
                 &symbol,
+                policy,
             )
             .map_err(|_| ToolError::new(ToolErrorKind::Io))?;
             Ok(json!({
@@ -607,7 +657,9 @@ fn main() {
             cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).expect("open");
 
         let query = sample();
-        let hits = find_definition_in_workspace(&query, &workspace, None, "helper").expect("query");
+        let policy = crate::tools::read_policy::ReadPolicy::load(&workspace);
+        let hits = find_definition_in_workspace(&query, &workspace, None, "helper", &policy)
+            .expect("query");
         // 同名口径（design D1）：caller.rs 的字段名命中也算候选——按路径排序全列，
         // 定义文件在候选中即视为命中。
         assert!(
@@ -635,7 +687,9 @@ fn main() {
             cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).expect("open");
 
         let query = sample();
-        let report = find_references_in_workspace(&query, &workspace, None, "used").expect("query");
+        let policy = crate::tools::read_policy::ReadPolicy::load(&workspace);
+        let report =
+            find_references_in_workspace(&query, &workspace, None, "used", &policy).expect("query");
         assert_eq!(report.hits.len(), 2);
         assert_eq!(report.skipped, 1, "broken file must be counted as skipped");
         assert!(!report.truncated);
@@ -659,9 +713,70 @@ fn main() {
             cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).expect("open");
 
         let query = sample();
-        let report = find_references_in_workspace(&query, &workspace, None, "spam").expect("query");
+        let policy = crate::tools::read_policy::ReadPolicy::load(&workspace);
+        let report =
+            find_references_in_workspace(&query, &workspace, None, "spam", &policy).expect("query");
         assert_eq!(report.hits.len(), MAX_REFERENCES);
         assert!(report.truncated);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// 读禁区对符号查询一致生效（P2-6）：凭据形态文件即使可解析为源码也
+    /// 不进候选，命中只计 skipped 不回显路径；策略损坏时全拒（与
+    /// search_files 同口径 fail closed）。旧实现候选收集/逐文件读取完全
+    /// 不问 read_policy，凭据路径被读入且路径名随命中回显。
+    #[test]
+    fn symbol_tool_respects_read_policy_zones() -> Result<(), Box<dyn std::error::Error>> {
+        struct AllowAll;
+        impl crate::tools::ToolAuthorizer for AllowAll {
+            fn authorize(
+                &self,
+                _: &crate::tools::ToolAction,
+            ) -> crate::tools::AuthorizationDecision {
+                crate::tools::AuthorizationDecision::Allowed
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("dilu-sym-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("keys"))?;
+        std::fs::write(
+            root.join("main.rs"),
+            "fn probe_sym() {}\nfn main() { probe_sym(); }\n",
+        )?;
+        std::fs::write(root.join("keys/id_rsa.rs"), "fn probe_sym() {}\n")?;
+        let context = ToolContext::new(&root, std::sync::Arc::new(AllowAll))?;
+
+        let report = FindReferencesTool.execute(&json!({"symbol": "probe_sym"}), &context)?;
+        let paths: Vec<String> = report["references"]
+            .as_array()
+            .expect("references array")
+            .iter()
+            .filter_map(|hit| hit["path"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            !paths.iter().any(|path| path.contains("id_rsa")),
+            "denied file must not leak into hits: {paths:?}"
+        );
+        assert_eq!(
+            report["skipped"],
+            json!(1),
+            "denied file counts as skipped: {report}"
+        );
+
+        // 策略损坏：新建 context 重装策略 → 全拒。
+        std::fs::create_dir_all(root.join(".dilu"))?;
+        std::fs::write(root.join(".dilu/read-policy.json"), "{oops")?;
+        let poisoned_context = ToolContext::new(&root, std::sync::Arc::new(AllowAll))?;
+        let poisoned =
+            FindReferencesTool.execute(&json!({"symbol": "probe_sym"}), &poisoned_context);
+        let Err(error) = poisoned else {
+            return Err("poisoned policy must deny symbol queries".into());
+        };
+        assert!(
+            error.to_string().contains("read policy is corrupted"),
+            "poison message expected: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

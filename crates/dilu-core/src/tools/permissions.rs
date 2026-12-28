@@ -85,9 +85,11 @@ fn access_class(action: &ToolAction) -> AccessClass {
         // MCP 服务器可执行任意操作，按执行类审批，不降级为只读（mcp-client D0）。
         // 委托子代理同型：子代理可携带工具任意执行，按执行类审批（subagent D0）。
         // 插件启停改变模型可见能力面，同按执行类审批（plugin-manager D0）。
+        // code_mode 入口可批量驱动工具面，同按执行类审批（P2-5）。
         | ToolAction::McpCall { .. }
         | ToolAction::Delegate { .. }
-        | ToolAction::ManagePlugins => AccessClass::Execute,
+        | ToolAction::ManagePlugins
+        | ToolAction::RunCodeMode => AccessClass::Execute,
     }
 }
 

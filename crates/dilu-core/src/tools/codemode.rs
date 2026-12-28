@@ -23,7 +23,7 @@ use crate::ToolDefinition;
 use crate::plugins::{
     NativePlugin, PluginCapability, PluginDescriptor, PluginPermission, PluginRegistry,
 };
-use crate::tools::{Tool, ToolContext, ToolError, ToolErrorKind};
+use crate::tools::{Tool, ToolAction, ToolContext, ToolError, ToolErrorKind};
 
 /// 熔断四限（spec Requirement 3）。
 #[derive(Clone, Debug)]
@@ -315,15 +315,24 @@ impl Tool for CodeModeTool {
         }
     }
 
+    fn action(&self, _input: &Value, _context: &ToolContext) -> Option<ToolAction> {
+        Some(ToolAction::RunCodeMode)
+    }
+
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError> {
         let code = input
             .get("code")
             .and_then(Value::as_str)
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?
             .to_owned();
-        // 沙箱本身无能力：一切实际效果都经 call_tool 门面逐调用走 run_authorized；
-        // 入口不重复判定（各工具内部授权是唯一判定面，非冗余——勿当冗余删除）。
-        self.run_sandbox(&code, context)
+        // 入口级授权（P2-5）：code_mode 按 RunCodeMode 执行类动作过档位、
+        // 审批拦截与审计落账；内层 call_tool 逐调用授权保留——各工具内部
+        // 授权仍是唯一效果判定面，入口判定不构成冗余。
+        // 动作单源（收敛B）：复用 action() 推导。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
+        context.run_authorized(&action, || self.run_sandbox(&code, context))
     }
 
     fn as_code_mode_tool(&self) -> Option<&CodeModeTool> {

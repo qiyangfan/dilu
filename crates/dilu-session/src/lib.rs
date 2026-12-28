@@ -251,10 +251,16 @@ fn decode_record(line: &[u8], line_number: usize) -> Result<SessionRecord, Sessi
         .and_then(|version| u32::try_from(version).ok())
         .ok_or(SessionError::InvalidRecord { line: line_number })?;
     match version {
-        CURRENT_FORMAT_VERSION => serde_json::from_value(value)
-            .map_err(|_| SessionError::InvalidRecord { line: line_number }),
+        // 版本化迁移链接缝（宪法 Article 4）：新增版本 = 新解码分支 + 保留
+        // 全部旧分支永不删（旧格式永远能读，写只写最新格式）。当前仅 v1。
+        CURRENT_FORMAT_VERSION => decode_record_v1(value, line_number),
         other => Err(SessionError::UnsupportedVersion(other)),
     }
+}
+
+/// v1 记录解码（迁移链接缝的具名分支）：后续版本各自成函数，旧分支原样保留。
+fn decode_record_v1(value: Value, line_number: usize) -> Result<SessionRecord, SessionError> {
+    serde_json::from_value(value).map_err(|_| SessionError::InvalidRecord { line: line_number })
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 //! 生命周期事件总线（ADR-0016 第 8/9 条）：内核廉价发射，订阅者消费。
 //!
-//! 本 change（lifecycle-hooks）只落三个生命周期点：SessionStart / PreToolUse /
-//! PostToolUse。事件 schema 自带 span 缝（耗时 / 尝试计数），为 trace 订阅者留足；
-//! 不复制完整工具输入输出 payload（按引用关联，宪法 Article 4 口径）。
+//! 事件全景（7 种）：三个生命周期点 SessionStart / PreToolUse / PostToolUse
+//! （lifecycle-hooks），加审计域四个——授权决策、后台任务 started/exited、
+//! provider 回合完成（audit-event-stream）。事件 schema 自带 span 缝（耗时 /
+//! 尝试计数）；不复制完整工具输入输出 payload（按引用关联，宪法 Article 4
+//! 口径）。订阅者形态见 ADR-0016 第 9 条；落盘骨架共享在 sink 模块（收敛F）。
 
 use serde_json::{Value, json};
 
@@ -25,6 +27,21 @@ pub enum EventKind {
 
 impl EventKind {
     /// 配置文件里的字面量（hooks.json 的 `on` 字段）。
+    /// 字符串解析（收敛F/P3 单源）：hooks.json 的 "on" 字段委托此处，
+    /// 事件字面量不再两处手写；未知值返回 None 由调用方给类型化错误。
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "session_start" => Self::SessionStart,
+            "pre_tool_use" => Self::PreToolUse,
+            "post_tool_use" => Self::PostToolUse,
+            "authorization_decision" => Self::AuthorizationDecision,
+            "background_task_started" => Self::BackgroundTaskStarted,
+            "background_task_exited" => Self::BackgroundTaskExited,
+            "provider_completed" => Self::ProviderCompleted,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             EventKind::SessionStart => "session_start",
@@ -52,12 +69,12 @@ pub struct LifecycleEvent {
     /// 决策来源（application_tier / hook_veto / approval_cache / approval_interceptor）。None = 非决策事件。
     pub decision_source: Option<&'static str>,
     /// 后台任务标识 / provider 回合输出 token 摘要（事件专属载荷）。
-    pub detail: Option<AuditDetail>,
+    pub detail: Option<EventPayload>,
 }
 
 /// 决策 / 生命周期事件的专属载荷（只含摘要，不含原文与凭据）。
 #[derive(Debug, Clone)]
-pub enum AuditDetail {
+pub enum EventPayload {
     /// 后台任务：表内序号 + 退出码（None = 不可等待，视为已退出无码）。
     BackgroundTask {
         task_id: u64,
@@ -68,6 +85,32 @@ pub enum AuditDetail {
         model: String,
         output_tokens: Option<u64>,
     },
+}
+
+impl EventPayload {
+    /// detail → JSON 对象的字段映射单源（收敛F）：通用 to_json 与审计落盘
+    /// 共用同一实现，events 加字段不再要求人肉同步 audit 侧。
+    pub(crate) fn as_object(&self) -> serde_json::Map<String, Value> {
+        let mut object = serde_json::Map::new();
+        match self {
+            EventPayload::BackgroundTask { task_id, exit_code } => {
+                object.insert("task_id".to_owned(), json!(task_id));
+                if let Some(code) = exit_code {
+                    object.insert("exit_code".to_owned(), json!(code));
+                }
+            }
+            EventPayload::ProviderTurn {
+                model,
+                output_tokens,
+            } => {
+                object.insert("model".to_owned(), json!(model));
+                if let Some(tokens) = output_tokens {
+                    object.insert("output_tokens".to_owned(), json!(tokens));
+                }
+            }
+        }
+        object
+    }
 }
 
 impl LifecycleEvent {
@@ -148,7 +191,7 @@ impl LifecycleEvent {
             attempt: 1,
             decision: None,
             decision_source: None,
-            detail: Some(AuditDetail::BackgroundTask { task_id, exit_code }),
+            detail: Some(EventPayload::BackgroundTask { task_id, exit_code }),
         }
     }
 
@@ -162,7 +205,7 @@ impl LifecycleEvent {
             attempt: 1,
             decision: None,
             decision_source: None,
-            detail: Some(AuditDetail::ProviderTurn {
+            detail: Some(EventPayload::ProviderTurn {
                 model: model.to_owned(),
                 output_tokens,
             }),
@@ -193,23 +236,11 @@ impl LifecycleEvent {
         if let Some(source) = self.decision_source {
             object.insert("decision_source".to_owned(), json!(source));
         }
-        match &self.detail {
-            Some(AuditDetail::BackgroundTask { task_id, exit_code }) => {
-                object.insert("task_id".to_owned(), json!(task_id));
-                if let Some(code) = exit_code {
-                    object.insert("exit_code".to_owned(), json!(code));
-                }
+        if let Some(detail) = &self.detail {
+            // detail 字段映射单源（收敛F）：审计行与通用 JSON 同一实现。
+            for (key, item) in detail.as_object() {
+                object.insert(key, item);
             }
-            Some(AuditDetail::ProviderTurn {
-                model,
-                output_tokens,
-            }) => {
-                object.insert("model".to_owned(), json!(model));
-                if let Some(tokens) = output_tokens {
-                    object.insert("output_tokens".to_owned(), json!(tokens));
-                }
-            }
-            None => {}
         }
         value
     }
@@ -292,6 +323,16 @@ pub(crate) fn emit_authorization_decision(
 }
 
 /// 输入摘要前缀：SHA-256 前 16 位十六进制（不复制完整 payload）。
+/// digest 已串形态的 16 hex 截断单源（收敛F）：trace/audit 落盘前统一走
+/// 这里，不再各自持有截断长度常量。
+/// digest 前缀长度（16 hex 字符 = 8 字节哈希）：足以关联会话树记录，
+/// 降低敏感面；trace/audit 的落盘前缀同此常量。
+const DIGEST_PREFIX_LEN: usize = 16;
+
+pub fn truncate_digest(digest: &str) -> String {
+    digest.chars().take(DIGEST_PREFIX_LEN).collect()
+}
+
 pub fn digest_prefix(input: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

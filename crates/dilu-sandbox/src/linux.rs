@@ -237,8 +237,9 @@ mod linux_impl {
             let mut target_argv = Vec::with_capacity(1 + command.args.len());
             target_argv.push(command.program.as_os_str().as_encoded_bytes().to_vec());
             for arg in &command.args {
-                // CommandSpec.args 是 Vec<String>；转字节向量给 helper argv。
-                target_argv.push(arg.as_bytes().to_vec());
+                // CommandSpec.args 是 OsString（收敛K）：原始字节直达 helper
+                // argv，非 UTF-8 参数不再被改写。
+                target_argv.push(arg.as_encoded_bytes().to_vec());
             }
             let request = HelperRequest {
                 version: HELPER_PROTOCOL_VERSION,
@@ -721,7 +722,7 @@ mod parent_unrestricted_test {
         std::fs::copy(probe_path(), &staged).expect("stage probe into workspace");
         let spec = CommandSpec {
             program: staged,
-            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            args: args.iter().map(std::ffi::OsString::from).collect(),
             cwd: policy.workspace.clone(),
             environment: Vec::new(),
         };
@@ -771,7 +772,7 @@ mod parent_unrestricted_test {
         let blocked_path = outside.path().join("child-write-probe");
         let spec = CommandSpec {
             program: PathBuf::from("/usr/bin/touch"),
-            args: vec![blocked_path.to_string_lossy().into_owned()],
+            args: vec![std::ffi::OsString::from(&blocked_path)],
             cwd: workspace.clone(),
             environment: Vec::new(),
         };
@@ -796,7 +797,10 @@ mod parent_unrestricted_test {
         let marker = outside.path().join("target-never-ran");
         let spec = CommandSpec {
             program: probe_path(),
-            args: vec!["write".to_owned(), marker.to_string_lossy().into_owned()],
+            args: vec![
+                std::ffi::OsString::from("write"),
+                std::ffi::OsString::from(marker.to_string_lossy().into_owned()),
+            ],
             cwd: workspace.clone(),
             environment: Vec::new(),
         };
@@ -825,7 +829,10 @@ mod parent_unrestricted_test {
         let policy = default_policy(&file_workspace);
         let spec = CommandSpec {
             program: probe_path(),
-            args: vec!["write".to_owned(), marker.to_string_lossy().into_owned()],
+            args: vec![
+                std::ffi::OsString::from("write"),
+                std::ffi::OsString::from(marker.to_string_lossy().into_owned()),
+            ],
             cwd: dir.path().to_path_buf(),
             environment: Vec::new(),
         };
@@ -843,7 +850,10 @@ mod parent_unrestricted_test {
         let marker = ws.path().join("inner-marker");
         let spec = CommandSpec {
             program: probe_path(),
-            args: vec!["write".to_owned(), marker.to_string_lossy().into_owned()],
+            args: vec![
+                std::ffi::OsString::from("write"),
+                std::ffi::OsString::from(marker.to_string_lossy().into_owned()),
+            ],
             cwd: ws.path().to_path_buf(),
             environment: Vec::new(),
         };

@@ -58,9 +58,10 @@ impl Tool for SearchFilesTool {
             .and_then(Value::as_str)
             .filter(|query| !query.is_empty())
             .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
-        let action = ToolAction::SearchFiles {
-            query: query.to_owned(),
-        };
+        // 动作单源（收敛B）：复用 action() 推导，execute 内不再留第二份构建。
+        let action = self
+            .action(input, context)
+            .ok_or_else(|| ToolError::new(ToolErrorKind::InvalidInput))?;
 
         context.run_authorized(&action, || {
             // 读禁区策略（read-zones）：策略损坏时搜索整体拒绝；命中禁区

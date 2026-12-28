@@ -44,7 +44,9 @@ impl OpenAiCompatibleProvider {
         Ok(Self(OpenAiCompatClient::new(
             format!("{base_url}/chat/completions"),
             api_key,
-            OpenAiCompatConfig::OPENAI,
+            // 本地/网关场景走旧口径档位（P2）：该 provider 正是为不认
+            // OpenAI 新口径的端点存在的，差异配置必须覆盖它。
+            OpenAiCompatConfig::COMPAT,
         )?))
     }
 }

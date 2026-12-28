@@ -1,7 +1,6 @@
 //! 无头端到端冒烟：真实仓库任务（修复 calc.py），走 RuntimeBackend 完整链路。
 use dilu::config::RuntimeConfig;
 use dilu::runtime::RuntimeBackend;
-use dilu::tui::ConversationBackend;
 use std::collections::HashMap;
 
 fn main() {
@@ -25,8 +24,10 @@ fn main() {
         }
     };
     println!("provider={:?}", config.provider_id());
+    // 无头专用入口（headless-runner）：执行类动作 fail-closed 立即拒绝，
+    // 不经交互审批网关（ad15d62 收敛遗留回补：旧例走 respond 交互路径）。
     match backend
-        .respond("Fix the bug in calc.py: add() must return the sum of a and b. Read the file first, then edit it.".to_owned())
+        .respond_headless("Fix the bug in calc.py: add() must return the sum of a and b. Read the file first, then edit it.".to_owned())
     {
         Ok(reply) => println!("REPLY: {reply}"),
         Err(error) => {
