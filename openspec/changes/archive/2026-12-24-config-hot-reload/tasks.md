@@ -18,5 +18,5 @@
 - [x] 2.1 外部变更重读发 `approval_cache` 来源 `reloaded` 标记事件（经既有 event_bus 缝）。
 - [x] 2.2 specs delta：approval-cache ADDED Requirement「Cache file hot reload」
       （保留全部原有 Requirement 与 Scenario 名）。
-- [ ] 2.3 `openspec validate --strict config-hot-reload` 通过（已过）；独立评审通过后归档 +
+- [x] 2.3 `openspec validate --strict config-hot-reload` 通过（已过）；独立评审通过后归档 +
       ROADMAP 回写。

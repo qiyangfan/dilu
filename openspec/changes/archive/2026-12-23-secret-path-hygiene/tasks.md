@@ -21,6 +21,6 @@
   ②凭据拒读补 `emit_credential_denial`（source=credential_policy 落 denied，
   新测试 credential_denial_emits_denied_decision_with_policy_source 钉住，
   spec 同步补 AND 子句）；P2 两条记入 design D3b 台账
-- [ ] 7. 归档 + ROADMAP 勒稽回写 + 闭环提交（make check 全绿后）
-- [ ] 7. 修复评审问题；strict 校验 OpenSpec、归档本 change、ROADMAP M2
+- [x] 7. 归档 + ROADMAP 勒稽回写 + 闭环提交（make check 全绿后）
+- [x] 7. 修复评审问题；strict 校验 OpenSpec、归档本 change、ROADMAP M2
   密钥减法条目勾稽回写

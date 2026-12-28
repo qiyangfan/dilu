@@ -18,4 +18,4 @@
       32 KiB 虚指 → 改为「正文按需自取，索引行描述截断 160 字符」；P2 无闭合围栏宽松
       接受 → parse_frontmatter 改为耗尽未遇闭合返回 None + 测试；P2 IO Err 场景无测试
       → 接受现状，spec 注明由 runtime .ok() 兜底。）
-- [ ] 2.4 归档本 change，ROADMAP M1「技能开放标准兼容」勾稽回写。
+- [x] 2.4 归档本 change，ROADMAP M1「技能开放标准兼容」勾稽回写。

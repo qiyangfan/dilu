@@ -29,7 +29,7 @@
       共享；`cargo test -p dilu --locked` 43 测试全绿。）
 - [x] 2.2 workspace 全量测试 + clippy + fmt + `openspec validate --strict`。
       （workspace 228 passed / 0 failed；clippy -D warnings 绿；fmt 绿；strict 绿。）
-- [ ] 2.3 独立评审（无外发路径 + 无 payload 复制 + fail-open 边界）。
+- [x] 2.3 独立评审（无外发路径 + 无 payload 复制 + fail-open 边界）。
 - [x] 2.5 评审返工：P1-1 pre span 生产路径 emit + 真实链路集成测试；P2-1 open 失败降级；
       P2-2 文件名口径收敛 trace-<pid>；P2-3 补 runtime 级装配测试（无配置无文件 / enabled 落行）；
       P3-1 .gitignore trace 产物。

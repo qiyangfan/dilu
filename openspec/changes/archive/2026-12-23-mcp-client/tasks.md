@@ -40,5 +40,5 @@
       （结论 OK with notes：无 P0/P1；P2-1 坏工具名拖垮服务器→已改跳过式 + 测试；
       P2-2 超时常量无出处→design D4a 备案；P2-3 错误类别误标→新增 InvalidInput kind；
       P2-4 Box::leak 取舍→维持注释备案，M2 治理时复评。）
-- [ ] 3.3 `make check` 全量后归档本 change，ROADMAP「MCP 支持」条目勾稽回写（OAuth 部分
+- [x] 3.3 `make check` 全量后归档本 change，ROADMAP「MCP 支持」条目勾稽回写（OAuth 部分
       标注 M2 HTTP 传输 + 服务器治理范围）。

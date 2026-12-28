@@ -24,7 +24,7 @@
 - [x] 2.3 workspace 全量测试 + clippy + fmt + `openspec validate --strict`。
       （workspace 232 passed / 0 failed；clippy -D warnings 0 error；fmt 绿；strict 绿。）
 - [x] 2.4 独立评审（append-only 红线 + 旧会话兼容 + 导出无凭据）。
-- [ ] 2.5 归档本 change（随首个闭环提交一并处理），ROADMAP M1「会话分叉 / 导出」勾稽回写。
+- [x] 2.5 归档本 change（随首个闭环提交一并处理），ROADMAP M1「会话分叉 / 导出」勾稽回写。
       复评 MERGE（rework-review-output.md）；P2 契约文字已修订，4 个 P3 已修（含
       drain 毒化即时禁用）。
 - [x] 2.6 评审返工（review-output.md BLOCK→复评通过 MERGE 附 notes；P2 契约文字已随本条修订）：P1-1 fork 后落 branch 标记 +

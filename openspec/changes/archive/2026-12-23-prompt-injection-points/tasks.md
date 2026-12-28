@@ -25,4 +25,4 @@
 - [x] 4.1 `openspec validate prompt-injection-points --strict` 通过。
 - [x] 4.2 独立评审（自然边界语义 + append-only + 打断交互 + 双队列去重）：review-output.md，初判 BLOCK。
 - [x] 4.3 评审返工一轮（F1 去重改判 / F2 勾稽更正 / F3 措辞降格 / F4 补测 / F5 单次 load）；复验与归档见下。
-- [ ] 4.4 复验（fresh reviewer 复审 BLOCK 项）通过后归档本 change，ROADMAP M1「合适时机插入」勾稽回写。
+- [x] 4.4 复验（fresh reviewer 复审 BLOCK 项）通过后归档本 change，ROADMAP M1「合适时机插入」勾稽回写。
