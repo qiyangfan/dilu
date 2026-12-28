@@ -346,7 +346,7 @@ fn code_mode_caps_command_runtime_to_remaining_budget() -> std::io::Result<()> {
     let ws = TempWorkspace::new()?;
     let mut registry = PluginRegistry::default();
     registry
-        .register(dilu_core::tools::BashTool::new("/bin/sh", Vec::new()))
+        .register(dilu_core::tools::BashTool::new("bash", Vec::new()))
         .expect("register bash tool");
     let registry = std::sync::Arc::new(registry);
     let tool = CodeModeTool::new(CodeModeLimits {
