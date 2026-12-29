@@ -159,7 +159,7 @@ The interface SHALL exit on `Ctrl+C` when idle. While busy, the first `Ctrl+C` S
 - **THEN** the current turn is interrupted without exiting the process
 
 ### Requirement: TUI SHALL close approval and usage prompts with consistent keys
-While approval is pending, `y` SHALL approve and `n` or `Esc` SHALL decline. An interrupt key while approval is pending SHALL decline the request before interrupting so no approval stays blocked. `Esc` SHALL close the usage panel without changing the prompt or transcript.
+While approval is pending, `y` SHALL approve and `n` or `Esc` SHALL decline. An interrupt key SHALL decline the request before interrupting the turn. When no approval is pending, `Esc` SHALL close the usage panel only while no turn is busy; `Esc` or `Ctrl+I` SHALL interrupt a busy turn even while the usage panel is open.
 
 #### Scenario: Approve a pending request
 - **GIVEN** an approval request is pending
@@ -173,16 +173,26 @@ While approval is pending, `y` SHALL approve and `n` or `Esc` SHALL decline. An 
 
 #### Scenario: Interrupt while approval is pending
 - **GIVEN** an approval request is pending and a turn is busy
-- **WHEN** the user presses an interrupt key
+- **WHEN** the user presses `Esc`, `Ctrl+I`, or `Ctrl+C`
 - **THEN** the request is declined before the turn is interrupted, so the waiting approval does not remain blocked
 
 #### Scenario: Close usage details with Esc
-- **GIVEN** the usage detail panel is open
+- **GIVEN** the usage detail panel is open, no approval is pending, and no turn is busy
 - **WHEN** the user presses `Esc`
 - **THEN** the panel closes and the prompt and transcript remain unchanged
 
+#### Scenario: Interrupt while usage details are open
+- **GIVEN** the usage detail panel is open, no approval is pending, and a turn is busy
+- **WHEN** the user presses `Esc` or `Ctrl+I`
+- **THEN** the turn is interrupted and the usage detail panel remains open
+
+#### Scenario: Show the interrupt action while usage details are open
+- **GIVEN** the usage detail panel is open and a turn is busy
+- **WHEN** the TUI renders its panel and footer hints
+- **THEN** it identifies `Esc` as interrupt and `Ctrl+O` as the way to close the panel
+
 ### Requirement: TUI SHALL present conversation, input, status, and usage with distinct visual regions
-The interface SHALL render a status header, a bordered conversation transcript with role labels, an input area with an empty-state prompt and insertion marker, and a two-line footer containing state-appropriate key hints and the usage summary. The latest visible content SHALL remain reachable in narrow terminals for long transcripts.
+The TUI SHALL present conversation, input, status, and usage with a restrained, content-first visual hierarchy. Its layout SHALL adapt to terminal width and height so the current input, actionable status, and latest conversation remain visible; lower-priority hints SHALL NOT displace them. The latest visible content SHALL remain reachable in narrow terminals for long transcripts.
 
 #### Scenario: Render distinct regions
 - **GIVEN** the TUI has transcript messages and an input state
@@ -192,9 +202,79 @@ The interface SHALL render a status header, a bordered conversation transcript w
 #### Scenario: Show state-specific footer hints
 - **GIVEN** the TUI is idle, busy, or has the usage panel open
 - **WHEN** the footer is drawn
-- **THEN** its key hints match the actions available in that state and the usage summary remains visible when the panel is closed
+- **THEN** its hints match actions available in that state, and narrower terminals prioritize actionable hints over secondary usage details
 
 #### Scenario: Keep latest transcript visible in a narrow terminal
-- **GIVEN** a transcript contains long wrapped text that exceeds the visible conversation area
-- **WHEN** the interface redraws in a narrow terminal
-- **THEN** the latest transcript line is visible rather than scrolled past the content
+- **GIVEN** a transcript contains long wrapped text that exceeds the visible conversation area or the terminal height is small
+- **WHEN** the interface redraws
+- **THEN** the latest transcript line, current input, and actionable status remain visible without text being hidden behind fixed regions
+
+#### Scenario: Keep role and status styling readable in a narrow terminal
+- **GIVEN** the terminal is too narrow to display all optional labels or hints
+- **WHEN** the interface redraws
+- **THEN** it keeps message content and the current actionable state readable before secondary decoration or hints
+
+### Requirement: TUI SHALL use consistent terminal-native visual styling
+The TUI SHALL distinguish conversation roles and interaction states through consistent text emphasis, spacing, and restrained semantic color. It SHALL respect the terminal's default foreground and background and SHALL NOT rely on color alone to communicate a role or state.
+
+#### Scenario: Distinguish message roles and states
+- **GIVEN** the transcript contains user, assistant, system, approval, or error messages
+- **WHEN** the TUI renders the transcript
+- **THEN** each role or state is identifiable from its label and presentation even when colors are unavailable
+
+#### Scenario: Respect terminal colors
+- **GIVEN** the terminal provides its own foreground and background colors
+- **WHEN** the TUI renders ordinary message text and empty space
+- **THEN** it preserves those defaults and uses color only for limited semantic emphasis
+
+### Requirement: TUI SHALL present pending approval as a focused decision area
+While an approval is pending, the TUI SHALL display the request text and the existing approval and denial actions in a distinct area directly above the composer. The user SHALL be able to identify what is being approved without relying on color. Any reviewer rationale is advisory and SHALL NOT be presented as the decision.
+
+#### Scenario: Show the pending approval request
+- **GIVEN** an approval request is pending
+- **WHEN** the TUI redraws
+- **THEN** the approval area shows the request text and `y` approve / `n` or `Esc` deny actions before the user responds
+
+#### Scenario: Preserve the approval decision on a compact terminal
+- **GIVEN** an approval request is pending and terminal space is limited
+- **WHEN** the TUI redraws
+- **THEN** it keeps the request, decision actions, and input visible before older transcript content, usage details, or secondary hints
+
+### Requirement: TUI supports keyboard approval selection
+While approval is pending, the TUI SHALL show deny and approve actions, focus deny by default, and support Up/Down navigation with Enter to execute the focused action.
+
+#### Scenario: Default focus is deny
+- **GIVEN** an approval request becomes pending
+- **WHEN** the TUI displays the approval actions
+- **THEN** deny is focused and Enter declines unless the user moves focus
+
+#### Scenario: Move focus with the arrow keys
+- **GIVEN** an approval request is pending
+- **WHEN** the user presses Up or Down
+- **THEN** focus moves between deny and approve without resolving the request
+
+#### Scenario: Execute the focused action
+- **GIVEN** an approval request is pending
+- **WHEN** the user presses Enter
+- **THEN** the focused action resolves the request
+
+### Requirement: TUI supports mouse approval selection
+While approval is pending, left-clicking an approval action SHALL execute it, and clicking outside the actions SHALL leave the request pending. Mouse capture SHALL be enabled only while approval is pending.
+
+#### Scenario: Click an approval action
+- **GIVEN** an approval request is pending
+- **WHEN** the user left-clicks approve or deny
+- **THEN** the matching action resolves the request
+
+#### Scenario: Ignore clicks outside approval actions
+- **GIVEN** an approval request is pending
+- **WHEN** the user left-clicks outside the deny and approve actions
+- **THEN** the request remains pending and neither action is executed
+
+### Requirement: TUI prioritizes pending approval over usage closure
+If approval and usage are both open, `Esc` or `Ctrl+I` SHALL decline approval before other usage-view handling, interrupt a busy turn, and leave the usage panel open.
+
+#### Scenario: Decline approval before closing usage details
+- **GIVEN** an approval request and the usage detail panel are both open while a turn is busy
+- **WHEN** the user presses `Esc` or `Ctrl+I`
+- **THEN** the approval is declined, the turn is interrupted, and the usage detail panel remains open

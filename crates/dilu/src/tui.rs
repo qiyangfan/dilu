@@ -6,12 +6,15 @@ use std::time::Duration;
 
 use crossterm::ExecutableCommand;
 use crossterm::cursor::{Hide, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, HorizontalAlignment, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
@@ -161,17 +164,25 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     };
 
     loop {
-        terminal.draw(|frame| render(frame, &app))?;
         drain_backend_results(&mut app, &result_receiver, &command_sender);
         drain_approval_requests(&mut app, approval_channel.as_ref());
         if app.should_quit {
             break;
         }
-        if event::poll(Duration::from_millis(50))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            route_key(&mut app, key, &command_sender, approval_channel.as_ref());
+        terminal_session.set_mouse_capture(app.pending_approval.is_some())?;
+        let size = terminal.size()?;
+        let area = Rect::new(0, 0, size.width, size.height);
+        terminal.draw(|frame| render(frame, &app))?;
+        if event::poll(Duration::from_millis(50))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    route_key(&mut app, key, &command_sender, approval_channel.as_ref());
+                }
+                Event::Mouse(mouse) => {
+                    route_mouse(&mut app, mouse, area, approval_channel.as_ref())
+                }
+                _ => {}
+            }
         }
     }
 
@@ -382,9 +393,30 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         app.usage_scroll = 0;
         return;
     }
+    // 硬打断优先于用量面板；Esc 仅在空闲时关闭面板，忙时必须停下当前回合。
+    if key.code == KeyCode::Esc {
+        if app.busy {
+            if let Some(handle) = app.interrupt_handle.as_ref() {
+                handle.trigger();
+            }
+            app.status = "Interrupting...".to_string();
+        } else if app.usage_panel_open {
+            app.usage_panel_open = false;
+        }
+        return;
+    }
+    if key.code == KeyCode::Char('i') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if app.busy {
+            if let Some(handle) = app.interrupt_handle.as_ref() {
+                handle.trigger();
+            }
+            app.status = "Interrupting...".to_string();
+        }
+        return;
+    }
     // 用量面板是模态视图：打开时接受滚动/翻页/Home 与 Esc 关闭，其他按键一律吞掉，
     // 防止字符输入、回车、Backspace 或会话快捷键在查看面板时改动会话。
-    // Ctrl+C / Ctrl+D 在进入这里之前已处理，仍可退出进程。
+    // Ctrl+C / Ctrl+D 与硬打断键在进入这里之前已处理。
     if app.usage_panel_open {
         match key.code {
             KeyCode::Esc => app.usage_panel_open = false,
@@ -394,26 +426,6 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             KeyCode::PageDown => app.usage_scroll = app.usage_scroll.saturating_add(8),
             KeyCode::Home => app.usage_scroll = 0,
             _ => {}
-        }
-        return;
-    }
-    // Esc：回合进行中打断当前回合；不忙无操作。
-    if key.code == KeyCode::Esc {
-        if app.busy
-            && let Some(handle) = app.interrupt_handle.as_ref()
-        {
-            handle.trigger();
-            app.status = "Interrupting...".to_string();
-        }
-        return;
-    }
-    // 硬打断：用户主权，忙时触发即生效，不忙无操作；不可被退出确认拦截。
-    if key.code == KeyCode::Char('i') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        if app.busy
-            && let Some(handle) = app.interrupt_handle.as_ref()
-        {
-            handle.trigger();
-            app.status = "Interrupting...".to_string();
         }
         return;
     }
@@ -510,24 +522,185 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
 }
 
 fn render(frame: &mut Frame<'_>, app: &AppState) {
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(3),
-            Constraint::Length(2),
-        ])
-        .split(frame.area());
+    let area = frame.area();
+    let approval_request = app.pending_approval.as_deref();
+    let areas = layout_areas(area, app);
     let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
 
     render_header(frame, areas[0], app);
     render_transcript(frame, areas[1], app);
-    render_input(frame, areas[2], app);
-    render_footer(frame, areas[3], app, snapshot.as_ref());
-    if app.usage_panel_open {
-        render_usage_panel(frame, areas[1], snapshot.as_ref(), app.usage_scroll);
+    if let Some(request) = approval_request {
+        render_approval_panel(frame, areas[2], request, app.approval_focus);
     }
+    render_input(frame, areas[3], app);
+    render_footer(frame, areas[4], app, snapshot.as_ref());
+    if app.usage_panel_open {
+        render_usage_panel(
+            frame,
+            areas[1],
+            snapshot.as_ref(),
+            app.usage_scroll,
+            app.busy,
+        );
+    }
+}
+
+fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
+    let approval_request = app.pending_approval.as_deref();
+    let footer_height = if approval_request.is_some() {
+        0
+    } else if area.height >= 8 && area.width >= 40 {
+        2
+    } else if area.height >= 7 && area.width >= 20 {
+        1
+    } else {
+        0
+    };
+    let input_height = if area.height >= 4 {
+        2
+    } else if area.height >= 2 {
+        1
+    } else {
+        0
+    };
+    let header_height = u16::from(area.height >= 3 && approval_request.is_none());
+    let approval_height = approval_panel_height(area, input_height, approval_request);
+    let areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_height),
+            Constraint::Min(if approval_request.is_some() { 0 } else { 1 }),
+            Constraint::Length(approval_height),
+            Constraint::Length(input_height),
+            Constraint::Length(footer_height),
+        ])
+        .split(area);
+    [areas[0], areas[1], areas[2], areas[3], areas[4]]
+}
+
+fn approval_panel_height(area: Rect, input_height: u16, request: Option<&str>) -> u16 {
+    let Some(request) = request else {
+        return 0;
+    };
+    let content_width = usize::from(area.width.max(1));
+    let request_rows = request
+        .lines()
+        .map(|line| Line::from(line).width().max(1).div_ceil(content_width))
+        .sum::<usize>()
+        .max(1);
+    let required_height = u16::try_from(request_rows.saturating_add(2)).unwrap_or(u16::MAX);
+    required_height.min(area.height.saturating_sub(input_height))
+}
+
+fn render_approval_panel(frame: &mut Frame<'_>, area: Rect, request: &str, focus: ApprovalFocus) {
+    if area.height == 0 {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(Span::styled(
+            "Approval",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(block, area);
+
+    let action_height = u16::from(area.height >= 2);
+    let request_area = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1 + action_height),
+    };
+    if request_area.height > 0 {
+        frame.render_widget(
+            Paragraph::new(request).wrap(Wrap { trim: false }),
+            request_area,
+        );
+    }
+    if let Some(action_area) = approval_action_row(area) {
+        let focused_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let normal_style = Style::default().fg(Color::Yellow);
+        let deny = if focus == ApprovalFocus::Deny {
+            "> Deny"
+        } else {
+            "  Deny"
+        };
+        let approve = if focus == ApprovalFocus::Approve {
+            "> Approve"
+        } else {
+            "  Approve"
+        };
+        let actions = Line::from(vec![
+            Span::styled(
+                deny,
+                if focus == ApprovalFocus::Deny {
+                    focused_style
+                } else {
+                    normal_style
+                },
+            ),
+            Span::raw(" "),
+            Span::styled(
+                approve,
+                if focus == ApprovalFocus::Approve {
+                    focused_style
+                } else {
+                    normal_style
+                },
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(actions).alignment(HorizontalAlignment::Center),
+            action_area,
+        );
+    }
+}
+
+fn approval_action_row(area: Rect) -> Option<Rect> {
+    (area.height >= 2).then_some(Rect {
+        x: area.x,
+        y: area.y.saturating_add(area.height.saturating_sub(1)),
+        width: area.width,
+        height: 1,
+    })
+}
+
+fn approval_action_regions(area: Rect) -> (Rect, Rect) {
+    let row_width = area.width.min(16);
+    let row_x = area
+        .x
+        .saturating_add(area.width.saturating_sub(row_width) / 2);
+    let deny_width = row_width.min(6);
+    let approve_width = row_width.saturating_sub(7).min(9);
+    (
+        Rect {
+            x: row_x,
+            y: area.y,
+            width: deny_width,
+            height: area.height,
+        },
+        Rect {
+            x: row_x.saturating_add(7),
+            y: area.y,
+            width: approve_width,
+            height: area.height,
+        },
+    )
+}
+
+fn point_in_rect(rect: Rect, column: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -540,33 +713,45 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         ("●", Color::Green)
     };
-    let line = Line::from(vec![
-        Span::styled(
-            " dilu ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(dot, Style::default().fg(dot_color)),
-        Span::raw(" "),
-        Span::styled(
-            app.status.as_str(),
-            Style::default()
-                .fg(if app.busy { Color::Yellow } else { Color::Gray })
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
+    let status = Span::styled(
+        app.status.as_str(),
+        Style::default()
+            .fg(if app.busy { Color::Yellow } else { Color::Gray })
+            .add_modifier(Modifier::BOLD),
+    );
+    let line = if area.width < 30 {
+        Line::from(vec![
+            Span::styled(dot, Style::default().fg(dot_color)),
+            Span::raw(" "),
+            status,
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                " dilu ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(dot, Style::default().fg(dot_color)),
+            Span::raw(" "),
+            status,
+        ])
+    };
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let mut transcript = Vec::new();
-    for (index, message) in app.messages.iter().enumerate() {
-        if index > 0 {
-            transcript.push(Line::from(""));
-        }
+    let mut transcript = vec![Line::from(Span::styled(
+        "Conversation",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    for message in &app.messages {
+        transcript.push(Line::from(""));
         transcript.push(Line::from(vec![
             Span::styled(
                 format!("{} ", message.role.icon()),
@@ -581,7 +766,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
-        let content_style = Style::default().fg(message.role.content_color());
+        let content_style = message.role.content_style();
         transcript.extend(
             message
                 .content
@@ -589,33 +774,21 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 .map(|line| Line::from(Span::styled(format!("  {line}"), content_style))),
         );
     }
-    if transcript.is_empty() {
+    if app.messages.is_empty() {
         transcript.push(Line::from(Span::styled(
             "  Start a conversation by typing below.",
             Style::default().fg(Color::DarkGray),
         )));
     }
-    // Paragraph 在块内部换行，可用宽度只扣左右边框（2 列），不是块外侧总宽。
-    let content_width = usize::from(area.width.saturating_sub(2).max(1));
-    let content_height = usize::from(area.height.saturating_sub(2));
+    let content_width = usize::from(area.width.max(1));
+    let content_height = usize::from(area.height);
     let total_lines = transcript
         .iter()
         .map(|line| line.width().max(1).div_ceil(content_width))
         .sum::<usize>();
     let scroll = u16::try_from(total_lines.saturating_sub(content_height)).unwrap_or(u16::MAX);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(
-            " Conversation ",
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::BOLD),
-        ));
     frame.render_widget(
         Paragraph::new(transcript)
-            .block(block)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
         area,
@@ -623,7 +796,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let input_width = usize::from(area.width.saturating_sub(2));
+    let input_width = usize::from(area.width);
     // 插入符占 1 列：可视宽只剩 1 列时它会把提示词结尾完全挤出去，此时不追加；
     // 其余宽度照常追加，滚动量保持结尾 + 插入符可见。
     let (input_line, input_style, border_color, title) = if app.input.is_empty() {
@@ -639,11 +812,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             } else {
                 Color::Cyan
             },
-            if app.pending_approval.is_some() {
-                " Approval "
-            } else {
-                " Prompt "
-            },
+            " Prompt ",
         )
     } else {
         let mut line = app.input.clone();
@@ -658,11 +827,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             } else {
                 Color::Cyan
             },
-            if app.pending_approval.is_some() {
-                " Approval "
-            } else {
-                " Prompt "
-            },
+            " Prompt ",
         )
     };
     let input_scroll = if input_width == 0 {
@@ -675,16 +840,20 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
         )
         .unwrap_or(u16::MAX)
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .title(Span::styled(
-            title,
-            Style::default()
-                .fg(border_color)
-                .add_modifier(Modifier::BOLD),
-        ));
+    let block = if area.height > 1 {
+        Block::default()
+            .borders(Borders::TOP)
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(border_color))
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(border_color)
+                    .add_modifier(Modifier::BOLD),
+            ))
+    } else {
+        Block::default()
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(input_line, input_style))
             .block(block)
@@ -699,10 +868,15 @@ fn render_footer(
     app: &AppState,
     snapshot: Option<&UsageSnapshot>,
 ) {
+    if area.height == 0 {
+        return;
+    }
     let hints = if app.exit_requested {
         " Finishing current turn and exiting..."
     } else if app.pending_approval.is_some() {
         " y approve · n / Esc deny "
+    } else if app.usage_panel_open && app.busy {
+        " Esc interrupt · Ctrl+O close · arrows scroll "
     } else if app.usage_panel_open {
         " Ctrl+O / Esc close · arrows scroll "
     } else if app.busy {
@@ -710,13 +884,20 @@ fn render_footer(
     } else {
         " Enter send · Ctrl+C exit · Ctrl+O usage · Ctrl+D exit "
     };
-    let lines = vec![
-        Line::from(Span::styled(
-            usage_footer_text(snapshot),
+    let lines = if area.height >= 2 {
+        vec![
+            Line::from(Span::styled(
+                usage_footer_text(snapshot),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            hints,
             Style::default().fg(Color::DarkGray),
-        )),
-        Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
-    ];
+        ))]
+    };
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -897,6 +1078,7 @@ fn render_usage_panel(
     area: ratatui::layout::Rect,
     snapshot: Option<&UsageSnapshot>,
     scroll: u16,
+    busy: bool,
 ) {
     let mut lines = vec![Line::from(
         "Scope: this process only, includes subagents and summary calls; not persisted.",
@@ -927,6 +1109,11 @@ fn render_usage_panel(
     let max_scroll = total.saturating_sub(height);
     let scroll = scroll.min(max_scroll);
     frame.render_widget(Clear, area);
+    let controls = if busy {
+        "Usage (Ctrl+O closes · Esc interrupts)"
+    } else {
+        "Usage (Ctrl+O / Esc closes)"
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .block(
@@ -935,7 +1122,7 @@ fn render_usage_panel(
                     .border_type(BorderType::Rounded)
                     .border_style(Style::default().fg(Color::Cyan))
                     .title(Span::styled(
-                        " Usage (Ctrl+O / Esc closes) ",
+                        format!(" {controls} "),
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
@@ -954,6 +1141,7 @@ enum MessageRole {
     BtwQuestion,
     Assistant,
     System,
+    Approval,
     Error,
 }
 
@@ -965,6 +1153,7 @@ impl MessageRole {
             Self::BtwQuestion => "?",
             Self::Assistant => "●",
             Self::System => "·",
+            Self::Approval => "!",
             Self::Error => "✖",
         }
     }
@@ -975,7 +1164,8 @@ impl MessageRole {
             Self::Queued => "Queued",
             Self::BtwQuestion => "btw",
             Self::Assistant => "Agent",
-            Self::System => "Session",
+            Self::System => "System",
+            Self::Approval => "Approval",
             Self::Error => "Error",
         }
     }
@@ -987,16 +1177,18 @@ impl MessageRole {
             Self::BtwQuestion => Color::Yellow,
             Self::Assistant => Color::Cyan,
             Self::System => Color::DarkGray,
+            Self::Approval => Color::Yellow,
             Self::Error => Color::Red,
         }
     }
 
-    const fn content_color(self) -> Color {
+    fn content_style(self) -> Style {
         match self {
-            Self::User | Self::Assistant => Color::White,
-            Self::Queued | Self::BtwQuestion => Color::Yellow,
-            Self::System => Color::DarkGray,
-            Self::Error => Color::Red,
+            Self::Approval => Style::default().fg(Color::Yellow),
+            Self::Error => Style::default().fg(Color::Red),
+            Self::User | Self::Queued | Self::BtwQuestion | Self::Assistant | Self::System => {
+                Style::default()
+            }
         }
     }
 }
@@ -1029,8 +1221,9 @@ struct AppState {
             std::sync::Mutex<std::collections::VecDeque<dilu_core::agent::QueuedInjection>>,
         >,
     >,
-    /// 待审批文案（approval-engine）：Some 时 y/n/Esc 即答；轮询自审批通道。
+    /// 待审批文案（approval-engine）：Some 时启用审批区与交互；轮询自审批通道。
     pending_approval: Option<String>,
+    approval_focus: ApprovalFocus,
     usage_store: Option<Arc<UsageStore>>,
     usage_panel_open: bool,
     usage_scroll: u16,
@@ -1053,9 +1246,26 @@ impl Default for AppState {
             session_actions: None,
             injection_queue: None,
             pending_approval: None,
+            approval_focus: ApprovalFocus::Deny,
             usage_store: None,
             usage_panel_open: false,
             usage_scroll: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ApprovalFocus {
+    #[default]
+    Deny,
+    Approve,
+}
+
+impl ApprovalFocus {
+    fn toggle(self) -> Self {
+        match self {
+            Self::Deny => Self::Approve,
+            Self::Approve => Self::Deny,
         }
     }
 }
@@ -1072,11 +1282,8 @@ fn drain_approval_requests(
         && let Some(text) = channel.try_recv_request()
     {
         app.pending_approval = Some(text);
-        app.messages.push(UiMessage {
-            role: MessageRole::System,
-            content: "Approval needed: approve? [y]es / [n]o".to_string(),
-        });
-        app.status = "Approval needed (y/n).".to_string();
+        app.approval_focus = ApprovalFocus::Deny;
+        app.status = "Approval needed.".to_string();
     }
 }
 
@@ -1091,45 +1298,83 @@ fn route_key(
     if let Some(channel) = approval_channel
         && app.pending_approval.is_some()
     {
-        if matches!(
-            key.code,
-            KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Esc
-        ) {
-            handle_approval_key(app, key, channel);
+        if handle_approval_key(app, key, channel) {
             return;
         }
         if is_interrupt_key(key) {
             resolve_approval(app, channel, dilu_core::approval::PromptOutcome::Declined);
+            if key.code == KeyCode::Esc && !app.busy {
+                return;
+            }
         }
     }
     handle_key(app, key, commands);
 }
 
-fn is_interrupt_key(key: KeyEvent) -> bool {
-    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'i'))
-}
-
-/// 审批键位（approval-engine 3.3）：有请求在等时 y/n/Esc 即答；无请求不拦键。
-fn handle_approval_key(
+fn route_mouse(
     app: &mut AppState,
-    key: KeyEvent,
-    channel: &crate::approval_gate::ApprovalChannel,
+    mouse: MouseEvent,
+    area: Rect,
+    approval_channel: Option<&crate::approval_gate::ApprovalChannel>,
 ) {
-    if app.pending_approval.is_none() {
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left) || app.pending_approval.is_none() {
         return;
     }
-    let outcome = match key.code {
-        KeyCode::Char('y') | KeyCode::Char('Y') => {
-            Some(dilu_core::approval::PromptOutcome::Approved)
-        }
-        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-            Some(dilu_core::approval::PromptOutcome::Declined)
-        }
-        _ => None,
+    let Some(channel) = approval_channel else {
+        return;
+    };
+    let areas = layout_areas(area, app);
+    let Some(action_area) = approval_action_row(areas[2]) else {
+        return;
+    };
+    let (deny_area, approve_area) = approval_action_regions(action_area);
+    let outcome = if point_in_rect(approve_area, mouse.column, mouse.row) {
+        Some(dilu_core::approval::PromptOutcome::Approved)
+    } else if point_in_rect(deny_area, mouse.column, mouse.row) {
+        Some(dilu_core::approval::PromptOutcome::Declined)
+    } else {
+        None
     };
     if let Some(outcome) = outcome {
         resolve_approval(app, channel, outcome);
     }
+}
+
+fn is_interrupt_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::Esc
+        || (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'i')))
+}
+
+/// 审批选择键只处理方向键、Enter 和 y/n；Esc 与 Ctrl+I 继续走硬打断路径。
+fn handle_approval_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    channel: &crate::approval_gate::ApprovalChannel,
+) -> bool {
+    if app.pending_approval.is_none() {
+        return false;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Down => {
+            app.approval_focus = app.approval_focus.toggle();
+        }
+        KeyCode::Enter => {
+            let outcome = match app.approval_focus {
+                ApprovalFocus::Deny => dilu_core::approval::PromptOutcome::Declined,
+                ApprovalFocus::Approve => dilu_core::approval::PromptOutcome::Approved,
+            };
+            resolve_approval(app, channel, outcome);
+        }
+        KeyCode::Char('y' | 'Y') => {
+            resolve_approval(app, channel, dilu_core::approval::PromptOutcome::Approved);
+        }
+        KeyCode::Char('n' | 'N') => {
+            resolve_approval(app, channel, dilu_core::approval::PromptOutcome::Declined);
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn resolve_approval(
@@ -1141,7 +1386,7 @@ fn resolve_approval(
     channel.reply(outcome);
     if let Some(text) = app.pending_approval.take() {
         app.messages.push(UiMessage {
-            role: MessageRole::System,
+            role: MessageRole::Approval,
             content: format!(
                 "Approval {} : {}",
                 if approved { "granted" } else { "denied" },
@@ -1149,6 +1394,7 @@ fn resolve_approval(
             ),
         });
     }
+    app.approval_focus = ApprovalFocus::Deny;
     app.status = if app.busy {
         "Working...".to_string()
     } else {
@@ -1302,6 +1548,7 @@ struct TerminalSession {
     raw_mode_enabled: bool,
     alternate_screen_enabled: bool,
     cursor_hidden: bool,
+    mouse_capture_enabled: bool,
 }
 
 impl TerminalSession {
@@ -1310,6 +1557,7 @@ impl TerminalSession {
             raw_mode_enabled: false,
             alternate_screen_enabled: false,
             cursor_hidden: false,
+            mouse_capture_enabled: false,
         };
         enable_raw_mode()?;
         session.raw_mode_enabled = true;
@@ -1321,13 +1569,35 @@ impl TerminalSession {
         Ok(session)
     }
 
+    fn set_mouse_capture(&mut self, enabled: bool) -> io::Result<()> {
+        if self.mouse_capture_enabled == enabled {
+            return Ok(());
+        }
+        let mut stdout = io::stdout();
+        if enabled {
+            self.mouse_capture_enabled = true;
+            stdout.execute(EnableMouseCapture)?;
+        } else {
+            stdout.execute(DisableMouseCapture)?;
+            self.mouse_capture_enabled = false;
+        }
+        Ok(())
+    }
+
     fn restore(&mut self) -> io::Result<()> {
         let mut first_error = None;
         let mut stdout: Stdout = io::stdout();
+        if self.mouse_capture_enabled {
+            match stdout.execute(DisableMouseCapture) {
+                Ok(_) => self.mouse_capture_enabled = false,
+                Err(error) => first_error = Some(error),
+            }
+        }
         if self.cursor_hidden {
             match stdout.execute(Show) {
                 Ok(_) => self.cursor_hidden = false,
-                Err(error) => first_error = Some(error),
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
             }
         }
         if self.alternate_screen_enabled {
@@ -1463,6 +1733,31 @@ mod tests {
         );
         assert!(handle.is_triggered());
         assert_eq!(app.status, "Interrupting...");
+    }
+
+    #[test]
+    fn usage_panel_does_not_swallow_busy_interrupt_keys() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, _receiver) = mpsc::channel();
+        for key in [
+            super::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            super::KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+        ] {
+            let handle = dilu_core::agent::InterruptFlag::new();
+            let mut app = AppState {
+                busy: true,
+                interrupt_handle: Some(handle.clone()),
+                usage_panel_open: true,
+                ..AppState::default()
+            };
+
+            super::handle_key(&mut app, key, &commands);
+
+            assert!(handle.is_triggered());
+            assert!(app.usage_panel_open);
+        }
     }
 
     #[test]
@@ -1659,6 +1954,435 @@ mod tests {
     }
 
     #[test]
+    fn renderer_labels_message_roles_and_approval_state() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = AppState::default();
+        for (role, content) in [
+            (MessageRole::User, "user body"),
+            (MessageRole::Assistant, "assistant body"),
+            (MessageRole::System, "system body"),
+            (MessageRole::Approval, "approval body"),
+            (MessageRole::Error, "error body"),
+        ] {
+            app.messages.push(super::UiMessage {
+                role,
+                content: content.to_string(),
+            });
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, &app))
+            .expect("draw UI");
+        let output = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        for label in ["You", "Agent", "System", "Approval", "Error"] {
+            assert!(
+                output.contains(label),
+                "missing role label {label:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_approval_shows_request_and_decision_actions() {
+        let app = AppState {
+            pending_approval: Some("approve file write to REQUEST-7FD2".to_string()),
+            status: "Approval needed (y/n).".to_string(),
+            ..AppState::default()
+        };
+
+        for (width, height) in [(60, 12), (24, 8)] {
+            let output = render_tui_text(&app, width, height);
+            assert!(
+                output.contains("REQUEST-7FD2"),
+                "approval request missing at {width}x{height}: {output:?}"
+            );
+            assert!(
+                output.contains("Approve") && output.contains("Deny"),
+                "approval actions missing at {width}x{height}: {output:?}"
+            );
+            let request_position = output.find("REQUEST-7FD2").expect("approval request");
+            let prompt_position = output.find("Prompt").expect("prompt region");
+            assert!(
+                request_position < prompt_position,
+                "approval request should appear above the composer at {width}x{height}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_approval_shows_deny_as_the_default_focus() {
+        let app = AppState {
+            pending_approval: Some("approve file write".to_string()),
+            ..AppState::default()
+        };
+
+        let output = render_tui_text(&app, 60, 12);
+
+        assert!(
+            output.contains("> Deny"),
+            "default deny focus missing: {output:?}"
+        );
+        assert!(
+            output.contains("Approve"),
+            "approve action missing: {output:?}"
+        );
+        assert!(
+            !output.contains("> Approve"),
+            "approve must not be focused by default: {output:?}"
+        );
+    }
+
+    fn run_approval_with_keys(
+        keys: &[crossterm::event::KeyEvent],
+    ) -> dilu_core::approval::PromptOutcome {
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, PromptRequest,
+        };
+        use dilu_core::tools::PermissionTier;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+        let channel = gate.test_channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting = std::thread::spawn(move || {
+            ApprovalGateway::prompt(
+                waiting_gate.as_ref(),
+                PromptRequest {
+                    action_kind: "test".to_string(),
+                    target_digest: None,
+                    summary: "write a file".to_string(),
+                    rationale: None,
+                },
+            )
+        });
+        let started = Instant::now();
+        let request = loop {
+            if let Some(request) = channel.try_recv_request() {
+                break request;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "approval request was not sent"
+            );
+            std::thread::yield_now();
+        };
+
+        let mut app = AppState {
+            pending_approval: Some(request),
+            ..AppState::default()
+        };
+        let (commands, _receiver) = mpsc::channel();
+        for key in keys.iter().copied() {
+            super::route_key(&mut app, key, &commands, Some(&channel));
+        }
+        let outcome = waiting.join().expect("approval prompt thread");
+        assert!(
+            !matches!(outcome, PromptOutcome::TimedOut),
+            "approval selection did not resolve before timeout"
+        );
+        outcome
+    }
+
+    #[test]
+    fn approval_keys_keep_shortcuts_and_enter_uses_the_focused_action() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dilu_core::approval::PromptOutcome;
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+
+        assert!(matches!(
+            run_approval_with_keys(&[enter]),
+            PromptOutcome::Declined
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[down, enter]),
+            PromptOutcome::Approved
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[up, enter]),
+            PromptOutcome::Approved
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[down, up, enter]),
+            PromptOutcome::Declined
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)]),
+            PromptOutcome::Approved
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)]),
+            PromptOutcome::Declined
+        ));
+        assert!(matches!(
+            run_approval_with_keys(&[KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)]),
+            PromptOutcome::Declined
+        ));
+    }
+
+    #[test]
+    fn escape_declines_and_interrupts_approval_without_closing_usage_panel() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, PromptRequest,
+        };
+        use dilu_core::tools::PermissionTier;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+        let channel = gate.test_channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting = std::thread::spawn(move || {
+            ApprovalGateway::prompt(
+                waiting_gate.as_ref(),
+                PromptRequest {
+                    action_kind: "test".to_string(),
+                    target_digest: None,
+                    summary: "write a file".to_string(),
+                    rationale: None,
+                },
+            )
+        });
+        let started = Instant::now();
+        let request = loop {
+            if let Some(request) = channel.try_recv_request() {
+                break request;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "approval request was not sent"
+            );
+            std::thread::yield_now();
+        };
+        let mut app = AppState {
+            busy: true,
+            pending_approval: Some(request),
+            usage_panel_open: true,
+            interrupt_handle: Some(dilu_core::agent::InterruptFlag::new()),
+            ..AppState::default()
+        };
+        let interrupt_handle = app.interrupt_handle.clone().expect("interrupt handle");
+        let (commands, _receiver) = mpsc::channel();
+
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &commands,
+            Some(&channel),
+        );
+
+        assert!(app.pending_approval.is_none());
+        assert!(app.usage_panel_open);
+        assert!(interrupt_handle.is_triggered());
+        assert!(matches!(
+            waiting.join().expect("approval prompt thread"),
+            PromptOutcome::Declined
+        ));
+    }
+
+    #[test]
+    fn ctrl_i_declines_pending_approval_before_interrupting_with_usage_open() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dilu_core::approval::{ApprovalDecision, ApprovalInterceptor};
+        use std::sync::mpsc;
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: dilu_core::tools::PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+        let channel = gate.test_channel();
+        let handle = dilu_core::agent::InterruptFlag::new();
+        let mut app = AppState {
+            busy: true,
+            pending_approval: Some("write a file".to_string()),
+            usage_panel_open: true,
+            interrupt_handle: Some(handle.clone()),
+            ..AppState::default()
+        };
+        let (commands, _receiver) = mpsc::channel();
+
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            &commands,
+            Some(&channel),
+        );
+
+        assert!(handle.is_triggered());
+        assert!(app.pending_approval.is_none());
+        assert!(app.usage_panel_open);
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|message| { message.content == "Approval denied : write a file" })
+        );
+    }
+
+    fn run_approval_with_mouse_click(
+        width: u16,
+        height: u16,
+        column: u16,
+        row: u16,
+    ) -> (bool, dilu_core::approval::PromptOutcome) {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptRequest,
+        };
+        use dilu_core::tools::PermissionTier;
+        use std::time::{Duration, Instant};
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+        let channel = gate.test_channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting = std::thread::spawn(move || {
+            ApprovalGateway::prompt(
+                waiting_gate.as_ref(),
+                PromptRequest {
+                    action_kind: "test".to_string(),
+                    target_digest: None,
+                    summary: "write a file".to_string(),
+                    rationale: None,
+                },
+            )
+        });
+        let started = Instant::now();
+        let request = loop {
+            if let Some(request) = channel.try_recv_request() {
+                break request;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "approval request was not sent"
+            );
+            std::thread::yield_now();
+        };
+        let mut app = AppState {
+            pending_approval: Some(request),
+            ..AppState::default()
+        };
+        super::route_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            ratatui::layout::Rect::new(0, 0, width, height),
+            Some(&channel),
+        );
+        let still_pending = app.pending_approval.is_some();
+        let outcome = waiting.join().expect("approval prompt thread");
+        (still_pending, outcome)
+    }
+
+    #[test]
+    fn mouse_clicks_select_the_matching_approval_action() {
+        use dilu_core::approval::PromptOutcome;
+
+        let (pending, approved) = run_approval_with_mouse_click(60, 12, 33, 9);
+        assert!(!pending);
+        assert!(matches!(approved, PromptOutcome::Approved));
+
+        let (pending, denied) = run_approval_with_mouse_click(60, 12, 24, 9);
+        assert!(!pending);
+        assert!(matches!(denied, PromptOutcome::Declined));
+
+        let (pending, approved) = run_approval_with_mouse_click(24, 8, 15, 5);
+        assert!(!pending);
+        assert!(matches!(approved, PromptOutcome::Approved));
+
+        let (pending, denied) = run_approval_with_mouse_click(24, 8, 6, 5);
+        assert!(!pending);
+        assert!(matches!(denied, PromptOutcome::Declined));
+    }
+
+    #[test]
+    fn mouse_click_outside_approval_actions_keeps_the_request_pending() {
+        use dilu_core::approval::PromptOutcome;
+
+        let (pending, outcome) = run_approval_with_mouse_click(60, 12, 0, 0);
+
+        assert!(pending);
+        assert!(matches!(outcome, PromptOutcome::TimedOut));
+    }
+
+    #[test]
+    fn ordinary_message_bodies_keep_terminal_default_colors() {
+        for role in [
+            MessageRole::User,
+            MessageRole::Queued,
+            MessageRole::BtwQuestion,
+            MessageRole::Assistant,
+            MessageRole::System,
+        ] {
+            assert_eq!(role.content_style(), ratatui::style::Style::default());
+        }
+        assert_eq!(
+            MessageRole::Approval.content_style(),
+            ratatui::style::Style::default().fg(ratatui::style::Color::Yellow)
+        );
+        assert_eq!(
+            MessageRole::Error.content_style(),
+            ratatui::style::Style::default().fg(ratatui::style::Color::Red)
+        );
+    }
+
+    #[test]
     fn shows_the_end_of_a_long_prompt_with_a_caret() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -1680,7 +2404,7 @@ mod tests {
         assert!(!output.contains("a prompt longer"));
     }
 
-    /// 评审缺陷回归：3 列终端里输入框只有 1 列内容宽，插入符不得遮住提示词结尾。
+    /// 3 列终端去掉侧边框后可完整显示短输入与插入符。
     #[test]
     fn keeps_the_prompt_ending_visible_in_a_three_column_terminal() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -1696,10 +2420,10 @@ mod tests {
             .content()
             .chunks_exact(buffer.area().width as usize)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-            .find(|text| text.contains("│i"))
+            .find(|text| text.contains("hi"))
             .expect("prompt content row");
 
-        assert!(!prompt_row.contains("▏"), "prompt row: {prompt_row:?}");
+        assert!(prompt_row.contains("hi▏"), "prompt row: {prompt_row:?}");
     }
 
     #[test]
@@ -1766,6 +2490,69 @@ mod tests {
             .collect::<String>();
 
         assert!(output.contains("LATEST"), "output: {output:?}");
+    }
+
+    #[test]
+    fn short_terminal_keeps_status_latest_reply_and_prompt_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = app_with_input("keep prompt");
+        app.busy = true;
+        app.status = "Working...".to_string();
+        app.messages = vec![
+            super::UiMessage {
+                role: MessageRole::User,
+                content: "old request".to_string(),
+            },
+            super::UiMessage {
+                role: MessageRole::Assistant,
+                content: "latest reply".to_string(),
+            },
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(18, 6)).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, &app))
+            .expect("draw compact UI");
+        let output = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        for expected in ["Working...", "latest reply", "keep prompt"] {
+            assert!(
+                output.contains(expected),
+                "missing {expected:?}: {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_footer_keeps_action_hints_and_drops_usage_summary() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = app_with_input("prompt");
+        app.busy = true;
+        app.status = "Working...".to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(24, 8)).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, &app))
+            .expect("draw narrow UI");
+        let output = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(output.contains("Working..."), "output: {output:?}");
+        assert!(output.contains("Esc interrupt"), "output: {output:?}");
+        assert!(!output.contains("Last: usage"), "output: {output:?}");
     }
 
     #[test]
@@ -2735,6 +3522,12 @@ mod tests {
         app.usage_panel_open = true;
         let panel = render_tui_text(&app, 80, 12);
         assert!(panel.contains("Ctrl+O / Esc close"), "{panel}");
+
+        app.busy = true;
+        let busy_panel = render_tui_text(&app, 80, 12);
+        assert!(busy_panel.contains("Esc interrupt"), "{busy_panel}");
+        assert!(busy_panel.contains("Ctrl+O close"), "{busy_panel}");
+        assert!(busy_panel.contains("Esc interrupts"), "{busy_panel}");
     }
 
     fn serve_json_once(

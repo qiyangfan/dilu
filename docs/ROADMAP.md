@@ -39,6 +39,7 @@
       （2026-12-22：多轮对话 + 会话持久化 + 3 列极窄终端回归修复 + 静默模式测试钩子；
       2026-12-29 tui-shortcuts-and-layout 归档：Ctrl+C 两段式退出、Esc/Ctrl+I 打断、
       Ctrl+D 空输入退出、待审批打断先拒绝、用量面板 Esc 关闭，两行底栏与界面重绘）
+      （2026-12-29 tui-ux-refresh 归档：角色与状态语义样式、内容优先布局、紧凑终端优先保留审批区与输入）
 - [x] 用量观测与费用估算：TUI 底栏与 `Ctrl+O` 明细、JSONL/trace/审计用量摘要、
       上下文窗口口径与请求平均速率、provider 回报或本地估算费用（2026-12-29：
       usage-observability 与 usage-cost-estimation 归档；token 只取 provider 回报，
@@ -142,25 +143,24 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
 
 ## M2 — 差异化三支柱立住（安全专项）
 
-- [x] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
+- [ ] OS 沙箱三平台（ADR-0005：搬 anthropics/sandbox-runtime + 参考 codex-rs；
       macOS Seatbelt 动态 SBPL；Linux 默认 Landlock + seccomp；Windows 受限令牌简版并明示弱点）
-      （2026-12-26 os-sandbox change 归档 2026-12-26-os-sandbox；Linux 裸机真机复验全绿
-      —— Ubuntu 26.04.1 + kernel 7.0.0-48，userns 放开后 16 测试全真跑；ADR-0020
-      Linux namespace egress；附带修复 ETXTBSY 瞬态（内核 7.0 close 后 i_writecount
-      释放延迟）单次重试）
+      （macOS/Linux 已实现；Linux 裸机真机复验全绿——Ubuntu 26.04.1 + kernel 7.0.0-48，
+      userns 放开后 16 测试全真跑；ADR-0020 Linux namespace egress。Windows 当前没有 OS
+      沙箱启动器，现行规格只写应用层权限，与 ADR-0005 的受限令牌决策冲突；M2 闸门未通过）
 - [x] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
       （2026-12-23 egress-proxy change 归档 2026-12-23-egress-proxy；Linux 侧 ADR-0020 namespace+relay）
 - [x] hooks / 配置 / 技能哈希信任 + 项目信任闸（2026-12-23 project-trust change 归档
       2026-12-23-project-trust；.dilu/trust.json 基线 + fail closed + 显式重信任）
-- [x] 审计决策事件流：记决策而非调用，OTLP / JSONL 导出（与 trace 订阅者共享导出通道，
-      语义分开：审计=安全口径永远在线，trace=诊断口径可关；含后台任务生命周期事件，
-      ADR-0016/0018）
-      （2026-12-23 audit-event-stream change 归档 2026-12-23-audit-event-stream；
-      导出通道值域锁死 none，无外发路径）
+- [x] 审计决策事件流：记决策而非调用；本地 JSONL 记录后台任务生命周期事件，
+      审计与 trace 语义分开（ADR-0016/0018）
+      （2026-12-23 audit-event-stream change 归档；现行审计规格把导出锁定为 `none`，
+      没有 OTLP 或远程写入路径；不得将其描述成 SIEM 远程留存）
 - [x] 密钥路径默认减法：环境变量减法 + 凭据文件默认拒读（2026-12-23-secret-path-hygiene；凭据名单拒读 + hooks 环境白名单单源 + MCP/bash 减法回归钉）
 - [x] 三级审批 + 授权缓存；AI 代审；裁判模型（2026-12-24-approval-engine 归档：
       DILU_APPROVAL_MODE off/ai_review/always_ask 默认 off；fail closed；
-      审计来源 approval_cache/user_prompt/approval_interceptor；TUI y/n/Esc 问答；
+      审计来源 approval_cache/user_prompt/approval_interceptor；TUI y/n/Esc、方向键/Enter 与鼠标选择；
+      2026-12-29 approval-prompt-selection 归档：忙时 Esc/Ctrl+I 先拒绝审批再中断；
       独立评审两处 P1 返工后复审 PASS；specs/approval-cache +5）
 - [x] 配置热加载（L1 数据文件改动即时生效，ADR-0016 热插拔语义）（2026-12-24-config-hot-reload
       归档：approvals.json 共享代 mtime 检查，外部编辑/损坏/删除同会话即时生效，
@@ -218,6 +218,11 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
 
 **退出判据**：安全 P0 清单逐条核对 + OWASP Agentic Top 10 走查；
 三层效率框架第一份公开对比报告；安全模型文档发布（判尺 4）。
+
+**当前状态（2026-12-29）：未通过。** P0 与 OWASP 走查已记录
+[`安全模型.md`](安全模型.md)；Windows 沙箱仍缺实现且 ADR/规格口径冲突。
+MiniMax M4 试跑因 API 返回 HTTP 401 未产生比较数据；公开对比报告未完成。
+安全模型改动目前只在本地工作区，尚未公开发布。
 
 ## M3 — 生态与放大（触发条件制）
 
