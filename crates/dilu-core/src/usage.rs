@@ -228,8 +228,8 @@ impl UsageSummary {
             _ => None,
         };
         let duration = Some(duration_ms);
-        let request_average_output_tokens_per_second =
-            (duration_ms > 0).then(|| usage.output_tokens as f64 / (duration_ms as f64 / 1_000.0));
+        let request_average_output_tokens_per_second = (duration_ms > 0)
+            .then_some(usage.output_tokens as f64 / (duration_ms as f64 / 1_000.0));
         Some(Self {
             input_tokens: Some(usage.input_tokens),
             output_tokens: Some(usage.output_tokens),
