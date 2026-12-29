@@ -36,7 +36,9 @@
 - [x] 权限三档（先应用层；OS 沙箱留给 M2）
       （2026-12-22：ReadOnly/WorkspaceWrite/CommandExecution + ApplicationAuthorizer + 测试先行红绿记录）
 - [x] TUI 可交互
-      （2026-12-22：多轮对话 + 会话持久化 + 3 列极窄终端回归修复 + 静默模式测试钩子）
+      （2026-12-22：多轮对话 + 会话持久化 + 3 列极窄终端回归修复 + 静默模式测试钩子；
+      2026-12-29 tui-shortcuts-and-layout 归档：Ctrl+C 两段式退出、Esc/Ctrl+I 打断、
+      Ctrl+D 空输入退出、待审批打断先拒绝、用量面板 Esc 关闭，两行底栏与界面重绘）
 - [x] 用量观测与费用估算：TUI 底栏与 `Ctrl+O` 明细、JSONL/trace/审计用量摘要、
       上下文窗口口径与请求平均速率、provider 回报或本地估算费用（2026-12-29：
       usage-observability 与 usage-cost-estimation 归档；token 只取 provider 回报，
