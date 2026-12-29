@@ -11,10 +11,10 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Style};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use dilu_core::agent::InterruptFlag;
@@ -171,20 +171,7 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {
-            // 审批键位（approval-engine 3.3）：y / n / Esc 即刻回发结局；
-            // worker 在 prompt() 里阻塞等答案，UI 不卡。待审批时先于
-            // handle_key 消费，避免 y/n 被当普通输入压进输入框（双消费）。
-            if let Some(channel) = approval_channel.as_ref()
-                && app.pending_approval.is_some()
-                && matches!(
-                    key.code,
-                    KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Esc
-                )
-            {
-                handle_approval_key(&mut app, key, channel);
-            } else {
-                handle_key(&mut app, key, &command_sender);
-            }
+            route_key(&mut app, key, &command_sender, approval_channel.as_ref());
         }
     }
 
@@ -366,7 +353,26 @@ fn dispatch(app: &mut AppState, commands: &Sender<BackendCommand>, command: Back
 }
 
 fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendCommand>) {
-    if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    // Ctrl+C：空闲时立即退出；回合进行中第一次按下只打断当前回合，再按一次才退出。
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if app.busy && !app.ctrl_c_armed {
+            app.ctrl_c_armed = true;
+            if let Some(handle) = app.interrupt_handle.as_ref() {
+                handle.trigger();
+            }
+            app.status = "Interrupting... (Ctrl+C again to exit)".to_string();
+            return;
+        }
+        app.exit_requested = true;
+        app.should_quit = true;
+        return;
+    }
+    // Ctrl+D：空闲且输入框为空时退出（shell 约定）；有草稿时不误退。
+    if key.code == KeyCode::Char('d')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !app.busy
+        && app.input.is_empty()
+    {
         app.exit_requested = true;
         app.should_quit = true;
         return;
@@ -376,16 +382,28 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         app.usage_scroll = 0;
         return;
     }
-    // 用量面板是模态视图：打开时只接受滚动/翻页/Home，其他按键一律吞掉，
+    // 用量面板是模态视图：打开时接受滚动/翻页/Home 与 Esc 关闭，其他按键一律吞掉，
     // 防止字符输入、回车、Backspace 或会话快捷键在查看面板时改动会话。
+    // Ctrl+C / Ctrl+D 在进入这里之前已处理，仍可退出进程。
     if app.usage_panel_open {
         match key.code {
+            KeyCode::Esc => app.usage_panel_open = false,
             KeyCode::Up => app.usage_scroll = app.usage_scroll.saturating_sub(1),
             KeyCode::Down => app.usage_scroll = app.usage_scroll.saturating_add(1),
             KeyCode::PageUp => app.usage_scroll = app.usage_scroll.saturating_sub(8),
             KeyCode::PageDown => app.usage_scroll = app.usage_scroll.saturating_add(8),
             KeyCode::Home => app.usage_scroll = 0,
             _ => {}
+        }
+        return;
+    }
+    // Esc：回合进行中打断当前回合；不忙无操作。
+    if key.code == KeyCode::Esc {
+        if app.busy
+            && let Some(handle) = app.interrupt_handle.as_ref()
+        {
+            handle.trigger();
+            app.status = "Interrupting...".to_string();
         }
         return;
     }
@@ -498,45 +516,155 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .split(frame.area());
+    let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
 
-    frame.render_widget(
-        Paragraph::new("dilu").style(Style::default().fg(Color::Cyan)),
-        areas[0],
-    );
-
-    let mut transcript = Vec::new();
-    for message in &app.messages {
-        transcript.push(Line::from(Span::styled(
-            message.role.label(),
-            Style::default().fg(message.role.color()),
-        )));
-        transcript.extend(message.content.lines().map(Line::from));
-        transcript.push(Line::from(""));
+    render_header(frame, areas[0], app);
+    render_transcript(frame, areas[1], app);
+    render_input(frame, areas[2], app);
+    render_footer(frame, areas[3], app, snapshot.as_ref());
+    if app.usage_panel_open {
+        render_usage_panel(frame, areas[1], snapshot.as_ref(), app.usage_scroll);
     }
-    let content_width = usize::from(areas[1].width.saturating_sub(2).max(1));
-    let content_height = usize::from(areas[1].height.saturating_sub(2));
+}
+
+fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let (dot, dot_color) = if app.exit_requested {
+        ("○", Color::DarkGray)
+    } else if !app.backend_available {
+        ("●", Color::Red)
+    } else if app.pending_approval.is_some() || app.busy {
+        ("●", Color::Yellow)
+    } else {
+        ("●", Color::Green)
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            " dilu ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(dot, Style::default().fg(dot_color)),
+        Span::raw(" "),
+        Span::styled(
+            app.status.as_str(),
+            Style::default()
+                .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let mut transcript = Vec::new();
+    for (index, message) in app.messages.iter().enumerate() {
+        if index > 0 {
+            transcript.push(Line::from(""));
+        }
+        transcript.push(Line::from(vec![
+            Span::styled(
+                format!("{} ", message.role.icon()),
+                Style::default()
+                    .fg(message.role.color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                message.role.label(),
+                Style::default()
+                    .fg(message.role.color())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        let content_style = Style::default().fg(message.role.content_color());
+        transcript.extend(
+            message
+                .content
+                .lines()
+                .map(|line| Line::from(Span::styled(format!("  {line}"), content_style))),
+        );
+    }
+    if transcript.is_empty() {
+        transcript.push(Line::from(Span::styled(
+            "  Start a conversation by typing below.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    // Paragraph 在块内部换行，可用宽度只扣左右边框（2 列），不是块外侧总宽。
+    let content_width = usize::from(area.width.saturating_sub(2).max(1));
+    let content_height = usize::from(area.height.saturating_sub(2));
     let total_lines = transcript
         .iter()
         .map(|line| line.width().max(1).div_ceil(content_width))
         .sum::<usize>();
     let scroll = u16::try_from(total_lines.saturating_sub(content_height)).unwrap_or(u16::MAX);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(Span::styled(
+            " Conversation ",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ));
     frame.render_widget(
         Paragraph::new(transcript)
-            .block(Block::default().borders(Borders::ALL).title("Conversation"))
+            .block(block)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        areas[1],
+        area,
     );
-    let input_width = usize::from(areas[2].width.saturating_sub(2));
+}
+
+fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let input_width = usize::from(area.width.saturating_sub(2));
     // 插入符占 1 列：可视宽只剩 1 列时它会把提示词结尾完全挤出去，此时不追加；
     // 其余宽度照常追加，滚动量保持结尾 + 插入符可见。
-    let mut input_line = app.input.clone();
-    if input_width >= 2 {
-        input_line.push('▏');
-    }
+    let (input_line, input_style, border_color, title) = if app.input.is_empty() {
+        (
+            if input_width >= 2 {
+                "▏Type a message...".to_string()
+            } else {
+                String::new()
+            },
+            Style::default().fg(Color::DarkGray),
+            if app.busy || app.pending_approval.is_some() {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            },
+            if app.pending_approval.is_some() {
+                " Approval "
+            } else {
+                " Prompt "
+            },
+        )
+    } else {
+        let mut line = app.input.clone();
+        if input_width >= 2 {
+            line.push('▏');
+        }
+        (
+            line,
+            Style::default(),
+            if app.busy || app.pending_approval.is_some() {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            },
+            if app.pending_approval.is_some() {
+                " Approval "
+            } else {
+                " Prompt "
+            },
+        )
+    };
     let input_scroll = if input_width == 0 {
         0
     } else {
@@ -547,24 +675,49 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
         )
         .unwrap_or(u16::MAX)
     };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ));
     frame.render_widget(
-        Paragraph::new(input_line)
-            .block(Block::default().borders(Borders::ALL))
+        Paragraph::new(Span::styled(input_line, input_style))
+            .block(block)
             .scroll((0, input_scroll)),
-        areas[2],
+        area,
     );
-    let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{}  |  [Prompt]  |  {}  |  Enter sends  |  Ctrl+O usage  |  Ctrl+Q exits",
-            app.status,
-            usage_footer_text(snapshot.as_ref())
+}
+
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &AppState,
+    snapshot: Option<&UsageSnapshot>,
+) {
+    let hints = if app.exit_requested {
+        " Finishing current turn and exiting..."
+    } else if app.pending_approval.is_some() {
+        " y approve · n / Esc deny "
+    } else if app.usage_panel_open {
+        " Ctrl+O / Esc close · arrows scroll "
+    } else if app.busy {
+        " Esc interrupt · Ctrl+C interrupt / exit · Enter queue · Ctrl+O usage "
+    } else {
+        " Enter send · Ctrl+C exit · Ctrl+O usage · Ctrl+D exit "
+    };
+    let lines = vec![
+        Line::from(Span::styled(
+            usage_footer_text(snapshot),
+            Style::default().fg(Color::DarkGray),
         )),
-        areas[3],
-    );
-    if app.usage_panel_open {
-        render_usage_panel(frame, areas[1], snapshot.as_ref(), app.usage_scroll);
-    }
+        Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn format_count(value: u64) -> String {
@@ -779,7 +932,14 @@ fn render_usage_panel(
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Usage (Ctrl+O closes; arrows scroll)"),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(Span::styled(
+                        " Usage (Ctrl+O / Esc closes) ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
             )
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
@@ -798,6 +958,17 @@ enum MessageRole {
 }
 
 impl MessageRole {
+    const fn icon(self) -> &'static str {
+        match self {
+            Self::User => "❯",
+            Self::Queued => "◌",
+            Self::BtwQuestion => "?",
+            Self::Assistant => "●",
+            Self::System => "·",
+            Self::Error => "✖",
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::User => "You",
@@ -815,6 +986,15 @@ impl MessageRole {
             Self::Queued => Color::Yellow,
             Self::BtwQuestion => Color::Yellow,
             Self::Assistant => Color::Cyan,
+            Self::System => Color::DarkGray,
+            Self::Error => Color::Red,
+        }
+    }
+
+    const fn content_color(self) -> Color {
+        match self {
+            Self::User | Self::Assistant => Color::White,
+            Self::Queued | Self::BtwQuestion => Color::Yellow,
             Self::System => Color::DarkGray,
             Self::Error => Color::Red,
         }
@@ -837,6 +1017,8 @@ struct AppState {
     interrupt_handle: Option<InterruptFlag>,
     backend_available: bool,
     exit_requested: bool,
+    /// Ctrl+C 两段式退出：忙碌时首次按下只打断回合，再按一次才退出。
+    ctrl_c_armed: bool,
     should_quit: bool,
     status: String,
     /// 后端是否支持分叉 / 导出（不支持时键位忽略，不刷错误）。
@@ -865,6 +1047,7 @@ impl Default for AppState {
             interrupt_handle: None,
             backend_available: true,
             exit_requested: false,
+            ctrl_c_armed: false,
             should_quit: false,
             status: "Ready.".to_string(),
             session_actions: None,
@@ -897,6 +1080,35 @@ fn drain_approval_requests(
     }
 }
 
+/// 按键路由：待审批时 y/n/Esc 回答审批；打断键先拒绝待审批，避免 worker 卡在
+/// prompt() 等超时；其余键走普通 TUI 逻辑（Ctrl+C 等工作逻辑仍可退出）。
+fn route_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    commands: &Sender<BackendCommand>,
+    approval_channel: Option<&crate::approval_gate::ApprovalChannel>,
+) {
+    if let Some(channel) = approval_channel
+        && app.pending_approval.is_some()
+    {
+        if matches!(
+            key.code,
+            KeyCode::Char('y' | 'Y' | 'n' | 'N') | KeyCode::Esc
+        ) {
+            handle_approval_key(app, key, channel);
+            return;
+        }
+        if is_interrupt_key(key) {
+            resolve_approval(app, channel, dilu_core::approval::PromptOutcome::Declined);
+        }
+    }
+    handle_key(app, key, commands);
+}
+
+fn is_interrupt_key(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'i'))
+}
+
 /// 审批键位（approval-engine 3.3）：有请求在等时 y/n/Esc 即答；无请求不拦键。
 fn handle_approval_key(
     app: &mut AppState,
@@ -916,24 +1128,32 @@ fn handle_approval_key(
         _ => None,
     };
     if let Some(outcome) = outcome {
-        let approved = matches!(outcome, dilu_core::approval::PromptOutcome::Approved);
-        channel.reply(outcome);
-        if let Some(text) = app.pending_approval.take() {
-            app.messages.push(UiMessage {
-                role: MessageRole::System,
-                content: format!(
-                    "Approval {} : {}",
-                    if approved { "granted" } else { "denied" },
-                    text
-                ),
-            });
-        }
-        app.status = if app.busy {
-            "Working...".to_string()
-        } else {
-            "Ready.".to_string()
-        };
+        resolve_approval(app, channel, outcome);
     }
+}
+
+fn resolve_approval(
+    app: &mut AppState,
+    channel: &crate::approval_gate::ApprovalChannel,
+    outcome: dilu_core::approval::PromptOutcome,
+) {
+    let approved = matches!(&outcome, dilu_core::approval::PromptOutcome::Approved);
+    channel.reply(outcome);
+    if let Some(text) = app.pending_approval.take() {
+        app.messages.push(UiMessage {
+            role: MessageRole::System,
+            content: format!(
+                "Approval {} : {}",
+                if approved { "granted" } else { "denied" },
+                text
+            ),
+        });
+    }
+    app.status = if app.busy {
+        "Working...".to_string()
+    } else {
+        "Ready.".to_string()
+    };
 }
 
 /// 分叉 / 导出的能力探测句柄（由 run_tui 启动时对后端探测一次）。
@@ -976,6 +1196,7 @@ impl AppState {
             content: prompt.clone(),
         });
         self.busy = true;
+        self.ctrl_c_armed = false;
         self.status = "Working...".to_string();
         Some(prompt)
     }
@@ -992,6 +1213,7 @@ impl AppState {
         }
 
         self.busy = false;
+        self.ctrl_c_armed = false;
         match result {
             Ok(response) => {
                 self.messages.push(UiMessage {
@@ -1244,6 +1466,94 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_exits_when_idle_and_interrupts_then_exits_while_busy() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, _receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.exit_requested);
+        assert!(app.should_quit);
+
+        let mut app = AppState::default();
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+        app.busy = true;
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(handle.is_triggered());
+        assert!(app.ctrl_c_armed);
+        assert!(!app.exit_requested);
+        assert!(!app.should_quit);
+        assert_eq!(app.status, "Interrupting... (Ctrl+C again to exit)");
+
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.exit_requested);
+        assert!(app.should_quit);
+        assert!(app.busy);
+    }
+
+    #[test]
+    fn esc_interrupts_busy_turn_and_ctrl_d_exits_only_with_empty_idle_input() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, _receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(!handle.is_triggered());
+
+        app.busy = true;
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(handle.is_triggered());
+        assert_eq!(app.status, "Interrupting...");
+
+        let mut app = AppState {
+            input: "draft".to_string(),
+            ..AppState::default()
+        };
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "draft");
+
+        let mut app = AppState::default();
+        super::handle_key(
+            &mut app,
+            super::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.exit_requested);
+        assert!(app.should_quit);
+    }
+
+    #[test]
     fn fork_and_export_keys_dispatch_only_when_idle_and_capable() {
         use crossterm::event::{KeyCode, KeyModifiers};
         use std::sync::mpsc;
@@ -1431,6 +1741,89 @@ mod tests {
     }
 
     #[test]
+    fn long_wrapped_transcript_keeps_latest_line_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = AppState::default();
+        for index in 0..6 {
+            app.messages.push(super::UiMessage {
+                role: MessageRole::Assistant,
+                content: format!("{index:02}{}LATEST", "x".repeat(30)),
+            });
+        }
+
+        let backend = TestBackend::new(22, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, &app))
+            .expect("draw UI");
+        let output = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(output.contains("LATEST"), "output: {output:?}");
+    }
+
+    #[test]
+    fn ctrl_c_while_approval_pending_declines_and_interrupts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, PromptRequest,
+        };
+        use std::sync::mpsc;
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: dilu_core::tools::PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 5);
+        let channel = gate.test_channel();
+        let waiting = std::thread::spawn(move || {
+            ApprovalGateway::prompt(
+                gate.as_ref(),
+                PromptRequest {
+                    action_kind: "test".to_string(),
+                    target_digest: None,
+                    summary: "write a".to_string(),
+                    rationale: None,
+                },
+            )
+        });
+
+        let (commands, _receiver) = mpsc::channel();
+        let mut app = AppState {
+            busy: true,
+            ..AppState::default()
+        };
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+        app.pending_approval = Some("write a".to_string());
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+            Some(&channel),
+        );
+        assert!(handle.is_triggered());
+        assert!(app.pending_approval.is_none());
+        assert!(app.ctrl_c_armed);
+        assert!(!app.exit_requested);
+        assert_eq!(app.status, "Interrupting... (Ctrl+C again to exit)");
+        let outcome = waiting.join().expect("approval thread");
+        assert!(matches!(outcome, PromptOutcome::Declined));
+    }
+
+    #[test]
     fn keyboard_events_edit_submit_and_exit() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use std::sync::mpsc;
@@ -1459,7 +1852,16 @@ mod tests {
 
         super::handle_key(
             &mut app,
-            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.ctrl_c_armed);
+        assert!(!app.exit_requested);
+        assert!(app.busy);
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
             &commands,
         );
         assert!(app.exit_requested);
@@ -2301,6 +2703,38 @@ mod tests {
             &sender,
         );
         assert!(!app.usage_panel_open);
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(app.usage_panel_open);
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &sender,
+        );
+        assert!(!app.usage_panel_open);
+    }
+
+    #[test]
+    fn footer_hints_match_idle_busy_and_usage_panel_state() {
+        let mut app = AppState::default();
+        let idle = render_tui_text(&app, 80, 12);
+        assert!(idle.contains("Enter send"), "{idle}");
+        assert!(idle.contains("Ctrl+C exit"), "{idle}");
+        assert!(!idle.contains("Esc interrupt"), "{idle}");
+
+        app.busy = true;
+        let busy = render_tui_text(&app, 80, 12);
+        assert!(busy.contains("Esc interrupt"), "{busy}");
+        assert!(busy.contains("Ctrl+C interrupt / exit"), "{busy}");
+
+        app.busy = false;
+        app.usage_panel_open = true;
+        let panel = render_tui_text(&app, 80, 12);
+        assert!(panel.contains("Ctrl+O / Esc close"), "{panel}");
     }
 
     fn serve_json_once(
