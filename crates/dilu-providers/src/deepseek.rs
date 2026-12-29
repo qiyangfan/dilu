@@ -57,7 +57,16 @@ impl Provider for DeepSeekProvider {
         self.0.0.complete(request)
     }
 
-    fn metadata(&self, _model: &str) -> ModelMetadata {
-        ModelMetadata::default()
+    fn metadata(&self, model: &str) -> ModelMetadata {
+        crate::catalog::metadata(self.id(), model)
+    }
+
+    fn cost_summary(
+        &self,
+        model: &str,
+        usage: Option<&dilu_core::usage::UsageRecord>,
+        conditions: &dilu_core::usage::BillingConditions,
+    ) -> Option<dilu_core::usage::CostSummary> {
+        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
     }
 }

@@ -17,6 +17,7 @@ pub mod task_budget;
 pub mod tools;
 pub mod trace;
 pub mod trust;
+pub mod usage;
 pub(crate) mod virtual_tools;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,15 +70,83 @@ pub struct ModelRequest {
 /// 归一化用量（ADR-0004：计量归一化，四协议原文口径不外泄）：
 /// `input_tokens` 是全部输入 token（含缓存命中/写入，与 OpenAI/Gemini 的
 /// prompt 语义对齐）；Anthropic 的 base `input_tokens` 不含缓存，直连层
-/// 加总缓存读/写后归一。`cache_read/cache_creation` 是分解维度，厂商响应
-/// 缺字段时保持 None（不猜）。
+/// 加总缓存读/写后归一。所有明细字段都是上述总数的子集，不重复计费；
+/// 厂商响应缺字段时保持 None（不猜），显式零保留 Some(0)。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: Option<u64>,
     pub cache_creation_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    /// provider 直接回报的官方费用（微美元）；多数厂商不提供，保持 None。
+    pub reported_cost_microusd: Option<u64>,
 }
+
+impl TokenUsage {
+    /// 校验子集不变量与溢出。异常响应必须转成协议错误，不截断或饱和。
+    pub fn validate(&self) -> Result<(), UsageValidationError> {
+        if let (Some(read), Some(write)) = (self.cache_read_tokens, self.cache_creation_tokens) {
+            let cached = read
+                .checked_add(write)
+                .ok_or(UsageValidationError::Overflow)?;
+            if cached > self.input_tokens {
+                return Err(UsageValidationError::CacheExceedsInput);
+            }
+        } else if let Some(read) = self.cache_read_tokens
+            && read > self.input_tokens
+        {
+            return Err(UsageValidationError::CacheExceedsInput);
+        } else if let Some(write) = self.cache_creation_tokens
+            && write > self.input_tokens
+        {
+            return Err(UsageValidationError::CacheExceedsInput);
+        }
+        if let Some(write_1h) = self.cache_write_1h_tokens {
+            let write = self
+                .cache_creation_tokens
+                .ok_or(UsageValidationError::OneHourWriteWithoutWrite)?;
+            if write_1h > write {
+                return Err(UsageValidationError::OneHourWriteExceedsWrite);
+            }
+        }
+        if let Some(reasoning) = self.reasoning_tokens
+            && reasoning > self.output_tokens
+        {
+            return Err(UsageValidationError::ReasoningExceedsOutput);
+        }
+        self.input_tokens
+            .checked_add(self.output_tokens)
+            .ok_or(UsageValidationError::Overflow)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsageValidationError {
+    Overflow,
+    CacheExceedsInput,
+    OneHourWriteWithoutWrite,
+    OneHourWriteExceedsWrite,
+    ReasoningExceedsOutput,
+}
+
+impl std::fmt::Display for UsageValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Overflow => "usage token total overflowed",
+            Self::CacheExceedsInput => "cache tokens exceed input tokens",
+            Self::OneHourWriteWithoutWrite => {
+                "one-hour cache write reported without total cache write"
+            }
+            Self::OneHourWriteExceedsWrite => "one-hour cache write exceeds total cache write",
+            Self::ReasoningExceedsOutput => "reasoning tokens exceed output tokens",
+        })
+    }
+}
+
+impl std::error::Error for UsageValidationError {}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelResponse {
@@ -105,6 +174,11 @@ pub enum ModelCapability {
 pub struct ModelMetadata {
     pub capabilities: Option<BTreeSet<ModelCapability>>,
     pub context_window: Option<u32>,
+    /// 厂商窗口口径；未说明时使用 `Unspecified`，不能冒充仅输入口径。
+    pub context_window_scope: Option<crate::usage::ContextWindowScope>,
+    /// 厂商模型资料出处与核验日期（随窗口一并展示可信度）。
+    pub context_window_source: Option<&'static str>,
+    pub context_window_verified_at: Option<&'static str>,
     pub input_price_microusd_per_million: Option<u64>,
     pub output_price_microusd_per_million: Option<u64>,
 }
@@ -234,6 +308,16 @@ pub trait Provider: NativePlugin + Send + Sync {
     fn id(&self) -> ProviderId;
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError>;
     fn metadata(&self, model: &str) -> ModelMetadata;
+
+    /// 基于请求实际计费条件与 provider usage 返回费用；默认未知。
+    fn cost_summary(
+        &self,
+        _model: &str,
+        _usage: Option<&usage::UsageRecord>,
+        _conditions: &usage::BillingConditions,
+    ) -> Option<usage::CostSummary> {
+        None
+    }
 }
 
 #[cfg(test)]

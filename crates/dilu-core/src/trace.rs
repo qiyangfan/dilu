@@ -154,6 +154,19 @@ impl TraceSubscriber {
         if let Some(duration) = event.duration_ms {
             object.insert("duration_ms".to_owned(), json!(duration));
         }
+        if let Some(crate::events::EventPayload::ProviderTurn {
+            provider,
+            model,
+            usage_summary,
+            ..
+        }) = &event.detail
+        {
+            object.insert("provider_id".to_owned(), json!(provider));
+            object.insert("model".to_owned(), json!(model));
+            if let Some(usage) = usage_summary {
+                object.insert("usage_summary".to_owned(), json!(usage));
+            }
+        }
         span
     }
 }
@@ -368,6 +381,97 @@ mod tests {
             2,
             "append, not truncate: {content}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_usage_summary_written_without_payload() -> std::io::Result<()> {
+        let root = TempDir::new()?;
+        let trace_path = root.path().join("trace-usage.jsonl");
+        let subscriber = TraceSubscriber::open(&trace_path)?;
+        let mut usage = crate::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..crate::TokenUsage::default()
+        };
+        usage.cache_read_tokens = Some(60);
+        usage.reasoning_tokens = Some(5);
+        let metadata = crate::ModelMetadata {
+            context_window: Some(200_000),
+            context_window_scope: Some(crate::usage::ContextWindowScope::InputOnly),
+            ..crate::ModelMetadata::default()
+        };
+        let summary =
+            crate::usage::UsageSummary::from_token_usage(&usage, &metadata, 50).expect("summary");
+        subscriber.on_event(&crate::events::LifecycleEvent::provider_completed(
+            "anthropic",
+            "claude",
+            50,
+            Some(summary),
+        ));
+        drop(subscriber);
+        let content = std::fs::read_to_string(&trace_path)?;
+        assert!(!content.contains("prompt"));
+        let line: Value = serde_json::from_str(content.trim()).expect("json");
+        assert_eq!(line["provider_id"], "anthropic");
+        assert_eq!(line["usage_summary"]["total_tokens"], 120);
+        assert_eq!(line["usage_summary"]["reasoning_tokens"], 5);
+        Ok(())
+    }
+
+    #[test]
+    fn provider_cost_summary_written_in_trace_without_payload() -> std::io::Result<()> {
+        let root = TempDir::new()?;
+        let trace_path = root.path().join("trace-cost.jsonl");
+        let subscriber = TraceSubscriber::open(&trace_path)?;
+        let usage = crate::TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            ..crate::TokenUsage::default()
+        };
+        let summary = crate::usage::UsageSummary::from_token_usage(
+            &usage,
+            &crate::ModelMetadata::default(),
+            25,
+        )
+        .expect("summary")
+        .with_cost(Some(crate::usage::CostSummary {
+            amount_microusd: 3_000_000,
+            currency: "USD".to_owned(),
+            kind: crate::usage::CostKind::LocalEstimate,
+            source: "https://platform.claude.com/docs/en/about-claude/pricing".to_owned(),
+            verified_at: Some("2026-12-29".to_owned()),
+            conditions: vec!["service_tier:standard".to_owned()],
+        }));
+        subscriber.on_event(&crate::events::LifecycleEvent::provider_completed(
+            "anthropic",
+            "claude-sonnet-4-5-20250929",
+            25,
+            Some(summary),
+        ));
+        drop(subscriber);
+        let content = std::fs::read_to_string(&trace_path)?;
+        let line: Value = serde_json::from_str(content.trim()).expect("json");
+        assert_eq!(line["provider_id"], "anthropic");
+        assert_eq!(line["usage_summary"]["total_tokens"], 1_000_000);
+        assert_eq!(
+            line["usage_summary"]["cost_summary"]["amount_microusd"],
+            3_000_000
+        );
+        assert_eq!(
+            line["usage_summary"]["cost_summary"]["kind"],
+            "local_estimate"
+        );
+        assert_eq!(
+            line["usage_summary"]["cost_summary"]["verified_at"],
+            "2026-12-29"
+        );
+        for forbidden in ["prompt", "response", "api_key", "authorization"] {
+            assert!(
+                !content.contains(forbidden),
+                "trace leaked {forbidden}: {content}"
+            );
+        }
         Ok(())
     }
 }

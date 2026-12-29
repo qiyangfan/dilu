@@ -86,6 +86,8 @@ fn test_backend(
         hook_subscriber: None,
         trace: None,
         audit: None,
+        usage_store: Arc::new(dilu_core::usage::UsageStore::new()),
+        summary_event_slot: Arc::new(Mutex::new(None)),
     }
     .apply_overrides(overrides))
 }
@@ -452,14 +454,17 @@ fn new_session_paths_are_fresh_and_private() -> Result<(), Box<dyn std::error::E
 #[test]
 fn summary_fallback_warning_reaches_runtime_startup() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
-    let variables = HashMap::from([(
-        "DILU_SESSION_FILE".to_owned(),
-        directory
-            .0
-            .join("session.jsonl")
-            .to_string_lossy()
-            .into_owned(),
-    )]);
+    let variables = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        (
+            "DILU_SESSION_FILE".to_owned(),
+            directory
+                .0
+                .join("session.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    ]);
     let config = RuntimeConfig::from_env_map_opt(&variables, true)?;
     let (_backend, warnings) = RuntimeBackend::new_with_mcp(&config, &directory.0, None)?;
     assert!(
@@ -480,6 +485,7 @@ fn runtime_trust_check_uses_compatibility_instruction_mode()
     std::fs::write(claude_dir.join("CLAUDE.md"), "compat instructions")?;
     dilu_core::trust::verify_trust_with_compat_env(&directory.0, None)?;
     let variables = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
@@ -597,6 +603,7 @@ fn sandbox_flag_defaults_off_and_on_wires_launcher() -> Result<(), Box<dyn std::
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("sandbox-session.jsonl");
     let base = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
@@ -634,6 +641,7 @@ fn runtime_backend_interrupt_flag_does_not_leak_across_turns()
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("interrupt-session.jsonl");
     let variables = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
@@ -661,6 +669,7 @@ fn runtime_backend_starts_with_configured_provider_without_storing_credentials()
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("selected.jsonl");
     let variables = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
@@ -853,10 +862,13 @@ impl Provider for CompressionE2EProvider {
 fn runtime_backend_attaches_code_mode_registry_in_production_build()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
-    let variables = HashMap::from([(
-        "GEMINI_API_KEY".to_owned(),
-        "very-secret-gemini-key".to_owned(),
-    )]);
+    let variables = HashMap::from([
+        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        (
+            "GEMINI_API_KEY".to_owned(),
+            "very-secret-gemini-key".to_owned(),
+        ),
+    ]);
     let config = RuntimeConfig::from_env_map(&variables)?;
     assert!(config.code_mode_enabled());
     let backend = RuntimeBackend::new(&config, &directory.0)?;

@@ -2,10 +2,12 @@
 //! 语义摘要；模型调用失败时回退本地抽取式执行器（design D1——兜底内嵌，
 //! SummaryFallback 三次熔断语义不变，最坏退化为纯本地摘要）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dilu_core::compression::{LocalSummaryExecutor, SummaryError, SummaryExecutor, SummaryInput};
+use dilu_core::events::{EventBus, LifecycleEvent};
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor};
+use dilu_core::usage::{BillingConditions, CacheMode, ServiceTier, UsageRecord, UsageSummary};
 use dilu_core::{Message, ModelRequest, Provider, Role};
 
 use crate::session_journal::role_to_str;
@@ -20,6 +22,8 @@ pub struct ProviderSummaryExecutor {
     provider: Arc<dyn Provider>,
     model: String,
     local: LocalSummaryExecutor,
+    /// 运行期回合总线槽：摘要调用与主循环/子代理共用同一总线（审计、trace、JSONL、TUI）。
+    event_bus: Option<Arc<Mutex<Option<Arc<EventBus>>>>>,
 }
 
 fn append_limited(output: &mut String, remaining: &mut usize, source: &str) {
@@ -35,7 +39,13 @@ impl ProviderSummaryExecutor {
             provider,
             model: model.into(),
             local: LocalSummaryExecutor,
+            event_bus: None,
         }
+    }
+
+    pub fn with_event_bus_slot(mut self, slot: Arc<Mutex<Option<Arc<EventBus>>>>) -> Self {
+        self.event_bus = Some(slot);
+        self
     }
 
     /// 摘要请求：压缩提示词 + 被压缩原文（截断到字符边界）。
@@ -89,7 +99,47 @@ impl SummaryExecutor for ProviderSummaryExecutor {
 
     fn summarize(&self, input: &SummaryInput) -> Result<String, SummaryError> {
         let request = self.summary_request(input);
-        match self.provider.complete(&request) {
+        let request_start_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+        let started = std::time::Instant::now();
+        let result = self.provider.complete(&request);
+        if let Ok(response) = &result {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let usage_summary = response.usage.as_ref().and_then(|usage| {
+                let metadata = self.provider.metadata(&self.model);
+                let evaluation_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs());
+                let conditions = BillingConditions {
+                    service_tier: Some(ServiceTier::Standard),
+                    cache_mode: Some(CacheMode::Implicit),
+                    request_start_unix_seconds: request_start_unix,
+                    evaluation_unix_seconds: evaluation_unix,
+                    ..BillingConditions::default()
+                };
+                let record = UsageRecord::from_token_usage(usage);
+                let cost = self
+                    .provider
+                    .cost_summary(&self.model, Some(&record), &conditions);
+                UsageSummary::from_token_usage(usage, &metadata, duration_ms)
+                    .map(|summary| summary.with_cost(cost))
+            });
+            if let Some(slot) = self.event_bus.as_ref()
+                && let Ok(guard) = slot.lock()
+                && let Some(bus) = guard.as_ref()
+            {
+                bus.emit(&LifecycleEvent::provider_completed(
+                    crate::config::provider_plugin_id(self.provider.id()),
+                    &self.model,
+                    duration_ms,
+                    usage_summary,
+                ));
+            }
+        }
+        match result {
             Ok(response) if !response.text.trim().is_empty() => Ok(response.text),
             // 空回复视同失败（与 SummaryFallback 空摘要口径一致）：回退本地。
             Ok(_) | Err(_) => {
@@ -138,7 +188,11 @@ mod tests {
             Ok(ModelResponse {
                 text: "model summary of the exchange".to_owned(),
                 tool_calls: Vec::new(),
-                usage: Some(TokenUsage::default()),
+                usage: Some(TokenUsage {
+                    input_tokens: 4,
+                    output_tokens: 2,
+                    ..Default::default()
+                }),
             })
         }
 
@@ -225,5 +279,48 @@ mod tests {
         let executor = ProviderSummaryExecutor::new(Arc::new(EmptyProvider), "test-model");
         let summary = executor.summarize(&sample_input()).expect("local fallback");
         assert!(summary.contains(FALLBACK_MARKER), "{summary}");
+    }
+
+    #[test]
+    fn provider_summary_emits_one_usage_summary_only_on_success() {
+        struct Capture(Arc<Mutex<Vec<serde_json::Value>>>);
+        impl dilu_core::events::EventSubscriber for Capture {
+            fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
+                if let Ok(mut rows) = self.0.lock() {
+                    rows.push(event.to_json());
+                }
+            }
+        }
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.subscribe(Box::new(Capture(observed.clone())));
+        let slot = Arc::new(Mutex::new(Some(Arc::new(bus))));
+
+        let success =
+            ProviderSummaryExecutor::new(Arc::new(MockProvider { fail: false }), "test-model")
+                .with_event_bus_slot(slot.clone());
+        success.summarize(&sample_input()).expect("summary ok");
+        let rows = observed.lock().expect("capture lock");
+        let completed: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event"] == "provider_completed")
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0]["provider_id"], "provider.openai_compatible");
+        assert_eq!(completed[0]["model"], "test-model");
+        assert_eq!(completed[0]["usage_summary"]["total_tokens"], 6);
+        drop(rows);
+
+        let failure =
+            ProviderSummaryExecutor::new(Arc::new(MockProvider { fail: true }), "test-model")
+                .with_event_bus_slot(slot);
+        failure.summarize(&sample_input()).expect("fallback");
+        let rows = observed.lock().expect("capture lock");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["event"] == "provider_completed")
+                .count(),
+            1
+        );
     }
 }

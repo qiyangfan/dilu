@@ -1,4 +1,5 @@
 use std::io::{self, Stdout};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -13,10 +14,14 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use dilu_core::agent::InterruptFlag;
+use dilu_core::usage::{
+    ContextWindowScope, CostKind, CostSummary, UsageRequest, UsageSnapshot, UsageStore,
+    UsageSummary, UsageTotals,
+};
 
 use crate::SESSION_ERROR_TEXT;
 
@@ -101,6 +106,11 @@ pub trait ConversationBackend: Send + 'static {
     fn edit_last_message(&mut self, _new_content: String) -> Result<String, String> {
         Err("Edit is not supported by this backend.".to_string())
     }
+
+    /// 当前进程用量账本；None 表示后端不报告用量。
+    fn usage_store(&self) -> Option<Arc<UsageStore>> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,12 +149,14 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let injection_queue = backend.pending_injections();
     // 审批问答桥（approval-engine）：启动时探测一次；Some = 门开着，UI 要接循环。
     let approval_channel = backend.approval_channel();
+    let usage_store = backend.usage_store();
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
     let mut app = AppState {
         interrupt_handle: initial_interrupt,
         session_actions: session_actions.then_some(SessionActions),
         injection_queue,
         pending_approval: None,
+        usage_store,
         ..AppState::default()
     };
 
@@ -359,6 +371,24 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         app.should_quit = true;
         return;
     }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+        app.usage_panel_open = !app.usage_panel_open;
+        app.usage_scroll = 0;
+        return;
+    }
+    // 用量面板是模态视图：打开时只接受滚动/翻页/Home，其他按键一律吞掉，
+    // 防止字符输入、回车、Backspace 或会话快捷键在查看面板时改动会话。
+    if app.usage_panel_open {
+        match key.code {
+            KeyCode::Up => app.usage_scroll = app.usage_scroll.saturating_sub(1),
+            KeyCode::Down => app.usage_scroll = app.usage_scroll.saturating_add(1),
+            KeyCode::PageUp => app.usage_scroll = app.usage_scroll.saturating_sub(8),
+            KeyCode::PageDown => app.usage_scroll = app.usage_scroll.saturating_add(8),
+            KeyCode::Home => app.usage_scroll = 0,
+            _ => {}
+        }
+        return;
+    }
     // 硬打断：用户主权，忙时触发即生效，不忙无操作；不可被退出确认拦截。
     if key.code == KeyCode::Char('i') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if app.busy
@@ -523,12 +553,237 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
             .scroll((0, input_scroll)),
         areas[2],
     );
+    let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
     frame.render_widget(
         Paragraph::new(format!(
-            "{}  |  Enter sends  |  Ctrl+Q exits  [Prompt]",
-            app.status
+            "{}  |  [Prompt]  |  {}  |  Enter sends  |  Ctrl+O usage  |  Ctrl+Q exits",
+            app.status,
+            usage_footer_text(snapshot.as_ref())
         )),
         areas[3],
+    );
+    if app.usage_panel_open {
+        render_usage_panel(frame, areas[1], snapshot.as_ref(), app.usage_scroll);
+    }
+}
+
+fn format_count(value: u64) -> String {
+    value.to_string()
+}
+
+fn format_ratio(value: f64) -> String {
+    format!("{:.1}%", value * 100.0)
+}
+
+fn request_identity(request: &UsageRequest) -> Option<String> {
+    match (&request.provider_id, &request.model) {
+        (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+        (Some(provider), None) => Some(provider.clone()),
+        (None, Some(model)) => Some(model.clone()),
+        (None, None) => None,
+    }
+}
+
+/// 最近一次完成请求的底栏摘要；未知字段省略，未知请求保持未知，不补零。
+fn usage_footer_text(snapshot: Option<&UsageSnapshot>) -> String {
+    let Some(snapshot) = snapshot else {
+        return "Last: usage unknown".to_string();
+    };
+    let Some(request) = snapshot.requests.last() else {
+        return "Last: usage unknown".to_string();
+    };
+    let identity = request_identity(request)
+        .map(|identity| format!("{identity} "))
+        .unwrap_or_default();
+    match &request.usage {
+        Some(usage) => format!("Last: {identity}{}", usage_line(usage)),
+        None => format!("Last: {identity}usage unknown"),
+    }
+}
+
+fn usage_line(usage: &UsageSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(total) = usage.total_tokens {
+        parts.push(format!("total {}", format_count(total)));
+    }
+    if let Some(input) = usage.input_tokens {
+        parts.push(format!("in {}", format_count(input)));
+    }
+    if let Some(output) = usage.output_tokens {
+        parts.push(format!("out {}", format_count(output)));
+    }
+    if let Some(read) = usage.cache_read_tokens {
+        let label = usage
+            .cache_read_ratio
+            .map(|ratio| format!("cache R {} ({})", format_count(read), format_ratio(ratio)))
+            .unwrap_or_else(|| format!("cache R {}", format_count(read)));
+        parts.push(label);
+    }
+    if let Some(write) = usage.cache_write_tokens {
+        parts.push(format!("W {}", format_count(write)));
+    }
+    if let Some(write_1h) = usage.cache_write_1h_tokens {
+        parts.push(format!("1h W {}", format_count(write_1h)));
+    }
+    if let Some(reasoning) = usage.reasoning_tokens {
+        parts.push(format!("reason {}", format_count(reasoning)));
+    }
+    if let Some(window) = usage.context_window {
+        let scope = usage
+            .context_window_scope
+            .unwrap_or(ContextWindowScope::Unspecified);
+        match (scope, usage.input_window_ratio) {
+            (ContextWindowScope::InputOnly, Some(ratio)) => parts.push(format!(
+                "window {} ({}), request input {} of {} (not current context)",
+                format_count(u64::from(window)),
+                scope.as_str(),
+                format_ratio(ratio),
+                format_count(u64::from(window)),
+            )),
+            _ => parts.push(format!(
+                "window {} ({}), input ratio unknown",
+                format_count(u64::from(window)),
+                scope.as_str()
+            )),
+        }
+    }
+    if let Some(rate) = usage.request_average_output_tokens_per_second {
+        parts.push(format!("request avg {rate:.1} tok/s"));
+    }
+    if parts.is_empty() {
+        "usage unknown".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// 明细面板用：在紧凑摘要之外补请求耗时与窗口资料来源。
+fn usage_detail_line(usage: &UsageSummary) -> String {
+    let mut line = usage_line(usage);
+    match usage.request_duration_ms {
+        Some(duration) => line.push_str(&format!(", duration {duration} ms")),
+        None => line.push_str(", duration unknown"),
+    }
+    if let Some(window) = usage.context_window {
+        let source = usage.context_window_source.as_deref().unwrap_or("unknown");
+        line.push_str(&format!(", window {window} source {source}"));
+        if let Some(verified) = usage.context_window_verified_at.as_deref() {
+            line.push_str(&format!(" verified {verified}"));
+        }
+    }
+    match usage.cost_summary.as_ref() {
+        Some(cost) => line.push_str(&format!(", {}", cost_detail_line(cost))),
+        None => line.push_str(", cost unknown"),
+    }
+    line
+}
+
+fn cost_detail_line(cost: &CostSummary) -> String {
+    let kind = match cost.kind {
+        CostKind::ProviderReported => "provider reported",
+        CostKind::LocalEstimate => "local estimate, not a bill",
+    };
+    let verified = cost
+        .verified_at
+        .as_deref()
+        .map(|date| format!(" verified {date}"))
+        .unwrap_or_default();
+    let conditions = if cost.conditions.is_empty() {
+        "none".to_owned()
+    } else {
+        cost.conditions.join("; ")
+    };
+    format!(
+        "cost {} {} ({kind}; source {}{verified}; conditions {conditions})",
+        cost.format_usd(),
+        cost.currency,
+        cost.source,
+    )
+}
+
+fn totals_line(snapshot: &UsageSnapshot) -> String {
+    let totals = UsageTotals::from_requests(&snapshot.requests);
+    let mut parts = vec![format!(
+        "requests {} (unknown {})",
+        snapshot.requests.len(),
+        snapshot.unknown_requests
+    )];
+    if let Some(total) = totals.total_tokens {
+        parts.push(format!("total {}", format_count(total)));
+    }
+    if let Some(input) = totals.input_tokens {
+        parts.push(format!("in {}", format_count(input)));
+    }
+    if let Some(output) = totals.output_tokens {
+        parts.push(format!("out {}", format_count(output)));
+    }
+    if let Some(read) = totals.cache_read_tokens {
+        parts.push(format!("cache R {}", format_count(read)));
+    }
+    if let Some(write) = totals.cache_write_tokens {
+        parts.push(format!("W {}", format_count(write)));
+    }
+    if let Some(write_1h) = totals.cache_write_1h_tokens {
+        parts.push(format!("1h W {}", format_count(write_1h)));
+    }
+    if let Some(reasoning) = totals.reasoning_tokens {
+        parts.push(format!("reason {}", format_count(reasoning)));
+    }
+    if let Some(cost) = totals.cost_microusd {
+        parts.push(format!(
+            "cost ${}.{:06} USD",
+            cost / 1_000_000,
+            cost % 1_000_000
+        ));
+    }
+    parts.join(", ")
+}
+
+fn render_usage_panel(
+    frame: &mut Frame<'_>,
+    area: ratatui::layout::Rect,
+    snapshot: Option<&UsageSnapshot>,
+    scroll: u16,
+) {
+    let mut lines = vec![Line::from(
+        "Scope: this process only, includes subagents and summary calls; not persisted.",
+    )];
+    if let Some(snapshot) = snapshot {
+        lines.push(Line::from(format!("Cumulative: {}", totals_line(snapshot))));
+        lines.push(Line::from(""));
+        for (index, request) in snapshot.requests.iter().enumerate() {
+            let identity = request_identity(request)
+                .map(|identity| format!("{identity} "))
+                .unwrap_or_default();
+            let detail = match &request.usage {
+                Some(usage) => usage_detail_line(usage),
+                None => "usage unknown".to_string(),
+            };
+            lines.push(Line::from(format!("#{} {identity}{detail}", index + 1)));
+        }
+        if snapshot.requests.is_empty() {
+            lines.push(Line::from("No reported usage yet."));
+        }
+    } else {
+        lines.push(Line::from(
+            "Usage reporting is unavailable for this backend.",
+        ));
+    }
+    let total = lines.len() as u16;
+    let height = area.height.saturating_sub(2).max(1);
+    let max_scroll = total.saturating_sub(height);
+    let scroll = scroll.min(max_scroll);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Usage (Ctrl+O closes; arrows scroll)"),
+            )
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
     );
 }
 
@@ -594,6 +849,9 @@ struct AppState {
     >,
     /// 待审批文案（approval-engine）：Some 时 y/n/Esc 即答；轮询自审批通道。
     pending_approval: Option<String>,
+    usage_store: Option<Arc<UsageStore>>,
+    usage_panel_open: bool,
+    usage_scroll: u16,
 }
 
 impl Default for AppState {
@@ -612,6 +870,9 @@ impl Default for AppState {
             session_actions: None,
             injection_queue: None,
             pending_approval: None,
+            usage_store: None,
+            usage_panel_open: false,
+            usage_scroll: 0,
         }
     }
 }
@@ -875,7 +1136,12 @@ impl Drop for TerminalSession {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{AppState, BackendError, MessageRole};
+    use std::sync::Arc;
+
+    use super::{
+        AppState, BackendError, ContextWindowScope, CostKind, CostSummary, MessageRole, UsageStore,
+        UsageSummary,
+    };
     use crate::SESSION_ERROR_TEXT;
 
     fn app_with_input(input: &str) -> AppState {
@@ -1613,5 +1879,655 @@ mod tests {
                 .iter()
                 .any(|message| message.role == MessageRole::Assistant)
         );
+    }
+
+    fn render_tui_text(app: &AppState, width: u16, height: u16) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, app))
+            .expect("draw UI");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn send_usage_event(
+        store: &UsageStore,
+        provider: &str,
+        model: &str,
+        usage: Option<UsageSummary>,
+    ) {
+        use dilu_core::events::{EventSubscriber, LifecycleEvent};
+
+        store.on_event(&LifecycleEvent::provider_completed(
+            provider, model, 1000, usage,
+        ));
+    }
+
+    fn known_usage(scope: ContextWindowScope) -> UsageSummary {
+        let usage = dilu_core::TokenUsage {
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: Some(80),
+            cache_creation_tokens: Some(30),
+            cache_write_1h_tokens: Some(10),
+            reasoning_tokens: Some(20),
+            reported_cost_microusd: None,
+        };
+        let metadata = dilu_core::ModelMetadata {
+            context_window: Some(128_000),
+            context_window_scope: Some(scope),
+            ..dilu_core::ModelMetadata::default()
+        };
+        UsageSummary::from_token_usage(&usage, &metadata, 1000).expect("valid summary")
+    }
+
+    #[test]
+    fn usage_flow_stays_consistent_across_event_jsonl_and_tui() {
+        let usage = dilu_core::TokenUsage {
+            input_tokens: 120,
+            output_tokens: 10,
+            cache_read_tokens: Some(100),
+            cache_creation_tokens: Some(20),
+            cache_write_1h_tokens: Some(5),
+            reasoning_tokens: Some(4),
+            reported_cost_microusd: None,
+        };
+        let metadata = dilu_core::ModelMetadata {
+            context_window: Some(128_000),
+            context_window_scope: Some(ContextWindowScope::InputOnly),
+            context_window_source: Some("https://example.test/models"),
+            context_window_verified_at: Some("2026-12-29"),
+            ..dilu_core::ModelMetadata::default()
+        };
+        let summary = UsageSummary::from_token_usage(&usage, &metadata, 1000).expect("summary");
+        let event = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.anthropic",
+            "claude-test",
+            1000,
+            Some(summary.clone()),
+        );
+        let event_json = event.to_json();
+        assert_eq!(event_json["usage_summary"]["total_tokens"], 130);
+        assert_eq!(event_json["usage_summary"]["input_tokens"], 120);
+        assert_eq!(event_json["usage_summary"]["cache_read_tokens"], 100);
+        assert_eq!(event_json["usage_summary"]["cache_write_tokens"], 20);
+        assert_eq!(event_json["usage_summary"]["cache_write_1h_tokens"], 5);
+        assert_eq!(event_json["usage_summary"]["reasoning_tokens"], 4);
+        assert_eq!(
+            event_json["usage_summary"],
+            serde_json::to_value(&summary).expect("summary json")
+        );
+
+        let store = UsageStore::new();
+        dilu_core::events::EventSubscriber::on_event(&store, &event);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.requests.len(), 1);
+        assert_eq!(snapshot.unknown_requests, 0);
+        let text = super::usage_footer_text(Some(&snapshot));
+        assert!(text.contains("total 130"), "{text}");
+        assert!(text.contains("in 120"), "{text}");
+        assert!(text.contains("out 10"), "{text}");
+        assert!(text.contains("cache R 100 (83.3%)"), "{text}");
+        assert!(text.contains("W 20"), "{text}");
+        assert!(text.contains("1h W 5"), "{text}");
+        assert!(text.contains("reason 4"), "{text}");
+        assert!(text.contains("request input 0.1% of 128000"), "{text}");
+        assert!(text.contains("not current context"), "{text}");
+        let detail = super::usage_detail_line(&summary);
+        assert!(detail.contains("duration 1000 ms"), "{detail}");
+        assert!(detail.contains("window 128000 source"), "{detail}");
+        assert!(detail.contains("verified 2026-12-29"), "{detail}");
+        let totals = dilu_core::usage::UsageTotals::from_requests(&snapshot.requests);
+        assert_eq!(totals.total_tokens, Some(130));
+        let totals_text = super::totals_line(&snapshot);
+        assert!(totals_text.contains("total 130"), "{totals_text}");
+        assert!(totals_text.contains("reason 4"), "{totals_text}");
+        assert!(!totals_text.contains("170"), "{totals_text}");
+    }
+
+    #[test]
+    fn cost_detail_shows_provenance_and_never_pollutes_footer_or_state() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::mpsc;
+
+        let cost = CostSummary {
+            amount_microusd: 2_992_500,
+            currency: "USD".to_owned(),
+            kind: CostKind::LocalEstimate,
+            source: "https://example.test/pricing".to_owned(),
+            verified_at: Some("2026-12-29".to_owned()),
+            conditions: vec![
+                "service_tier:standard".to_owned(),
+                "input_tier:standard".to_owned(),
+            ],
+        };
+        let summary = known_usage(ContextWindowScope::InputOnly).with_cost(Some(cost.clone()));
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "provider.anthropic",
+            "claude-sonnet-4-5-20250929",
+            Some(summary.clone()),
+        );
+        let mut app = app_with_input("keep this prompt");
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "keep this transcript".to_string(),
+        });
+        app.usage_store = Some(Arc::clone(&store));
+        let (sender, _receiver) = mpsc::channel();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        let output = render_tui_text(&app, 140, 32);
+        let flat = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("cost $2.992500 USD (local estimate, not a bill"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("source https://example.test/pricing verified 2026-12-29"),
+            "{flat}"
+        );
+        assert!(flat.contains("conditions service_tier:standard;"), "{flat}");
+        assert!(flat.contains("input_tier:standard"), "{flat}");
+        assert!(!AppState::default().usage_panel_open);
+        assert_eq!(app.input, "keep this prompt");
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.content == "keep this transcript")
+        );
+
+        let detail = super::usage_detail_line(&summary);
+        assert!(detail.contains("cost $2.992500 USD"), "{detail}");
+        assert!(detail.contains("local estimate, not a bill"), "{detail}");
+        let totals = super::totals_line(&store.snapshot());
+        assert!(totals.contains("cost $2.992500 USD"), "{totals}");
+        let footer = super::usage_footer_text(Some(&store.snapshot()));
+        assert!(!footer.contains("cost"), "{footer}");
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(!app.usage_panel_open);
+        let closed = render_tui_text(&app, 140, 32);
+        assert!(!closed.contains("local estimate"), "{closed}");
+        assert!(closed.contains("keep this prompt"));
+        assert!(closed.contains("keep this transcript"));
+
+        let unknown = known_usage(ContextWindowScope::InputOnly);
+        let unknown_detail = super::usage_detail_line(&unknown);
+        assert!(unknown_detail.ends_with("cost unknown"), "{unknown_detail}");
+        assert!(!unknown_detail.contains("$0.000000"));
+        let unknown_store = UsageStore::new();
+        send_usage_event(
+            &unknown_store,
+            "provider.anthropic",
+            "claude",
+            Some(unknown),
+        );
+        let unknown_totals = super::totals_line(&unknown_store.snapshot());
+        assert!(!unknown_totals.contains("cost"), "{unknown_totals}");
+    }
+
+    #[test]
+    fn provider_reported_cost_is_labelled_distinctly_from_estimate() {
+        let reported = known_usage(ContextWindowScope::InputOnly).with_cost(Some(CostSummary {
+            amount_microusd: 0,
+            currency: "USD".to_owned(),
+            kind: CostKind::ProviderReported,
+            source: "openai_chat response usage cost".to_owned(),
+            verified_at: None,
+            conditions: Vec::new(),
+        }));
+        let detail = super::usage_detail_line(&reported);
+        assert!(
+            detail.contains("cost $0.000000 USD (provider reported"),
+            "{detail}"
+        );
+        assert!(!detail.contains("local estimate"), "{detail}");
+        assert!(detail.contains("conditions none"), "{detail}");
+    }
+
+    #[test]
+    fn footer_marks_unknown_latest_request_instead_of_reusing_previous_usage() {
+        let store = UsageStore::new();
+        send_usage_event(
+            &store,
+            "provider.openai",
+            "gpt-5",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        send_usage_event(&store, "provider.anthropic", "claude", None);
+        let snapshot = store.snapshot();
+        assert_eq!(
+            super::usage_footer_text(Some(&snapshot)),
+            "Last: provider.anthropic/claude usage unknown"
+        );
+    }
+
+    #[test]
+    fn usage_panel_lists_known_and_unknown_requests_without_double_counting() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::mpsc;
+
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "provider.openai",
+            "gpt-5",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        send_usage_event(&store, "provider.anthropic", "claude", None);
+        let mut app = app_with_input("keep this prompt");
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "keep this transcript".to_string(),
+        });
+        app.usage_store = Some(Arc::clone(&store));
+        let (sender, _receiver) = mpsc::channel();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(app.usage_panel_open);
+        assert_eq!(app.input, "keep this prompt");
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.content == "keep this transcript")
+        );
+
+        let output = render_tui_text(&app, 120, 30);
+        let flat = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "Scope: this process only, includes subagents and summary calls; not persisted."
+        ));
+        assert!(flat.contains("Cumulative: requests 2 (unknown 1), total 300, in 200, out 100"));
+        assert!(flat.contains("cache R 80, W 30, 1h W 10, reason 20"));
+        assert!(flat.contains("#1 provider.openai/gpt-5 total 300, in 200, out 100"));
+        assert!(flat.contains("cache R 80 (40.0%), W 30, 1h W 10, reason 20"));
+        assert!(flat.contains("window 128000"));
+        assert!(flat.contains("request input 0.2%"));
+        assert!(flat.contains("not current context"));
+        assert!(flat.contains("#2 provider.anthropic/claude usage unknown"));
+        assert!(flat.contains("keep this prompt"));
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(!app.usage_panel_open);
+        assert_eq!(app.input, "keep this prompt");
+        assert!(
+            app.messages
+                .iter()
+                .any(|message| message.content == "keep this transcript")
+        );
+        let closed_output = render_tui_text(&app, 120, 30);
+        assert!(closed_output.contains("keep this prompt"));
+        assert!(closed_output.contains("keep this transcript"));
+    }
+
+    #[test]
+    fn non_input_only_context_window_scope_never_prints_a_ratio() {
+        let line = super::usage_line(&known_usage(ContextWindowScope::InputOutputTotal));
+        assert!(line.contains("window 128000 (input_output_total), input ratio unknown"));
+        assert!(!line.contains("request input"));
+        let line = super::usage_line(&known_usage(ContextWindowScope::Unspecified));
+        assert!(line.contains("window 128000 (unspecified), input ratio unknown"));
+        assert!(!line.contains("request input"));
+    }
+
+    #[test]
+    fn local_context_limit_never_becomes_a_vendor_window() {
+        use std::collections::HashMap;
+
+        let mut variables = HashMap::new();
+        variables.insert("DILU_PROVIDER".to_owned(), "gemini".to_owned());
+        variables.insert("GEMINI_API_KEY".to_owned(), "dummy-key".to_owned());
+        variables.insert("DILU_CONTEXT_TOKEN_LIMIT".to_owned(), "64000".to_owned());
+        let config = crate::config::RuntimeConfig::from_env_map(&variables).expect("config");
+        assert_eq!(config.context_token_limit(), Some(64000));
+
+        let metadata = dilu_core::ModelMetadata::default();
+
+        let token_usage = dilu_core::TokenUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..dilu_core::TokenUsage::default()
+        };
+        let summary =
+            UsageSummary::from_token_usage(&token_usage, &metadata, 1000).expect("summary");
+        assert!(summary.context_window.is_none());
+        assert!(summary.context_window_scope.is_none());
+        let value = serde_json::to_value(&summary).expect("summary json");
+        assert!(value.get("context_window").is_none());
+        assert!(!super::usage_detail_line(&summary).contains("window"));
+    }
+
+    #[test]
+    fn usage_panel_scroll_stays_inside_content_without_changing_transcript() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::mpsc;
+
+        let store = Arc::new(UsageStore::new());
+        for index in 0..20 {
+            send_usage_event(
+                &store,
+                "provider.openai",
+                &format!("model-{index}"),
+                Some(known_usage(ContextWindowScope::InputOnly)),
+            );
+        }
+        let mut app = app_with_input("prompt");
+        app.usage_store = Some(store);
+        app.usage_panel_open = true;
+        let (sender, _receiver) = mpsc::channel();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &sender,
+        );
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &sender,
+        );
+        assert_eq!(app.usage_scroll, 9);
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            &sender,
+        );
+        assert_eq!(app.usage_scroll, 0);
+        assert_eq!(app.input, "prompt");
+    }
+
+    #[test]
+    fn usage_panel_swallows_editing_and_session_shortcuts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::mpsc;
+
+        let mut app = app_with_input("keep prompt");
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "keep transcript".to_string(),
+        });
+        app.usage_panel_open = true;
+        let (sender, receiver) = mpsc::channel();
+        let mut keys = vec![
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        ];
+        for letter in ['b', 'i', 'g', 'u', 'w', 'f', 'e', 'r'] {
+            keys.push(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
+        }
+        for key in keys {
+            super::handle_key(&mut app, key, &sender);
+        }
+        assert_eq!(app.input, "keep prompt");
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].content, "keep transcript");
+        assert!(receiver.try_recv().is_err());
+        assert!(!app.exit_requested);
+        assert!(app.usage_panel_open);
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &sender,
+        );
+        assert_eq!(app.usage_scroll, 1);
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &sender,
+        );
+        assert!(!app.usage_panel_open);
+    }
+
+    fn serve_json_once(
+        body: &'static str,
+    ) -> std::io::Result<(String, std::thread::JoinHandle<std::io::Result<()>>)> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut content_length = 0usize;
+            loop {
+                line.clear();
+                reader.read_line(&mut line)?;
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut request_body = vec![0u8; content_length];
+            reader.read_exact(&mut request_body)?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            reader.get_mut().write_all(response.as_bytes())
+        });
+        Ok((format!("http://{address}/"), worker))
+    }
+
+    #[test]
+    fn provider_response_flow_reaches_event_jsonl_tui_and_keeps_unknowns() {
+        use dilu_core::{ModelRequest, Provider};
+        use dilu_providers::AnthropicProvider;
+
+        let (endpoint, worker) = serve_json_once(
+            r#"{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":0,"output_tokens":12,"cache_read_input_tokens":90,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_1h_input_tokens":5},"output_tokens_details":{"thinking_tokens":4}}}"#,
+        )
+        .expect("mock server");
+        let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key").expect("provider");
+        let request = ModelRequest {
+            model: "claude-sonnet-4-5-20250929".to_owned(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        };
+        let response = provider.complete(&request).expect("completion");
+        worker.join().expect("server thread").expect("server");
+        let metadata = provider.metadata("claude-sonnet-4-5-20250929");
+        assert_eq!(
+            metadata.context_window_scope,
+            Some(ContextWindowScope::InputOnly)
+        );
+        let summary = UsageSummary::from_token_usage(
+            response.usage.as_ref().expect("usage"),
+            &metadata,
+            1000,
+        )
+        .expect("summary");
+        assert_eq!(summary.input_tokens, Some(110));
+        assert_eq!(summary.output_tokens, Some(12));
+        assert_eq!(summary.total_tokens, Some(122));
+        assert_eq!(summary.cache_read_tokens, Some(90));
+        assert_eq!(summary.cache_write_tokens, Some(20));
+        assert_eq!(summary.cache_write_1h_tokens, Some(5));
+        assert_eq!(summary.reasoning_tokens, Some(4));
+
+        let event = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.anthropic",
+            "claude-sonnet-4-5-20250929",
+            1000,
+            Some(summary.clone()),
+        );
+        let event_json = event.to_json();
+        let jsonl = serde_json::json!({
+            "schema_version": 1,
+            "type": "lifecycle",
+            "event": event_json,
+        });
+        assert_eq!(jsonl["event"]["usage_summary"]["total_tokens"], 122);
+        assert_eq!(jsonl["event"]["usage_summary"]["input_tokens"], 110);
+        assert_eq!(jsonl["event"]["usage_summary"]["reasoning_tokens"], 4);
+        assert_eq!(jsonl["event"]["usage_summary"]["cache_write_1h_tokens"], 5);
+        assert!(jsonl["event"].get("prompt").is_none());
+        assert!(jsonl["event"].get("response").is_none());
+
+        let store = UsageStore::new();
+        dilu_core::events::EventSubscriber::on_event(&store, &event);
+        // 同一回合续步再次完成：每次调用分别记录，不合并。
+        dilu_core::events::EventSubscriber::on_event(&store, &event);
+        let unknown = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.openai_responses",
+            "gpt-5",
+            10,
+            None,
+        );
+        dilu_core::events::EventSubscriber::on_event(&store, &unknown);
+        let snapshot = store.snapshot();
+        assert_eq!(snapshot.requests.len(), 3);
+        assert_eq!(snapshot.unknown_requests, 1);
+        let totals = dilu_core::usage::UsageTotals::from_requests(&snapshot.requests);
+        assert_eq!(totals.total_tokens, Some(244));
+        assert_eq!(totals.reasoning_tokens, Some(8));
+        assert_eq!(
+            super::usage_footer_text(Some(&snapshot)),
+            "Last: provider.openai_responses/gpt-5 usage unknown"
+        );
+        let detail = super::usage_detail_line(&summary);
+        assert!(detail.contains("window 200000"), "{detail}");
+        assert!(detail.contains("request input 0.1% of 200000"), "{detail}");
+        assert!(detail.contains("not current context"), "{detail}");
+        assert!(super::usage_line(&summary).contains("reason 4"));
+        assert!(!super::usage_line(&summary).contains("reason 8"));
+    }
+
+    #[test]
+    fn cost_rule_flow_reaches_event_jsonl_trace_and_tui() {
+        use dilu_core::ProviderId;
+        use dilu_core::usage::{BillingConditions, CacheMode, ServiceTier, UsageRecord};
+
+        let token_usage = dilu_core::TokenUsage {
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: Some(80),
+            cache_creation_tokens: Some(30),
+            cache_write_1h_tokens: Some(10),
+            reasoning_tokens: Some(20),
+            reported_cost_microusd: None,
+        };
+        let record = UsageRecord::from_token_usage(&token_usage);
+        let conditions = BillingConditions {
+            service_tier: Some(ServiceTier::Standard),
+            cache_mode: Some(CacheMode::Implicit),
+            request_start_unix_seconds: Some(1_798_502_400),
+            evaluation_unix_seconds: Some(1_798_502_400),
+            ..BillingConditions::default()
+        };
+        let cost = dilu_providers::pricing::estimate_cost(
+            ProviderId::Anthropic,
+            "claude-sonnet-4-5-20250929",
+            Some(&record),
+            &conditions,
+        )
+        .expect("local estimate");
+        assert_eq!(cost.amount_microusd, 1_929);
+        assert_eq!(cost.kind, CostKind::LocalEstimate);
+
+        let metadata = dilu_core::ModelMetadata {
+            context_window: Some(200_000),
+            context_window_scope: Some(ContextWindowScope::InputOnly),
+            ..dilu_core::ModelMetadata::default()
+        };
+        let summary = UsageSummary::from_token_usage(&token_usage, &metadata, 1000)
+            .expect("summary")
+            .with_cost(Some(cost));
+        let event = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.anthropic",
+            "claude-sonnet-4-5-20250929",
+            1000,
+            Some(summary),
+        );
+        let event_json = event.to_json();
+        let jsonl = serde_json::json!({
+            "schema_version": 1,
+            "type": "lifecycle",
+            "event": event_json,
+        });
+        assert_eq!(
+            jsonl["event"]["usage_summary"]["cost_summary"]["amount_microusd"],
+            1_929
+        );
+        assert_eq!(
+            jsonl["event"]["usage_summary"]["cost_summary"]["kind"],
+            "local_estimate"
+        );
+        assert_eq!(
+            jsonl["event"]["usage_summary"]["cost_summary"]["currency"],
+            "USD"
+        );
+        assert_eq!(jsonl["event"]["usage_summary"]["total_tokens"], 300);
+
+        let temp = tempfile::tempdir().expect("temp");
+        let trace_path = temp.path().join("trace.jsonl");
+        let trace = dilu_core::trace::TraceSubscriber::open(&trace_path).expect("trace");
+        dilu_core::events::EventSubscriber::on_event(&trace, &event);
+        drop(trace);
+        let trace_text = std::fs::read_to_string(&trace_path).expect("trace text");
+        let trace_line: serde_json::Value =
+            serde_json::from_str(trace_text.trim()).expect("trace json");
+        assert_eq!(
+            trace_line["usage_summary"]["cost_summary"]["amount_microusd"],
+            1_929
+        );
+        assert_eq!(
+            trace_line["usage_summary"]["cost_summary"]["currency"],
+            "USD"
+        );
+        assert!(!trace_text.contains("prompt"));
+        assert!(!trace_text.contains("response"));
+
+        let store = UsageStore::new();
+        dilu_core::events::EventSubscriber::on_event(&store, &event);
+        let snapshot = store.snapshot();
+        let detail = super::usage_detail_line(snapshot.requests[0].usage.as_ref().expect("usage"));
+        assert!(
+            detail.contains("cost $0.001929 USD (local estimate, not a bill"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("source https://platform.claude.com/docs/en/about-claude/pricing"),
+            "{detail}"
+        );
+        assert!(detail.contains("verified 2026-12-29"), "{detail}");
+        assert!(detail.contains("service_tier:standard"), "{detail}");
+        let totals = super::totals_line(&snapshot);
+        assert!(totals.contains("cost $0.001929 USD"), "{totals}");
+        let footer = super::usage_footer_text(Some(&snapshot));
+        assert!(!footer.contains("cost"), "{footer}");
     }
 }

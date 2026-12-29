@@ -186,13 +186,17 @@ struct JsonlEventForwarder {
     output_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn jsonl_event_line(event: &dilu_core::events::LifecycleEvent) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "type": "lifecycle",
+        "event": event.to_json(),
+    })
+}
+
 impl dilu_core::events::EventSubscriber for JsonlEventForwarder {
     fn on_event(&self, event: &dilu_core::events::LifecycleEvent) {
-        let result = write_jsonl_line(&serde_json::json!({
-            "schema_version": 1,
-            "type": "lifecycle",
-            "event": event.to_json(),
-        }));
+        let result = write_jsonl_line(&jsonl_event_line(event));
         if result.is_err() {
             self.output_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -336,16 +340,18 @@ fn update_command() -> Result<(), Box<dyn Error>> {
 
 /// `dilu tool-docs generate|check`：门禁双命令。注册表与用户默认工具面同源
 /// （build_registry，MCP 关闭态——外部定义非编译期事实，见 proposal Non-goals）。
+/// 门禁剥离开发者的 `DILU_*` 设置与凭据，再显式选择内部 provider；不发起模型请求。
 fn tool_docs_command(action: Option<&str>) -> Result<(), Box<dyn Error>> {
     const DOCS_PATH: &str = "docs/tools.md";
     let workspace = std::env::current_dir()?;
     // 门禁必须看规范默认面：剥离面开关（DILU_CONTEXT_TOOLS / DILU_CODE_MODE /
     // DILU_PROVIDER 等）与凭据，避免开发者本机环境误红/污染入库产物（评审 F2）；
     // provider 缺 key 在 build_registry 内降级跳过（评审 F1，不产出定义）。
-    let variables: HashMap<String, String> = environment_variables()
+    let mut variables: HashMap<String, String> = environment_variables()
         .into_iter()
         .filter(|(name, _)| !name.starts_with("DILU_") && !name.ends_with("_API_KEY"))
         .collect();
+    variables.insert("DILU_PROVIDER".to_owned(), "gemini".to_owned());
     let config = RuntimeConfig::from_env_map_opt(&variables, true)?;
     let registry = config.build_registry(&workspace)?;
     let generated = dilu_core::docs_gen::generate_tool_docs(&registry);
@@ -395,6 +401,144 @@ mod tests {
                 "closed output",
             ))
         }
+    }
+
+    #[test]
+    fn jsonl_lifecycle_line_keeps_schema_and_carries_optional_usage_summary_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let summary = dilu_core::usage::UsageSummary::from_token_usage(
+            &dilu_core::TokenUsage {
+                input_tokens: 200,
+                output_tokens: 50,
+                cache_read_tokens: Some(80),
+                cache_creation_tokens: None,
+                cache_write_1h_tokens: None,
+                reasoning_tokens: Some(10),
+                reported_cost_microusd: None,
+            },
+            &dilu_core::ModelMetadata::default(),
+            1000,
+        )
+        .ok_or("summary")?;
+        let event = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.openai",
+            "gpt-5",
+            1000,
+            Some(summary),
+        );
+        let line = jsonl_event_line(&event);
+        assert_eq!(line["schema_version"], 1);
+        assert_eq!(line["type"], "lifecycle");
+        assert_eq!(line["event"]["event"], "provider_completed");
+        assert_eq!(line["event"]["provider_id"], "provider.openai");
+        assert_eq!(line["event"]["usage_summary"]["total_tokens"], 250);
+        assert_eq!(line["event"]["usage_summary"]["cache_read_tokens"], 80);
+        assert_eq!(line["event"]["usage_summary"]["reasoning_tokens"], 10);
+        assert!(
+            line["event"]["usage_summary"]
+                .get("cache_write_tokens")
+                .is_none()
+        );
+        assert!(line["event"].get("prompt").is_none());
+        assert!(line["event"].get("response").is_none());
+        assert!(line["event"].get("tool_calls").is_none());
+
+        let unknown = jsonl_event_line(&dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.openai",
+            "gpt-5",
+            10,
+            None,
+        ));
+        assert!(unknown["event"].get("usage_summary").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn jsonl_optional_cost_summary_keeps_schema_and_never_adds_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let summary = dilu_core::usage::UsageSummary::from_token_usage(
+            &dilu_core::TokenUsage {
+                input_tokens: 1_000_000,
+                output_tokens: 0,
+                ..dilu_core::TokenUsage::default()
+            },
+            &dilu_core::ModelMetadata::default(),
+            1000,
+        )
+        .ok_or("summary")?
+        .with_cost(Some(dilu_core::usage::CostSummary {
+            amount_microusd: 3_000_000,
+            currency: "USD".to_owned(),
+            kind: dilu_core::usage::CostKind::LocalEstimate,
+            source: "https://platform.claude.com/docs/en/about-claude/pricing".to_owned(),
+            verified_at: Some("2026-12-29".to_owned()),
+            conditions: vec![
+                "service_tier:standard".to_owned(),
+                "input_tier:standard".to_owned(),
+            ],
+        }));
+        let event = dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.anthropic",
+            "claude-sonnet-4-5-20250929",
+            1000,
+            Some(summary),
+        );
+        let line = jsonl_event_line(&event);
+        assert_eq!(line["schema_version"], 1);
+        assert_eq!(line["type"], "lifecycle");
+        assert_eq!(line["event"]["event"], "provider_completed");
+        assert_eq!(line["event"]["provider_id"], "provider.anthropic");
+        assert_eq!(line["event"]["model"], "claude-sonnet-4-5-20250929");
+        assert_eq!(line["event"]["duration_ms"], 1000);
+        let cost = &line["event"]["usage_summary"]["cost_summary"];
+        assert_eq!(cost["amount_microusd"], 3_000_000);
+        assert_eq!(cost["currency"], "USD");
+        assert_eq!(cost["kind"], "local_estimate");
+        assert_eq!(cost["verified_at"], "2026-12-29");
+        assert_eq!(
+            cost["source"],
+            "https://platform.claude.com/docs/en/about-claude/pricing"
+        );
+        let serialized = line.to_string();
+        for forbidden in ["prompt", "response", "api_key", "sk-", "authorization"] {
+            assert!(!serialized.contains(forbidden));
+        }
+
+        let unknown = jsonl_event_line(&dilu_core::events::LifecycleEvent::provider_completed(
+            "provider.anthropic",
+            "claude-sonnet-4-5-20250929",
+            1000,
+            dilu_core::usage::UsageSummary::from_token_usage(
+                &dilu_core::TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 1,
+                    ..dilu_core::TokenUsage::default()
+                },
+                &dilu_core::ModelMetadata::default(),
+                1000,
+            ),
+        ));
+        assert!(
+            unknown["event"]["usage_summary"]
+                .get("cost_summary")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn text_run_format_is_the_default_and_jsonl_only_changes_format() {
+        let defaults = match parse_run_options(&args(&["answer me"])) {
+            Ok(options) => options,
+            Err(error) => panic!("unexpected parse error: {error}"),
+        };
+        assert_eq!(defaults.format, RunFormat::Text);
+        let jsonl = match parse_run_options(&args(&["--format", "jsonl", "answer me"])) {
+            Ok(options) => options,
+            Err(error) => panic!("unexpected parse error: {error}"),
+        };
+        assert_eq!(jsonl.format, RunFormat::Jsonl);
+        assert_eq!(jsonl.prompt.as_deref(), Some("answer me"));
     }
 
     #[test]
@@ -482,6 +626,7 @@ mod tests {
     #[test]
     fn with_session_file_overrides_env_value() -> Result<(), Box<dyn std::error::Error>> {
         let variables = HashMap::from([
+            ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
             ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
             (
                 "DILU_SESSION_FILE".to_owned(),
@@ -505,6 +650,7 @@ mod tests {
     #[test]
     fn without_session_file_keeps_env_value() -> Result<(), Box<dyn std::error::Error>> {
         let variables = HashMap::from([
+            ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
             ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
             (
                 "DILU_SESSION_FILE".to_owned(),

@@ -7,21 +7,30 @@ Runs bounded model conversations with registered tools and preserves every model
 ## Requirements
 
 ### Requirement: The application selects a configured provider and model
-The application SHALL select one supported provider and model from configuration, SHALL pass credentials only to that provider, and SHALL refuse to start when required settings or credentials are missing or invalid.
+The application SHALL use only the supported provider named by a nonblank `DILU_PROVIDER` and SHALL NOT infer a provider from available credentials. It SHALL resolve a valid model from user configuration or that provider's built-in default, pass credentials only to that provider, and refuse to start when required settings or credentials are missing or invalid.
 
 #### Scenario: Start with the default Gemini configuration
-- **WHEN** no provider is configured and `GEMINI_API_KEY` is present
+- **GIVEN** `DILU_PROVIDER=gemini` and `GEMINI_API_KEY` is present
+- **WHEN** `DILU_MODEL` is unset
 - **THEN** the application selects Gemini and `gemini-3.5-flash-lite`
 
 #### Scenario: Start with another supported provider
-- **WHEN** the user selects a supported provider and supplies its model and required credential
-- **THEN** the application uses that provider and model for the conversation
+- **GIVEN** the user supplies a supported provider's model and required credential
+- **WHEN** `DILU_PROVIDER` names that provider while credentials for other providers are available
+- **THEN** the application uses only the selected provider and model for the conversation
+
+#### Scenario: Reject missing provider selection
+- **GIVEN** credentials for one or more supported providers are available
+- **WHEN** `DILU_PROVIDER` is absent or blank
+- **THEN** the application exits with an error naming `DILU_PROVIDER` before starting the terminal interface or sending a model request
 
 #### Scenario: Reject missing or invalid configuration
-- **WHEN** a selected provider lacks its required credential, model, or valid endpoint
+- **GIVEN** the user selected a provider
+- **WHEN** it lacks its required credential, model, or valid endpoint
 - **THEN** the application exits with a clear error without starting the terminal interface or exposing credential contents
 
 ### Requirement: A user turn can run registered tools
+
 For each user prompt, the application SHALL send the available conversation and tool definitions to the selected provider, SHALL execute returned tool calls only through registered tools and the configured permission tier, and SHALL return tool outcomes to the provider until it produces a final answer.
 
 #### Scenario: Complete a turn with a tool call

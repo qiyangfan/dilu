@@ -1737,7 +1737,11 @@ mod tests {
                     arguments: json!({"prompt": "run the probe"}),
                     provider_metadata: None,
                 }],
-                usage: None,
+                usage: Some(crate::TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 0,
+                    ..Default::default()
+                }),
             },
             ModelResponse {
                 text: String::new(),
@@ -1747,17 +1751,29 @@ mod tests {
                     arguments: json!({"value": "from-sub"}),
                     provider_metadata: None,
                 }],
-                usage: None,
+                usage: Some(crate::TokenUsage {
+                    input_tokens: 30,
+                    output_tokens: 0,
+                    ..Default::default()
+                }),
             },
             ModelResponse {
                 text: "sub done".to_owned(),
                 tool_calls: Vec::new(),
-                usage: None,
+                usage: Some(crate::TokenUsage {
+                    input_tokens: 40,
+                    output_tokens: 0,
+                    ..Default::default()
+                }),
             },
             ModelResponse {
                 text: "parent done".to_owned(),
                 tool_calls: Vec::new(),
-                usage: None,
+                usage: Some(crate::TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 0,
+                    ..Default::default()
+                }),
             },
         ])));
 
@@ -1835,6 +1851,17 @@ mod tests {
         // 父会话：真实 AgentLoop + 内存 journal；执行档位允许 delegate。
         let workspace = std::env::temp_dir();
         let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
+        struct Capture(StdArc<StdMutex<Vec<Value>>>);
+        impl crate::events::EventSubscriber for Capture {
+            fn on_event(&self, event: &crate::events::LifecycleEvent) {
+                if let Ok(mut rows) = self.0.lock() {
+                    rows.push(event.to_json());
+                }
+            }
+        }
+        let observed = StdArc::new(StdMutex::new(Vec::new()));
+        let mut bus = crate::events::EventBus::new();
+        bus.subscribe(Box::new(Capture(StdArc::clone(&observed))));
         let agent = AgentLoop::new(
             "provider.script",
             "model",
@@ -1842,6 +1869,7 @@ mod tests {
             &workspace,
             authorizer,
         )
+        .with_event_bus(Arc::new(bus))
         .with_delegation_depth(0)
         .with_sandbox_opt(Some(sandbox));
         let mut journal = MemoryJournal::default();
@@ -1868,6 +1896,13 @@ mod tests {
             "subagent summary must land in parent journal: {:?}",
             journal.messages
         );
+        let rows = observed.lock().expect("capture lock");
+        let totals: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event"] == "provider_completed")
+            .filter_map(|row| row["usage_summary"]["total_tokens"].as_u64())
+            .collect();
+        assert_eq!(totals, vec![10, 30, 40, 20]);
     }
 
     /// 子代理审计继承（audit-event-stream spec Req2）：父会话带总线时，

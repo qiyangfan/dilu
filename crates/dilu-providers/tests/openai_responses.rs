@@ -112,6 +112,7 @@ fn responses_usage_normalizes_cached_tokens_dimension() -> Result<(), Box<dyn st
             output_tokens: 5,
             cache_read_tokens: Some(8),
             cache_creation_tokens: None,
+            ..TokenUsage::default()
         })
     );
     Ok(())
@@ -148,4 +149,86 @@ fn missing_openai_responses_key_is_rejected() {
         result,
         Err(error) if error.kind == dilu_core::ProviderErrorKind::MissingCredential
     ));
+}
+
+#[test]
+fn responses_usage_reads_cache_write_and_reasoning_details()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":100,"output_tokens":40,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"output_tokens_details":{"reasoning_tokens":12}}}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 40,
+            cache_read_tokens: Some(60),
+            cache_creation_tokens: Some(10),
+            cache_write_1h_tokens: None,
+            reasoning_tokens: Some(12),
+            reported_cost_microusd: None,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn responses_usage_rejects_bad_subsets() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":10,"output_tokens":2,"input_tokens_details":{"cached_tokens":11}}}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let Err(error) = provider.complete(&request) else {
+        return Err("invalid usage must fail".into());
+    };
+    assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    Ok(())
+}
+
+/// 归一化不使用 provider 原生 total；缺少缓存写拆分时保持未知而不是零。
+#[test]
+fn responses_usage_ignores_native_total_and_keeps_missing_cache_write_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":100,"output_tokens":40,"total_tokens":7,"input_tokens_details":{"cached_tokens":60},"output_tokens_details":{"reasoning_tokens":12}}}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    let usage = response.usage.ok_or("missing usage")?;
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 40);
+    assert_eq!(usage.cache_read_tokens, Some(60));
+    assert_eq!(usage.cache_creation_tokens, None);
+    assert_eq!(usage.reasoning_tokens, Some(12));
+    assert_eq!(
+        dilu_core::usage::UsageRecord::from_token_usage(&usage).total_tokens(),
+        Some(140)
+    );
+    Ok(())
 }

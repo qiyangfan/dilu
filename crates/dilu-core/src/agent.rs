@@ -612,6 +612,10 @@ impl AgentLoop {
                 .registry
                 .provider(&self.provider_id)
                 .ok_or(AgentError::Provider)?;
+            let request_start_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_secs());
             let started = std::time::Instant::now();
             let response = provider
                 .complete(&ModelRequest {
@@ -624,11 +628,31 @@ impl AgentLoop {
                 .map_err(|_: ProviderError| AgentError::Provider)?;
             // provider 完成点（audit-event-stream）：回合级观测，失败不计（ProviderError
             // 直接转 AgentError::Provider，此处只观测成功返回的回合）。
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let usage_summary = response.usage.as_ref().and_then(|usage| {
+                let metadata = provider.metadata(&self.model);
+                let evaluation_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| duration.as_secs());
+                let conditions = crate::usage::BillingConditions {
+                    service_tier: Some(crate::usage::ServiceTier::Standard),
+                    cache_mode: Some(crate::usage::CacheMode::Implicit),
+                    request_start_unix_seconds: request_start_unix,
+                    evaluation_unix_seconds: evaluation_unix,
+                    ..crate::usage::BillingConditions::default()
+                };
+                let record = crate::usage::UsageRecord::from_token_usage(usage);
+                let cost = provider.cost_summary(&self.model, Some(&record), &conditions);
+                crate::usage::UsageSummary::from_token_usage(usage, &metadata, duration_ms)
+                    .map(|summary| summary.with_cost(cost))
+            });
             self.event_bus
                 .emit(&crate::events::LifecycleEvent::provider_completed(
+                    &self.provider_id,
                     &self.model,
-                    started.elapsed().as_millis() as u64,
-                    response.usage.as_ref().map(|usage| usage.output_tokens),
+                    duration_ms,
+                    usage_summary,
                 ));
             // 任务预算记账（1.4）：每个模型回合的 token 与轮次都计入同一预算。
             if let Some(budget) = self.task_budget.as_ref() {
@@ -4316,6 +4340,112 @@ mod tests {
         let sent = &captured[0].messages;
         assert!(sent.iter().any(|message| message.content == "x".repeat(64)));
         assert_eq!(journal.load_context()?.overlays.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn every_successful_provider_call_emits_its_own_usage_summary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = MockProvider {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "probe_tool".to_owned(),
+                        arguments: json!({"value": "seen"}),
+                        provider_metadata: None,
+                    }],
+                    usage: Some(crate::TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        ..Default::default()
+                    }),
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: Some(crate::TokenUsage {
+                        input_tokens: 20,
+                        output_tokens: 7,
+                        ..Default::default()
+                    }),
+                },
+            ])),
+            requests: requests.clone(),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider)?;
+        registry.register(ProbeTool(Arc::new(AtomicUsize::new(0))))?;
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<Value>>>);
+        impl crate::events::EventSubscriber for Capture {
+            fn on_event(&self, event: &crate::events::LifecycleEvent) {
+                if let Ok(mut rows) = self.0.lock() {
+                    rows.push(event.to_json());
+                }
+            }
+        }
+        let mut bus = crate::events::EventBus::new();
+        bus.subscribe(Box::new(Capture(observed.clone())));
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_event_bus(Arc::new(bus));
+        let mut journal = MemoryJournal::default();
+        assert_eq!(agent.respond("inspect".to_owned(), &mut journal)?, "done");
+        let rows = observed
+            .lock()
+            .map_err(|_| std::io::Error::other("capture lock poisoned"))?;
+        let summaries: Vec<_> = rows
+            .iter()
+            .filter(|row| row["event"] == "provider_completed")
+            .filter_map(|row| row.get("usage_summary"))
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0]["total_tokens"], 15);
+        assert_eq!(summaries[1]["total_tokens"], 27);
+
+        // 失败调用不新增任何 provider_completed 事件。
+        let before = rows
+            .iter()
+            .filter(|row| row["event"] == "provider_completed")
+            .count();
+        drop(rows);
+        let failing = MockProvider {
+            responses: Mutex::new(VecDeque::new()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(failing)?;
+        let failing_agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_event_bus(Arc::new(crate::events::EventBus::new()));
+        assert!(
+            failing_agent
+                .respond("inspect".to_owned(), &mut MemoryJournal::default())
+                .is_err()
+        );
+        assert_eq!(
+            observed
+                .lock()
+                .map_err(|_| std::io::Error::other("capture lock poisoned"))?
+                .iter()
+                .filter(|row| row["event"] == "provider_completed")
+                .count(),
+            before
+        );
         Ok(())
     }
 }

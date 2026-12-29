@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
 use crate::util::{
     invalid_response, is_empty_assistant, optional_u64, parse_named_usage, require_api_key,
-    required_string,
+    required_string, validate_usage,
 };
 
 static NEXT_GEMINI_CALL_ID: AtomicU64 = AtomicU64::new(0);
@@ -172,8 +172,17 @@ impl Provider for GeminiProvider {
         parse_response(response)
     }
 
-    fn metadata(&self, _model: &str) -> ModelMetadata {
-        ModelMetadata::default()
+    fn metadata(&self, model: &str) -> ModelMetadata {
+        crate::catalog::metadata(self.id(), model)
+    }
+
+    fn cost_summary(
+        &self,
+        model: &str,
+        usage: Option<&dilu_core::usage::UsageRecord>,
+        conditions: &dilu_core::usage::BillingConditions,
+    ) -> Option<dilu_core::usage::CostSummary> {
+        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
     }
 }
 
@@ -220,8 +229,18 @@ fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
     let mut usage = parse_named_usage(value, "promptTokenCount", "candidatesTokenCount")?;
     // ADR-0004 计量归一化：promptTokenCount 已含缓存命中，input_tokens 保持
     // 全量口径，cachedContentTokenCount 映射为缓存读分解维度。
-    usage.cache_read_tokens = optional_u64(value, "cachedContentTokenCount");
-    Ok(usage)
+    usage.cache_read_tokens = optional_u64(value, "cachedContentTokenCount")?;
+    // Gemini candidatesTokenCount 不含思考 token；thoughtsTokenCount 并入
+    // 计费输出并记为 reasoning 子集，总数只加归一化 output 一次。
+    let thoughts = optional_u64(value, "thoughtsTokenCount")?;
+    if let Some(thoughts) = thoughts {
+        usage.output_tokens = usage
+            .output_tokens
+            .checked_add(thoughts)
+            .ok_or_else(invalid_response)?;
+        usage.reasoning_tokens = Some(thoughts);
+    }
+    validate_usage(usage)
 }
 
 /// Gemini 的 Schema 子集不认 `additionalProperties`、`minLength` 等 JSON Schema 通用

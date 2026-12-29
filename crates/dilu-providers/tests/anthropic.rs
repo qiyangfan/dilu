@@ -95,6 +95,7 @@ fn anthropic_usage_normalizes_cache_dimensions() -> Result<(), Box<dyn std::erro
             output_tokens: 7,
             cache_read_tokens: Some(100),
             cache_creation_tokens: Some(20),
+            ..TokenUsage::default()
         })
     );
     Ok(())
@@ -198,5 +199,50 @@ fn anthropic_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::
         serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
     let messages = body["messages"].as_array().ok_or("messages array")?;
     assert_eq!(messages.len(), 2, "empty assistant must be skipped: {body}");
+    Ok(())
+}
+
+#[test]
+fn anthropic_usage_preserves_1h_write_thinking_and_rejects_bad_subsets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"content":[{"type":"text","text":"done"}],"usage":{"input_tokens":0,"output_tokens":12,"cache_read_input_tokens":90,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_1h_input_tokens":5},"output_tokens_details":{"thinking_tokens":4}}}"#,
+    )?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "claude-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 110,
+            output_tokens: 12,
+            cache_read_tokens: Some(90),
+            cache_creation_tokens: Some(20),
+            cache_write_1h_tokens: Some(5),
+            reasoning_tokens: Some(4),
+            reported_cost_microusd: None,
+        })
+    );
+
+    for usage in [
+        r#"{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":6}}"#,
+        r#"{"input_tokens":10,"output_tokens":2,"output_tokens_details":{"thinking_tokens":3}}"#,
+        r#"{"input_tokens":-1,"output_tokens":2}"#,
+    ] {
+        let body = format!(r#"{{"content":[{{"type":"text","text":"bad"}}],"usage":{usage}}}"#);
+        let (endpoint, _worker) = support::serve_once("200 OK", &body)?;
+        let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+        let Err(error) = provider.complete(&request) else {
+            return Err("invalid usage must fail".into());
+        };
+        assert_eq!(error.kind, ProviderErrorKind::InvalidResponse);
+    }
     Ok(())
 }

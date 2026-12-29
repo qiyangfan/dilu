@@ -79,6 +79,7 @@ fn chat_usage_normalizes_cached_tokens_dimension() -> Result<(), Box<dyn std::er
             output_tokens: 7,
             cache_read_tokens: Some(32),
             cache_creation_tokens: None,
+            ..TokenUsage::default()
         })
     );
     Ok(())
@@ -188,5 +189,59 @@ fn chat_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Error
         serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
     let messages = body["messages"].as_array().ok_or("messages array")?;
     assert_eq!(messages.len(), 1, "empty assistant must be skipped: {body}");
+    Ok(())
+}
+
+#[test]
+fn chat_usage_reads_reasoning_and_cache_write() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":100,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"completion_tokens_details":{"reasoning_tokens":12}}}"#,
+    )?;
+    let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+    let response = provider.complete(&request())?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 40,
+            cache_read_tokens: Some(60),
+            cache_creation_tokens: Some(10),
+            cache_write_1h_tokens: None,
+            reasoning_tokens: Some(12),
+            reported_cost_microusd: None,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_usage_preserves_zero_cache_and_rejects_invalid_usage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":50,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":0}}}"#,
+    )?;
+    let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+    let response = provider.complete(&request())?;
+    assert_eq!(
+        response.usage.ok_or("missing usage")?.cache_read_tokens,
+        Some(0)
+    );
+
+    for usage in [
+        r#"{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":11}}"#,
+        r#"{"prompt_tokens":10,"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":3}}"#,
+        r#"{"prompt_tokens":10.5,"completion_tokens":2}"#,
+        r#"{"prompt_tokens":10}"#,
+    ] {
+        let body = format!(r#"{{"choices":[{{"message":{{"content":"bad"}}}}],"usage":{usage}}}"#);
+        let (endpoint, _worker) = support::serve_once("200 OK", &body)?;
+        let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+        let Err(error) = provider.complete(&request()) else {
+            return Err("invalid usage must fail".into());
+        };
+        assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    }
     Ok(())
 }

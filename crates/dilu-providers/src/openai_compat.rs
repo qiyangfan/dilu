@@ -9,7 +9,10 @@ use dilu_core::{ModelRequest, ModelResponse, ProviderError, Role, TokenUsage, To
 use serde_json::{Value, json};
 
 use crate::http::ProviderHttpClient;
-use crate::util::{invalid_response, is_empty_assistant, required_string, required_u64};
+use crate::util::{
+    invalid_response, is_empty_assistant, nested_optional_u64, optional_reported_cost_microusd,
+    optional_u64, required_string, required_u64, validate_usage,
+};
 
 /// provider 间的线协议差异配置。
 pub(crate) struct OpenAiCompatConfig {
@@ -203,17 +206,17 @@ fn parse_tool_call(call: &Value) -> Result<ToolCall, ProviderError> {
 }
 
 fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, ProviderError> {
-    let input_tokens = match value.get("prompt_tokens").and_then(Value::as_u64) {
+    let prompt_tokens = match value.get("prompt_tokens") {
+        Some(raw) => Some(raw.as_u64().ok_or_else(invalid_response)?),
+        None => None,
+    };
+    let hit = optional_u64(value, "prompt_cache_hit_tokens")?;
+    let miss = optional_u64(value, "prompt_cache_miss_tokens")?;
+    let input_tokens = match prompt_tokens {
         Some(tokens) => tokens,
         None if cache_fallback => {
             // DeepSeek 会把缓存命中拆到 prompt_cache_hit_tokens / prompt_cache_miss_tokens，
             // 两者之和等于真实输入量；标准 prompt_tokens 缺失时用这个和兜底。
-            let cache_count = |name| match value.get(name) {
-                Some(count) => count.as_u64().map(Some).ok_or_else(invalid_response),
-                None => Ok(None),
-            };
-            let hit = cache_count("prompt_cache_hit_tokens")?;
-            let miss = cache_count("prompt_cache_miss_tokens")?;
             if hit.is_none() && miss.is_none() {
                 return Err(invalid_response());
             }
@@ -225,22 +228,24 @@ fn parse_usage(value: &Value, cache_fallback: bool) -> Result<TokenUsage, Provid
     };
     // ADR-0004 计量归一化：prompt_tokens 已含缓存命中，input_tokens 保持
     // 全量口径；缓存读 = details.cached_tokens（OpenAI 系）或
-    // prompt_cache_hit_tokens（DeepSeek 系），缺字段 None 不猜。
-    let cache_read = match value
-        .get("prompt_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-    {
+    // prompt_cache_hit_tokens（DeepSeek 系）。显式零保留 Some(0)，缺字段才 None。
+    let cache_read = match nested_optional_u64(value, "prompt_tokens_details", "cached_tokens")? {
         Some(cached) => Some(cached),
-        None => value
-            .get("prompt_cache_hit_tokens")
-            .and_then(Value::as_u64)
-            .filter(|hit| *hit > 0),
+        None => hit,
     };
-    Ok(TokenUsage {
+    let cache_write = nested_optional_u64(value, "prompt_tokens_details", "cache_write_tokens")?;
+    let reasoning =
+        match nested_optional_u64(value, "completion_tokens_details", "reasoning_tokens")? {
+            Some(reasoning) => Some(reasoning),
+            None => optional_u64(value, "reasoning_tokens")?,
+        };
+    validate_usage(TokenUsage {
         input_tokens,
         output_tokens: required_u64(value, "completion_tokens")?,
         cache_read_tokens: cache_read,
-        cache_creation_tokens: None,
+        cache_creation_tokens: cache_write,
+        cache_write_1h_tokens: None,
+        reasoning_tokens: reasoning,
+        reported_cost_microusd: optional_reported_cost_microusd(value, "cost"),
     })
 }

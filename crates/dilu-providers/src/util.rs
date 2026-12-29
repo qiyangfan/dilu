@@ -3,7 +3,7 @@
 //! 各 provider 的构造器与响应解析曾各自复制同一套判断，收敛到这里单一维护；
 //! 错误种类与文案保持与原实现逐字一致。
 
-use dilu_core::{Message, ProviderError, ProviderErrorKind, Role};
+use dilu_core::{Message, ProviderError, ProviderErrorKind, Role, TokenUsage};
 use serde_json::Value;
 
 /// 校验 API key 非空（全空白视为缺失），通过则原样返回。
@@ -36,9 +36,70 @@ pub(crate) fn required_u64(value: &Value, key: &str) -> Result<u64, ProviderErro
         .ok_or_else(invalid_response)
 }
 
-/// 提取可选 u64 字段；缺失或类型不符返回 None（计量分解维度不猜）。
-pub(crate) fn optional_u64(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
+/// 提取可选 u64 字段：缺失/null 返回 None，存在但非无符号整数按协议错误处理。
+pub(crate) fn optional_u64(value: &Value, key: &str) -> Result<Option<u64>, ProviderError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw.as_u64().map(Some).ok_or_else(invalid_response),
+    }
+}
+
+/// 读取嵌套对象中的可选 u64 字段；父字段缺失返回 None，类型不符报协议错误。
+pub(crate) fn nested_optional_u64(
+    value: &Value,
+    object_key: &str,
+    key: &str,
+) -> Result<Option<u64>, ProviderError> {
+    match value.get(object_key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(object) if object.is_object() => optional_u64(object, key),
+        Some(_) => Err(invalid_response()),
+    }
+}
+
+/// 读取 provider 回报的美元费用并转成微美元；缺失或非数字返回 None。
+/// 用十进制字符串换算，避免把费用先转成 f64 再累加造成误差。
+pub(crate) fn optional_reported_cost_microusd(value: &Value, key: &str) -> Option<u64> {
+    match value.get(key)? {
+        Value::Number(number) => parse_decimal_microusd(&number.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_decimal_microusd(raw: &str) -> Option<u64> {
+    if raw.starts_with('-') {
+        return None;
+    }
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (raw, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    if !whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}").parse::<u128>().ok()?;
+    let power = exponent - i32::try_from(fraction.len()).ok()? + 6;
+    let micros = if power >= 0 {
+        digits.checked_mul(10_u128.checked_pow(u32::try_from(power).ok()?)?)?
+    } else {
+        let divisor = 10_u128.checked_pow(u32::try_from(-power).ok()?)?;
+        digits.checked_add(divisor / 2)?.checked_div(divisor)?
+    };
+    u64::try_from(micros).ok()
+}
+
+/// 统一校验归一化用量：非法子集/溢出转协议错误，不饱和截断。
+pub(crate) fn validate_usage(usage: TokenUsage) -> Result<TokenUsage, ProviderError> {
+    usage.validate().map_err(|_| invalid_response())?;
+    Ok(usage)
 }
 
 /// 双裸字段用量解析的共享主体（ADR-0004）：四个 parse_usage 只剩字段名
@@ -47,12 +108,11 @@ pub(crate) fn parse_named_usage(
     value: &Value,
     input_key: &str,
     output_key: &str,
-) -> Result<dilu_core::TokenUsage, ProviderError> {
-    Ok(dilu_core::TokenUsage {
+) -> Result<TokenUsage, ProviderError> {
+    Ok(TokenUsage {
         input_tokens: required_u64(value, input_key)?,
         output_tokens: required_u64(value, output_key)?,
-        cache_read_tokens: None,
-        cache_creation_tokens: None,
+        ..TokenUsage::default()
     })
 }
 

@@ -23,12 +23,34 @@
 
 阶段判据与排序详见 [docs/ROADMAP.md](docs/ROADMAP.md)（只设闸门不设日期）。
 
+## 本地启动
+
+运行前必须明确选择 provider，凭据通过对应环境变量提供。Gemini 和 DeepSeek 在未设置 `DILU_MODEL` 时使用各自内置模型；其他 provider 需要显式设置模型。
+
+```sh
+export DILU_PROVIDER=gemini
+export GEMINI_API_KEY='你的 API key'
+# 可选：export DILU_MODEL=gemini-3.5-flash-lite
+dilu
+```
+
+支持的 `DILU_PROVIDER` 值：`anthropic`、`openai-chat`、`openai-responses`、`gemini`、`openai-compatible`、`deepseek`。本地 OpenAI 兼容端点还需要 `DILU_OPENAI_COMPATIBLE_BASE_URL`。
+
 ## 交互键位（TUI）
 
 - `Enter`：提交输入 / 软退出（空闲时；回合结束收尾后退出）
 - `Ctrl+C`：硬打断当前回合（用户主权，不可拦截；排队消息保留）
 - `Ctrl+Q`：**硬退出**——立即结束进程，运行中回合被弃置（与软退出语义不同）
+- `Ctrl+O`：打开/关闭用量明细面板（仅当前进程，包含子代理与摘要调用；方向键滚动，不保存到磁盘）
 - 排队消息：busy 时输入 `Enter` 入队，工具边界注入或回合后接续投递
+
+## 用量显示
+
+底栏显示最近一次完成 provider 请求的可选摘要，`Ctrl+O` 面板列出当前进程的逐请求与累计用量与费用。token 数值只取 provider 回报的 usage，缺失时显示未知，不做本地 token 估算也不按零累计；总量已包含缓存读写与 reasoning 子集，子集不重复相加。
+
+上下文窗口只采用内置目录里精确匹配模型的官方上限，并标明“仅输入 / 输入输出共享 / 未说明”口径；只有“仅输入”口径显示请求输入占上限比例，且它不是当前上下文占用率。速率是整次请求平均输出速率，不是生成 TPS。
+
+费用优先显示 provider 回报的实际金额，否则按带来源、核验日期和币种的内置价格规则计算本地估算，并明确标注不是账单；缺少计费条件或 token 拆分时显示未知，不填零。详见 [docs/用量与速度显示现状.md](docs/用量与速度显示现状.md)。
 
 ## 治理
 

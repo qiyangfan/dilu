@@ -97,6 +97,7 @@ fn gemini_usage_normalizes_cached_content_dimension() -> Result<(), Box<dyn std:
             output_tokens: 7,
             cache_read_tokens: Some(30),
             cache_creation_tokens: None,
+            ..TokenUsage::default()
         })
     );
     Ok(())
@@ -227,5 +228,75 @@ fn gemini_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Err
         serde_json::from_str(raw_request.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
     let contents = body["contents"].as_array().ok_or("contents array")?;
     assert_eq!(contents.len(), 2, "empty assistant must be skipped: {body}");
+    Ok(())
+}
+
+#[test]
+fn gemini_usage_adds_thoughts_to_output_and_records_subset()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":7,"thoughtsTokenCount":5,"cachedContentTokenCount":0}}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gemini-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 12,
+            cache_read_tokens: Some(0),
+            cache_creation_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: Some(5),
+            reported_cost_microusd: None,
+        })
+    );
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":-1,"candidatesTokenCount":7}}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let Err(error) = provider.complete(&request) else {
+        return Err("negative usage must fail".into());
+    };
+    assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    Ok(())
+}
+
+/// 原生 totalTokenCount 与归一化 total 口径不同，忽略原生总数并保留缓存写未知。
+#[test]
+fn gemini_usage_ignores_native_total_and_keeps_missing_cache_write_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":7,"thoughtsTokenCount":5,"cachedContentTokenCount":20,"totalTokenCount":9}}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gemini-test".to_owned(),
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_output_tokens: None,
+        temperature: None,
+    };
+    let response = provider.complete(&request)?;
+    let usage = response.usage.ok_or("missing usage")?;
+    assert_eq!(usage.input_tokens, 100);
+    assert_eq!(usage.output_tokens, 12);
+    assert_eq!(usage.cache_read_tokens, Some(20));
+    assert_eq!(usage.cache_creation_tokens, None);
+    assert_eq!(usage.reasoning_tokens, Some(5));
+    assert_eq!(
+        dilu_core::usage::UsageRecord::from_token_usage(&usage).total_tokens(),
+        Some(112)
+    );
     Ok(())
 }

@@ -100,6 +100,7 @@ fn deepseek_reports_usage_from_prompt_cache_fields() -> Result<(), Box<dyn std::
             // ADR-0004：缓存命中数随归一化透出为分解维度。
             cache_read_tokens: Some(9),
             cache_creation_tokens: None,
+            ..TokenUsage::default()
         })
     );
     Ok(())
@@ -156,5 +157,29 @@ fn live_deepseek_smoke() -> Result<(), Box<dyn std::error::Error>> {
     let response = provider.complete(&request)?;
     assert!(!response.text.trim().is_empty());
     assert!(response.usage.is_some());
+    Ok(())
+}
+
+#[test]
+fn deepseek_usage_preserves_explicit_zero_cache_and_reasoning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, _worker) = support::serve_once(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":50,"completion_tokens":20,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":50,"completion_tokens_details":{"reasoning_tokens":6}}}"#,
+    )?;
+    let provider = DeepSeekProvider::with_endpoint(&endpoint, "test-key")?;
+    let response = provider.complete(&request())?;
+    assert_eq!(
+        response.usage,
+        Some(TokenUsage {
+            input_tokens: 50,
+            output_tokens: 20,
+            cache_read_tokens: Some(0),
+            cache_creation_tokens: None,
+            cache_write_1h_tokens: None,
+            reasoning_tokens: Some(6),
+            reported_cost_microusd: None,
+        })
+    );
     Ok(())
 }

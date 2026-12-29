@@ -6,7 +6,10 @@ use dilu_core::{
 use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
-use crate::util::{invalid_response, parse_named_usage, require_api_key, required_string};
+use crate::util::{
+    invalid_response, nested_optional_u64, optional_reported_cost_microusd, parse_named_usage,
+    require_api_key, required_string, validate_usage,
+};
 
 pub struct OpenAiResponsesProvider {
     client: ProviderHttpClient,
@@ -135,8 +138,17 @@ impl Provider for OpenAiResponsesProvider {
         parse_response(response)
     }
 
-    fn metadata(&self, _model: &str) -> ModelMetadata {
-        ModelMetadata::default()
+    fn metadata(&self, model: &str) -> ModelMetadata {
+        crate::catalog::metadata(self.id(), model)
+    }
+
+    fn cost_summary(
+        &self,
+        model: &str,
+        usage: Option<&dilu_core::usage::UsageRecord>,
+        conditions: &dilu_core::usage::BillingConditions,
+    ) -> Option<dilu_core::usage::CostSummary> {
+        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
     }
 }
 
@@ -187,10 +199,12 @@ fn parse_response(response: Value) -> Result<ModelResponse, ProviderError> {
 fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
     let mut usage = parse_named_usage(value, "input_tokens", "output_tokens")?;
     // ADR-0004 计量归一化：input_tokens 已含缓存命中，分解维度随
-    // input_tokens_details.cached_tokens 透出。
-    usage.cache_read_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    Ok(usage)
+    // input_tokens_details.cached_tokens / cache_write_tokens 透出。
+    usage.cache_read_tokens = nested_optional_u64(value, "input_tokens_details", "cached_tokens")?;
+    usage.cache_creation_tokens =
+        nested_optional_u64(value, "input_tokens_details", "cache_write_tokens")?;
+    usage.reasoning_tokens =
+        nested_optional_u64(value, "output_tokens_details", "reasoning_tokens")?;
+    usage.reported_cost_microusd = optional_reported_cost_microusd(value, "cost");
+    validate_usage(usage)
 }

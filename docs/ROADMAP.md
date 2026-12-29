@@ -11,7 +11,8 @@
 - [x] 四协议直连层：Anthropic Messages / OpenAI Chat Completions / OpenAI Responses / Gemini；本地端点；
       计量字段归一化（缓存读/写 token、TTFT/流式时长 → TPS，ADR-0004）
       （2026-12-22：四 provider + OpenAiCompatible 本地端点（loopback 校验）落地；计量字段 TokenUsage
-      归一化；流式 TTFT/TPS 留待流式接口任务，不在 M0 判据内——见 HANDOFF 待确认项）
+      归一化；流式 TTFT/TPS 留待流式接口任务，不在 M0 判据内——见 HANDOFF 待确认项；
+      2026-12-29 explicit-provider-selection 归档：运行时必须显式设置 `DILU_PROVIDER`，缺失即报错）
 - [x] 工具五件套：读、写、哈希锚点编辑、bash、搜索（文件 + 网页；文件搜索 =
       ripgrep 内嵌 + agent 形化层，ADR-0019）
       （2026-12-22：read/write/edit（SHA-256 行锚点）/bash/search 落地；文件搜索为目录遍历形化层，
@@ -36,6 +37,10 @@
       （2026-12-22：ReadOnly/WorkspaceWrite/CommandExecution + ApplicationAuthorizer + 测试先行红绿记录）
 - [x] TUI 可交互
       （2026-12-22：多轮对话 + 会话持久化 + 3 列极窄终端回归修复 + 静默模式测试钩子）
+- [x] 用量观测与费用估算：TUI 底栏与 `Ctrl+O` 明细、JSONL/trace/审计用量摘要、
+      上下文窗口口径与请求平均速率、provider 回报或本地估算费用（2026-12-29：
+      usage-observability 与 usage-cost-estimation 归档；token 只取 provider 回报，
+      缺失显示未知不补零；费用带条件、来源与核验日期，条件不足保持未知）
 - [x] 运行控制面最简形态：硬打断 + 消息排队（TUI 可交互的必要组成；ADR-0017）
       （2026-12-22：Ctrl+I 硬打断走 InterruptFlag 轮询、边界收尾入会话；忙时提交入队
       按序投递；steering-minimal change，131 workspace 测试全绿）

@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 
 use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
 use crate::util::{
-    invalid_response, is_empty_assistant, optional_u64, parse_named_usage, require_api_key,
-    required_string,
+    invalid_response, is_empty_assistant, nested_optional_u64, optional_u64, require_api_key,
+    required_string, required_u64, validate_usage,
 };
 
 pub struct AnthropicProvider {
@@ -152,8 +152,17 @@ impl Provider for AnthropicProvider {
         parse_response(response)
     }
 
-    fn metadata(&self, _model: &str) -> ModelMetadata {
-        ModelMetadata::default()
+    fn metadata(&self, model: &str) -> ModelMetadata {
+        crate::catalog::metadata(self.id(), model)
+    }
+
+    fn cost_summary(
+        &self,
+        model: &str,
+        usage: Option<&dilu_core::usage::UsageRecord>,
+        conditions: &dilu_core::usage::BillingConditions,
+    ) -> Option<dilu_core::usage::CostSummary> {
+        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
     }
 }
 
@@ -190,17 +199,26 @@ fn parse_response(response: Value) -> Result<ModelResponse, ProviderError> {
 }
 
 fn parse_usage(value: &Value) -> Result<TokenUsage, ProviderError> {
-    let mut usage = parse_named_usage(value, "input_tokens", "output_tokens")?;
     // ADR-0004 计量归一化：Anthropic 的 base input_tokens 不含缓存，
     // 加总缓存读/写归一为「全部输入」口径（对齐 OpenAI/Gemini 的 prompt
     // 语义）；缓存维度随分解字段透出，缺字段保持 None 不猜。
-    let cache_read = optional_u64(value, "cache_read_input_tokens");
-    let cache_creation = optional_u64(value, "cache_creation_input_tokens");
-    usage.input_tokens = usage
-        .input_tokens
-        .saturating_add(cache_read.unwrap_or(0))
-        .saturating_add(cache_creation.unwrap_or(0));
-    usage.cache_read_tokens = cache_read;
-    usage.cache_creation_tokens = cache_creation;
-    Ok(usage)
+    let base_input = required_u64(value, "input_tokens")?;
+    let output_tokens = required_u64(value, "output_tokens")?;
+    let cache_read = optional_u64(value, "cache_read_input_tokens")?;
+    let cache_creation = optional_u64(value, "cache_creation_input_tokens")?;
+    let cache_write_1h = nested_optional_u64(value, "cache_creation", "ephemeral_1h_input_tokens")?;
+    let reasoning = nested_optional_u64(value, "output_tokens_details", "thinking_tokens")?;
+    let input_tokens = base_input
+        .checked_add(cache_read.unwrap_or(0))
+        .and_then(|total| total.checked_add(cache_creation.unwrap_or(0)))
+        .ok_or_else(invalid_response)?;
+    validate_usage(TokenUsage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        cache_write_1h_tokens: cache_write_1h,
+        reasoning_tokens: reasoning,
+        reported_cost_microusd: None,
+    })
 }

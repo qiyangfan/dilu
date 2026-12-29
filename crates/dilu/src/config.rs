@@ -29,13 +29,14 @@ use dilu_providers::{
 use serde::Deserialize;
 
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
-const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-chat";
+const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 
 /// 审批询问超时缺省（design D2）：120 秒。
 const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug)]
 pub enum ConfigError {
+    MissingProvider,
     UnknownProvider,
     MissingCredential(&'static str),
     MissingModel,
@@ -53,6 +54,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingProvider => formatter.write_str("DILU_PROVIDER is required; choose a supported provider"),
             Self::UnknownProvider => formatter.write_str("unsupported provider"),
             Self::MissingCredential(variable) => {
                 write!(
@@ -187,7 +189,8 @@ impl RuntimeConfig {
         variables: &HashMap<String, String>,
         optional_credentials: bool,
     ) -> Result<Self, ConfigError> {
-        let provider_name = non_empty(variables, "DILU_PROVIDER").unwrap_or("gemini");
+        let provider_name =
+            non_empty(variables, "DILU_PROVIDER").ok_or(ConfigError::MissingProvider)?;
         let provider_id = ProviderSpec::by_name(provider_name)
             .ok_or(ConfigError::UnknownProvider)?
             .id;
@@ -427,7 +430,19 @@ impl RuntimeConfig {
         outcome: &McpConnectOutcome,
         workspace: &std::path::Path,
     ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
-        let (mut registry, warnings) = self.build_registry_with_warnings(workspace)?;
+        self.build_registry_with_mcp_and_warnings_with_events(outcome, workspace, None)
+    }
+
+    /// 带摘要事件总线槽的版本：运行时把当前回合总线填入，摘要 provider 调用也产出
+    /// 同形 provider-completed 事件（审计/trace/JSONL/TUI 共用一条口径）。
+    pub(crate) fn build_registry_with_mcp_and_warnings_with_events(
+        &self,
+        outcome: &McpConnectOutcome,
+        workspace: &std::path::Path,
+        summary_event_slot: Option<Arc<std::sync::Mutex<Option<Arc<dilu_core::events::EventBus>>>>>,
+    ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
+        let (mut registry, warnings) =
+            self.build_registry_with_warnings_and_events(workspace, summary_event_slot)?;
         for bridge in &outcome.tools {
             registry.register(bridge.clone())?;
         }
@@ -457,6 +472,14 @@ impl RuntimeConfig {
         &self,
         workspace: &std::path::Path,
     ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
+        self.build_registry_with_warnings_and_events(workspace, None)
+    }
+
+    fn build_registry_with_warnings_and_events(
+        &self,
+        workspace: &std::path::Path,
+        summary_event_slot: Option<Arc<std::sync::Mutex<Option<Arc<dilu_core::events::EventBus>>>>>,
+    ) -> Result<(PluginRegistry, Vec<String>), RegistryBuildError> {
         let mut registry = PluginRegistry::default();
         let mut warnings = Vec::new();
         // provider 不产出 ToolDefinition（tool_definitions 只滤 Tool capability），
@@ -478,10 +501,15 @@ impl RuntimeConfig {
         // （评审 P2-1），顺序在互斥前提下无行为差异。
         match (self.summary_executor, provider.as_ref()) {
             (SummaryExecutorChoice::Provider, Some(provider)) => {
-                registry.register(crate::summary_provider::ProviderSummaryExecutor::new(
+                let executor = crate::summary_provider::ProviderSummaryExecutor::new(
                     Arc::clone(provider),
                     self.model.clone(),
-                ))?;
+                );
+                let executor = match summary_event_slot {
+                    Some(slot) => executor.with_event_bus_slot(slot),
+                    None => executor,
+                };
+                registry.register(executor)?;
             }
             (SummaryExecutorChoice::Provider, None) => {
                 // provider 缺 key 降级 + 警告收集（与 mcp 降级同通道，评审 P1-2）。
@@ -678,7 +706,7 @@ fn wrap_with_cache_and_events(
 }
 
 /// ProviderId 的插件注册名（provider_plugin_id 的动态版）。
-fn provider_plugin_id(provider_id: ProviderId) -> &'static str {
+pub(crate) fn provider_plugin_id(provider_id: ProviderId) -> &'static str {
     // 注册表穷尽性由 tests::provider_registry_covers_all_ids 断言保证；
     // 兜底名仅供测试失约时的静态路径不 panic（生产配置先经 by_name 校验）。
     ProviderSpec::by_id(provider_id).map_or("provider.unknown", |spec| spec.plugin_id)
@@ -1053,15 +1081,36 @@ mod tests {
     }
 
     fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        entries
-            .iter()
-            .map(|(key, value)| (String::from(*key), String::from(*value)))
-            .collect()
+        // 有效配置用例默认显式选 Gemini；缺失 provider 用例直接构造原始环境。
+        let mut variables =
+            HashMap::from([(String::from("DILU_PROVIDER"), String::from("gemini"))]);
+        variables.extend(
+            entries
+                .iter()
+                .map(|(key, value)| (String::from(*key), String::from(*value))),
+        );
+        variables
     }
 
     #[test]
-    fn defaults_to_gemini_and_read_only() -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+    fn requires_explicit_provider_and_keeps_gemini_model_default()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for variables in [
+            HashMap::new(),
+            HashMap::from([(String::from("GEMINI_API_KEY"), String::from("test-key"))]),
+            HashMap::from([(String::from("DILU_PROVIDER"), String::from("  "))]),
+        ] {
+            let error = RuntimeConfig::from_env_map(&variables)
+                .err()
+                .ok_or_else(|| std::io::Error::other("provider selection was inferred"))?;
+            assert!(matches!(error, ConfigError::MissingProvider));
+            assert!(error.to_string().contains("DILU_PROVIDER"));
+        }
+
+        let config = RuntimeConfig::from_env_map(&env(&[
+            ("DILU_PROVIDER", "gemini"),
+            ("GEMINI_API_KEY", "test-key"),
+        ]))?;
 
         assert_eq!(config.provider_id(), ProviderId::Gemini);
         assert_eq!(config.provider_plugin_id(), "provider.gemini");
@@ -1285,7 +1334,7 @@ for line in sys.stdin:
 
         assert_eq!(config.provider_id(), ProviderId::DeepSeek);
         assert_eq!(config.provider_plugin_id(), "provider.deepseek");
-        assert_eq!(config.model(), "deepseek-chat");
+        assert_eq!(config.model(), "deepseek-flash");
 
         let with_model = RuntimeConfig::from_env_map(&env(&[
             ("DILU_PROVIDER", "deepseek"),
@@ -1634,10 +1683,14 @@ mod approval_config_tests {
     use super::*;
 
     fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        entries
-            .iter()
-            .map(|(k, v)| (String::from(*k), String::from(*v)))
-            .collect()
+        let mut variables =
+            HashMap::from([(String::from("DILU_PROVIDER"), String::from("gemini"))]);
+        variables.extend(
+            entries
+                .iter()
+                .map(|(k, v)| (String::from(*k), String::from(*v))),
+        );
+        variables
     }
 
     #[test]

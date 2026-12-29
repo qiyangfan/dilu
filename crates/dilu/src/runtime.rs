@@ -166,6 +166,10 @@ pub struct RuntimeBackend {
     /// 跨回合任务预算（built-in-subagent-roles 1.4）：每回合从这 fork，
     /// 结束结算；None = 无预算（回合不限，子代理仍受自身轮次上限）。
     task_budget: Option<std::sync::Arc<dilu_core::agent::TaskBudget>>,
+    /// 当前进程用量账本（只含已回报用量；不落会话记录）。
+    usage_store: Arc<dilu_core::usage::UsageStore>,
+    /// 摘要 provider 通过此槽接入当前回合总线（与主循环/子代理同口径）。
+    summary_event_slot: Arc<Mutex<Option<Arc<dilu_core::events::EventBus>>>>,
 }
 
 impl RuntimeBackend {
@@ -285,8 +289,14 @@ impl RuntimeBackend {
                 }
             }
         };
-        let (mut registry, mut warnings) =
-            config.build_registry_with_mcp_and_warnings(&mcp, workspace.as_ref())?;
+        let usage_store = Arc::new(dilu_core::usage::UsageStore::new());
+        let summary_event_slot = Arc::new(Mutex::new(None));
+        let (mut registry, mut warnings) = config
+            .build_registry_with_mcp_and_warnings_with_events(
+                &mcp,
+                workspace.as_ref(),
+                Some(Arc::clone(&summary_event_slot)),
+            )?;
         // 订阅者以插件形态入注册表（收敛H，ADR-0016 决策 9 可见性半步）：
         // plugin_manager list 可见 trace/audit/hooks；热启停不开放（set_enabled
         // 对订阅者拒绝——审计不可停红线，扩展只收紧）。注册失败只降级告警
@@ -414,6 +424,8 @@ impl RuntimeBackend {
                 approval_cache: Some(approval_cache),
                 headless_event_sink: None,
                 task_budget: None,
+                usage_store,
+                summary_event_slot,
             },
             warnings,
         ))
@@ -424,6 +436,11 @@ impl RuntimeBackend {
         &self,
     ) -> Arc<Mutex<std::collections::VecDeque<dilu_core::agent::QueuedInjection>>> {
         self.pending_injections.clone()
+    }
+
+    /// 当前进程用量账本句柄（TUI 启动时取一次，轮询已回报请求）。
+    pub fn usage_store(&self) -> Arc<dilu_core::usage::UsageStore> {
+        Arc::clone(&self.usage_store)
     }
 
     /// 审批问答桥句柄（approval-engine 3.3）：run_tui 启动时取一次（拿走请求端）；
@@ -511,6 +528,10 @@ impl RuntimeBackend {
 }
 
 impl ConversationBackend for RuntimeBackend {
+    fn usage_store(&self) -> Option<Arc<dilu_core::usage::UsageStore>> {
+        Some(RuntimeBackend::usage_store(self))
+    }
+
     fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {
         self.approval
             .as_ref()
@@ -837,7 +858,13 @@ impl RuntimeBackend {
         if let Some(sink) = self.headless_event_sink.as_ref() {
             bus.subscribe(Box::new(ForwardEventSubscriber(sink.clone())));
         }
+        bus.subscribe(Box::new(ForwardEventSubscriber(
+            Arc::clone(&self.usage_store) as Arc<dyn dilu_core::events::EventSubscriber>,
+        )));
         let bus = Arc::new(bus);
+        if let Ok(mut slot) = self.summary_event_slot.lock() {
+            *slot = Some(Arc::clone(&bus));
+        }
         // 后台任务生命周期事件经回调缝（D4）进审计；audit None（创建失败已告警）
         // 时不接，任务照转后台。
         if let Some(audit) = self.audit.as_ref() {
@@ -857,6 +884,9 @@ impl RuntimeBackend {
         // git 锚点（D2）：回合开始时工作区是 git 仓库则记 HEAD sha（失败 = null）。
         let git_anchor = git_head_snapshot(&self.workspace);
         let result = agent.respond(prompt, &mut self.journal);
+        if let Ok(mut slot) = self.summary_event_slot.lock() {
+            *slot = None;
+        }
         if let Ok(mut slot) = self.interrupt_flag.lock() {
             *slot = None;
         }

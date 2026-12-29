@@ -80,10 +80,12 @@ pub enum EventPayload {
         task_id: u64,
         exit_code: Option<i32>,
     },
-    /// provider 回合：模型、耗时、输出 token（None = provider 未回报计量）。
+    /// provider 回合：路由身份、模型与可选用量/费用摘要。
     ProviderTurn {
+        provider: String,
         model: String,
         output_tokens: Option<u64>,
+        usage_summary: Option<Box<crate::usage::UsageSummary>>,
     },
 }
 
@@ -100,12 +102,18 @@ impl EventPayload {
                 }
             }
             EventPayload::ProviderTurn {
+                provider,
                 model,
                 output_tokens,
+                usage_summary,
             } => {
+                object.insert("provider_id".to_owned(), json!(provider));
                 object.insert("model".to_owned(), json!(model));
                 if let Some(tokens) = output_tokens {
                     object.insert("output_tokens".to_owned(), json!(tokens));
+                }
+                if let Some(usage) = usage_summary {
+                    object.insert("usage_summary".to_owned(), json!(usage));
                 }
             }
         }
@@ -196,7 +204,13 @@ impl LifecycleEvent {
     }
 
     /// provider 回合完成事件（duration_ms 复用 span 缝字段）。
-    pub fn provider_completed(model: &str, duration_ms: u64, output_tokens: Option<u64>) -> Self {
+    pub fn provider_completed(
+        provider_id: &str,
+        model: &str,
+        duration_ms: u64,
+        usage_summary: Option<crate::usage::UsageSummary>,
+    ) -> Self {
+        let output_tokens = usage_summary.as_ref().and_then(|usage| usage.output_tokens);
         Self {
             kind: EventKind::ProviderCompleted,
             tool_name: None,
@@ -206,8 +220,10 @@ impl LifecycleEvent {
             decision: None,
             decision_source: None,
             detail: Some(EventPayload::ProviderTurn {
+                provider: provider_id.to_owned(),
                 model: model.to_owned(),
                 output_tokens,
+                usage_summary: usage_summary.map(Box::new),
             }),
         }
     }
@@ -489,12 +505,21 @@ mod tests {
         assert_eq!(exited_json["event"], "background_task_exited");
         assert_eq!(exited_json["exit_code"], 0);
 
-        let provider = LifecycleEvent::provider_completed("mock-model", 120, Some(64));
+        let summary = crate::usage::UsageSummary {
+            output_tokens: Some(64),
+            ..crate::usage::UsageSummary::default()
+        };
+        let provider =
+            LifecycleEvent::provider_completed("mock-provider", "mock-model", 120, Some(summary));
         let provider_json = provider.to_json();
         assert_eq!(provider_json["event"], "provider_completed");
+        assert_eq!(provider_json["provider_id"], "mock-provider");
         assert_eq!(provider_json["model"], "mock-model");
         assert_eq!(provider_json["output_tokens"], 64);
         assert_eq!(provider_json["duration_ms"], 120);
+        assert_eq!(provider_json["usage_summary"]["output_tokens"], 64);
+        assert!(provider_json["usage_summary"].get("input_tokens").is_none());
+        assert!(provider_json.get("prompt").is_none());
 
         let session = LifecycleEvent::session_start().to_json();
         assert!(session.get("decision").is_none());
