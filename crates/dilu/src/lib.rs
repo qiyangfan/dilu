@@ -6,6 +6,7 @@ pub mod approval_gate;
 pub mod config;
 pub mod instructions_compat;
 pub mod pair_rollback;
+pub mod question_gate;
 pub mod runtime;
 pub mod sandbox_setup;
 pub mod selfupdate;

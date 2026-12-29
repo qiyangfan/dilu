@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use crate::question_gate::InteractionState;
+
 /// 审批门（宿主侧组装）：拦截器透传 + 问答网关桥到 UI 线程。
 /// 网关 prompt 阻塞 worker 线程（respond 所在线程），不卡 UI；
 /// 超时/通道断开视同拒绝（fail closed，design D2）。
@@ -17,6 +19,7 @@ pub struct ApprovalGate {
     reply_tx: std::sync::mpsc::Sender<dilu_core::approval::PromptOutcome>,
     reply_rx: Mutex<std::sync::mpsc::Receiver<dilu_core::approval::PromptOutcome>>,
     timeout: std::time::Duration,
+    state: Arc<InteractionState>,
 }
 
 impl ApprovalGate {
@@ -34,9 +37,22 @@ impl ApprovalGate {
     pub(crate) fn test_channel(self: &std::sync::Arc<Self>) -> ApprovalChannel {
         std::sync::Arc::clone(self).channel()
     }
+    #[cfg(test)]
     pub(crate) fn new(
         interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
         timeout_secs: u64,
+    ) -> Self {
+        Self::new_with_state(
+            interceptor,
+            timeout_secs,
+            Arc::new(InteractionState::default()),
+        )
+    }
+
+    pub(crate) fn new_with_state(
+        interceptor: Box<dyn dilu_core::approval::ApprovalInterceptor>,
+        timeout_secs: u64,
+        state: Arc<InteractionState>,
     ) -> Self {
         let (request_tx, request_rx) = std::sync::mpsc::channel();
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -47,6 +63,7 @@ impl ApprovalGate {
             reply_tx,
             reply_rx: Mutex::new(reply_rx),
             timeout: std::time::Duration::from_secs(timeout_secs),
+            state,
         }
     }
 
@@ -95,17 +112,23 @@ impl dilu_core::approval::ApprovalGateway for ApprovalGate {
             text.push_str("\nai reviewer: ");
             text.push_str(rationale);
         }
+        self.state.begin_approval();
         if self.request_tx.send(text).is_err() {
+            self.state.end_approval();
             return dilu_core::approval::PromptOutcome::Declined;
         }
-        let receiver = self
-            .reply_rx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match receiver.recv_timeout(self.timeout) {
-            Ok(outcome) => outcome,
-            Err(_) => dilu_core::approval::PromptOutcome::TimedOut,
-        }
+        let outcome = {
+            let receiver = self
+                .reply_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match receiver.recv_timeout(self.timeout) {
+                Ok(outcome) => outcome,
+                Err(_) => dilu_core::approval::PromptOutcome::TimedOut,
+            }
+        };
+        self.state.end_approval();
+        outcome
     }
 }
 

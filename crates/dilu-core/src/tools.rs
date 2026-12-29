@@ -5,6 +5,7 @@ mod permissions;
 mod process;
 pub(crate) mod read_policy;
 mod search;
+pub mod user_question;
 mod web;
 
 use std::cell::RefCell;
@@ -19,6 +20,7 @@ use crate::ToolDefinition;
 use crate::approval::{ApprovalGateway, ApprovalInterceptor};
 use crate::plugins::NativePlugin;
 use crate::syntax::SyntaxValidator;
+use crate::user_question::UserQuestionGateway;
 
 use crate::tools::delegate::DelegateTool;
 
@@ -90,6 +92,7 @@ pub mod delegate;
 pub use permissions::{ApplicationAuthorizer, PermissionTier};
 pub use process::{BashTool, is_sensitive_environment_name};
 pub use search::SearchFilesTool;
+pub use user_question::AskUserQuestionTool;
 pub use web::{WebSearchError, WebSearchProvider, WebSearchResult, WebSearchTool};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +226,10 @@ pub enum ToolErrorKind {
     SearchFailed,
     /// MCP 服务器不可用（连接断开 / 握手失败 / 服务器报错）。
     McpUnavailable,
+    /// 另一个交互（审批或问题）正在等待用户输入。
+    InteractionBusy,
+    /// 当前会话没有交互回答通道（headless / 子代理 / btw / code mode）。
+    InteractiveInputUnavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,16 +237,31 @@ pub struct ToolError {
     pub kind: ToolErrorKind,
     /// 可选的补充说明；有值时优先于 kind 默认文本（如委托注记需随错误回传）。
     pub detail: Option<String>,
+    /// 仅问题工具使用：保留给模型与门面结果的固定错误码。
+    pub code: Option<&'static str>,
 }
 
 impl ToolError {
     pub const fn new(kind: ToolErrorKind) -> Self {
-        Self { kind, detail: None }
+        Self {
+            kind,
+            detail: None,
+            code: None,
+        }
     }
 
     pub fn with_message(mut self, detail: String) -> Self {
         self.detail = Some(detail);
         self
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
     }
 }
 
@@ -260,6 +282,10 @@ impl fmt::Display for ToolError {
             ToolErrorKind::SearchUnavailable => "web search service is unavailable",
             ToolErrorKind::SearchFailed => "search request failed",
             ToolErrorKind::McpUnavailable => "MCP server is unavailable",
+            ToolErrorKind::InteractionBusy => {
+                "another interaction is already waiting for user input"
+            }
+            ToolErrorKind::InteractiveInputUnavailable => "interactive user input is unavailable",
         };
         formatter.write_str(message)
     }
@@ -302,6 +328,10 @@ pub struct ToolContext {
     approval: Option<Arc<dyn ApprovalInterceptor>>,
     /// Ask 升级的用户询问网关；None 时 Ask 直接拒绝（fail closed，headless 语义）。
     approval_gateway: Option<Arc<dyn ApprovalGateway>>,
+    /// 结构化用户提问网关；仅交互式根会话注入，子代理/headless 不继承。
+    question_gateway: Option<Arc<dyn UserQuestionGateway>>,
+    /// 当前工具调用 ID（用于把问题请求与工具结果对应起来）。
+    call_id: Option<String>,
     /// 读禁区策略（read-zones）：构造期无条件装载（缺省 = 凭据 ∪ .dilu/**）。
     /// 非 Option：安全默认不依赖接线，任何构造路径行为一致（fail closed）。
     /// 装载时机实测为**每工具调用一次**（AgentLoop.execute_tool 每次重建
@@ -340,6 +370,8 @@ impl ToolContext {
             event_bus: None,
             approval: None,
             approval_gateway: None,
+            question_gateway: None,
+            call_id: None,
             task_budget: None,
             project_instructions: None,
             context_policy: crate::compression::ContextPolicy::default(),
@@ -489,6 +521,8 @@ pub struct ToolContextBuilder {
     /// 审批缝（approval-engine）：None = 关闭。Arc：后台委托跨线程共享（P0-1）。
     approval: Option<Arc<dyn ApprovalInterceptor>>,
     approval_gateway: Option<Arc<dyn ApprovalGateway>>,
+    question_gateway: Option<Arc<dyn UserQuestionGateway>>,
+    call_id: Option<String>,
     task_budget: Option<Arc<crate::agent::TaskBudget>>,
     context_policy: crate::compression::ContextPolicy,
     /// 回退摘要熔断器共享槽（评审 A2）。
@@ -519,6 +553,8 @@ impl ToolContextBuilder {
             event_bus: self.event_bus,
             approval: self.approval,
             approval_gateway: self.approval_gateway,
+            question_gateway: self.question_gateway,
+            call_id: self.call_id,
             task_budget: self.task_budget,
             context_policy: self.context_policy,
             project_instructions: self.project_instructions,
@@ -780,6 +816,16 @@ impl ToolContext {
     pub(crate) fn read_policy(&self) -> &crate::tools::read_policy::ReadPolicy {
         &self.read_policy
     }
+
+    /// 问题网关读取：仅交互式根会话有值；子代理/headless/btw 返回 None。
+    pub fn question_gateway(&self) -> Option<Arc<dyn UserQuestionGateway>> {
+        self.question_gateway.clone()
+    }
+
+    /// 当前工具调用 ID（问题请求关联用）。
+    pub fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref()
+    }
 }
 
 pub trait Tool: NativePlugin + Send + Sync {
@@ -787,6 +833,12 @@ pub trait Tool: NativePlugin + Send + Sync {
     fn definition(&self) -> ToolDefinition;
 
     fn execute(&self, input: &Value, context: &ToolContext) -> Result<Value, ToolError>;
+
+    /// 是否需要交互式用户通道：为 true 的工具只在注入对应网关的根交互会话可见，
+    /// code mode 等无交互门面必须拒绝。
+    fn requires_interaction(&self) -> bool {
+        false
+    }
 
     /// 授权动作推导（单一事实源）：工具自己声明本次输入对应的 ToolAction，
     /// code mode 门面等外部预授权方从这里取，不再维护第二份名字→动作映射。
@@ -946,6 +998,21 @@ impl ToolContextBuilder {
     /// Ask 升级网关注入（approval-engine）：不调 = Ask 直接拒绝。Arc 直接入缝。
     pub fn with_approval_gateway_opt(mut self, gateway: Option<Arc<dyn ApprovalGateway>>) -> Self {
         self.approval_gateway = gateway;
+        self
+    }
+
+    /// 问题网关注入（仅根交互会话）：不调 = 问题工具不可用。
+    pub fn with_question_gateway_opt(
+        mut self,
+        gateway: Option<Arc<dyn UserQuestionGateway>>,
+    ) -> Self {
+        self.question_gateway = gateway;
+        self
+    }
+
+    /// 当前工具调用 ID 注入。
+    pub fn with_call_id(mut self, call_id: String) -> Self {
+        self.call_id = Some(call_id);
         self
     }
 
@@ -1273,6 +1340,7 @@ mod tests {
             Err(ToolError {
                 kind: ToolErrorKind::AuthorizationDenied,
                 detail: None,
+                code: None,
             })
         ));
     }
@@ -1285,6 +1353,7 @@ mod tests {
             Err(ToolError {
                 kind: ToolErrorKind::AuthorizationIndeterminate,
                 detail: None,
+                code: None,
             })
         ));
     }

@@ -81,6 +81,10 @@ fn test_backend(
         pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         approval: None,
         approval_cache: None,
+        question_gate: Arc::new(crate::question_gate::QuestionGate::new(
+            dilu_core::user_question::UserQuestionPolicy::default(),
+            Arc::new(crate::question_gate::InteractionState::default()),
+        )),
         headless_event_sink: None,
         task_budget: None,
         hook_subscriber: None,
@@ -3234,5 +3238,464 @@ fn headless_session_is_append_only_and_reopenable() -> Result<(), Box<dyn std::e
         "resume must append, not rewrite"
     );
     assert!(second_run_bytes.len() > first_run_bytes.len());
+    Ok(())
+}
+
+/// 问题网关端到端用脚本 provider：按序返回响应并记录请求（验证工具面可见性）。
+struct QuestionScriptProvider {
+    responses: Mutex<VecDeque<ModelResponse>>,
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+impl NativePlugin for QuestionScriptProvider {
+    fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor {
+            id: "provider.mock",
+            permissions: &[],
+        }
+    }
+
+    fn capability(&self) -> PluginCapability<'_> {
+        PluginCapability::Provider(self)
+    }
+}
+
+impl Provider for QuestionScriptProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::Gemini
+    }
+
+    fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+        self.requests
+            .lock()
+            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+            .push(request.clone());
+        self.responses
+            .lock()
+            .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+            .pop_front()
+            .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+    }
+
+    fn metadata(&self, _: &str) -> ModelMetadata {
+        ModelMetadata::default()
+    }
+}
+
+type QuestionBackendFixture = (
+    RuntimeBackend,
+    crate::question_gate::QuestionChannel,
+    Arc<Mutex<Vec<ModelRequest>>>,
+    std::path::PathBuf,
+);
+
+fn question_backend(
+    directory: &TempDirectory,
+    session_name: &str,
+    responses: VecDeque<ModelResponse>,
+    policy: dilu_core::user_question::UserQuestionPolicy,
+    register_write: bool,
+    approval: Option<(
+        Arc<ApprovalGate>,
+        Arc<crate::question_gate::InteractionState>,
+    )>,
+) -> Result<QuestionBackendFixture, Box<dyn std::error::Error>> {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let provider = QuestionScriptProvider {
+        responses: Mutex::new(responses),
+        requests: Arc::clone(&requests),
+    };
+    let mut registry = PluginRegistry::default();
+    registry.register(provider)?;
+    registry.register(dilu_core::tools::AskUserQuestionTool)?;
+    if register_write {
+        registry.register(WriteFileTool)?;
+    }
+    let session_path = directory.0.join(session_name);
+    let mut backend = test_backend(
+        directory.0.as_path(),
+        &session_path,
+        registry,
+        PermissionTier::CommandExecution,
+        RuntimeBackendOverrides::default(),
+    )?;
+    let state = approval
+        .as_ref()
+        .map(|(_, state)| Arc::clone(state))
+        .unwrap_or_else(|| Arc::new(crate::question_gate::InteractionState::default()));
+    let question_gate = Arc::new(crate::question_gate::QuestionGate::new(policy, state));
+    let question_channel = Arc::clone(&question_gate).channel();
+    backend.question_gate = question_gate;
+    if let Some((gate, _)) = approval {
+        backend.approval = Some(gate);
+    }
+    Ok((backend, question_channel, requests, session_path))
+}
+
+fn ask_response(id: &str) -> ModelResponse {
+    scripted_tool_response(
+        id,
+        "ask_user_question",
+        json!({"questions":[{"question":"Pick one","options":[{"id":"a","label":"A"}]}]}),
+    )
+}
+
+fn wait_question(
+    channel: &crate::question_gate::QuestionChannel,
+    timeout: std::time::Duration,
+) -> Result<crate::question_gate::QuestionPrompt, Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Some(prompt) = channel.try_recv_request() {
+            return Ok(prompt);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("no question prompt within timeout window".into())
+}
+
+fn wait_approval(
+    channel: &crate::runtime::ApprovalChannel,
+    timeout: std::time::Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Some(prompt) = channel.try_recv_request() {
+            return Ok(prompt);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Err("no approval prompt within timeout window".into())
+}
+
+/// 4.1/4.4/2.3：端到端已回答 → 模型收到结构化答案并继续 → 会话持久化可重放；
+/// 调用问题工具不产生任何授权决策（无审批、无审批缓存记账）。
+#[test]
+fn question_answered_streams_to_model_persists_and_skips_authorization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let (mut backend, question_channel, requests, session_path) = question_backend(
+        &directory,
+        "question-answered.jsonl",
+        VecDeque::from([ask_response("q1"), scripted_text_response("final answer")]),
+        dilu_core::user_question::UserQuestionPolicy::default(),
+        false,
+        None,
+    )?;
+    let audit_path = directory.0.join("question-audit.jsonl");
+    backend.audit = Some(Arc::new(dilu_core::audit::AuditSubscriber::open(
+        &audit_path,
+    )?));
+
+    let replier = std::thread::spawn(move || {
+        let prompt = wait_question(&question_channel, std::time::Duration::from_secs(10))
+            .expect("question prompt arrived");
+        assert_eq!(prompt.call_id, "q1");
+        assert_eq!(prompt.request.questions[0].question, "Pick one");
+        assert_eq!(
+            prompt.policy.mode,
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever
+        );
+        prompt.reply(dilu_core::user_question::UserQuestionOutcome::Answered {
+            answers: vec![dilu_core::user_question::UserQuestionAnswer {
+                selected: vec!["a".to_owned()],
+                other: None,
+            }],
+        });
+    });
+    let answer = backend
+        .respond("ask me".to_owned())
+        .map_err(|_| std::io::Error::other("turn failed"))?;
+    replier
+        .join()
+        .map_err(|_| std::io::Error::other("replier panicked"))?;
+    assert_eq!(answer, "final answer");
+
+    // 模型可见面含问题工具，且收到结构化答案结果。
+    let captured = requests
+        .lock()
+        .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+    assert!(
+        captured[0]
+            .tools
+            .iter()
+            .any(|definition| definition.name == "ask_user_question")
+    );
+    let messages = backend.journal.load_messages()?;
+    let tool_reply = messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("q1"))
+        .ok_or_else(|| std::io::Error::other("missing question tool result"))?;
+    let payload: Value = serde_json::from_str(&tool_reply.content)?;
+    assert_eq!(payload["status"], "answered");
+    assert_eq!(payload["answers"][0]["selected"], json!(["a"]));
+    assert_eq!(payload["answers"][0]["other"], Value::Null);
+    assert!(
+        messages.iter().any(|message| {
+            message
+                .tool_calls
+                .iter()
+                .any(|call| call.name == "ask_user_question")
+        }),
+        "assistant tool call must be persisted"
+    );
+
+    // 重开会话仍可读（旧格式兼容：仅既有 assistant/tool 记录，不新增记录类型）。
+    let reopened = SessionJournal::open(&session_path, "provider.mock", "mock-model")?;
+    let replayed = reopened.load_messages()?;
+    assert!(replayed.iter().any(|message| {
+        message
+            .tool_calls
+            .iter()
+            .any(|call| call.name == "ask_user_question")
+    }));
+    assert!(replayed.iter().any(|message| {
+        message.tool_call_id.as_deref() == Some("q1")
+            && message.content.contains("\"status\":\"answered\"")
+    }));
+
+    let audit = std::fs::read_to_string(&audit_path)?;
+    assert!(
+        !audit.contains("ask_user_question"),
+        "question tool must not create authorization decisions: {audit}"
+    );
+    Ok(())
+}
+
+/// 4.2/4.3：取消与推荐超时结果映射、结构化持久化，取消不生成答案。
+#[test]
+fn question_cancelled_and_recommended_timeout_results_serialize()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 取消：模型收到 cancelled 标记与继续假设指示，不含 answers。
+    let directory = TempDirectory::new()?;
+    let (mut backend, question_channel, _, _) = question_backend(
+        &directory,
+        "question-cancelled.jsonl",
+        VecDeque::from([ask_response("q1"), scripted_text_response("done")]),
+        dilu_core::user_question::UserQuestionPolicy::default(),
+        false,
+        None,
+    )?;
+    let replier = std::thread::spawn(move || {
+        let prompt = wait_question(&question_channel, std::time::Duration::from_secs(10))
+            .expect("question prompt arrived");
+        prompt.reply(dilu_core::user_question::UserQuestionOutcome::Cancelled);
+    });
+    backend
+        .respond("ask me".to_owned())
+        .map_err(|_| std::io::Error::other("turn failed"))?;
+    replier
+        .join()
+        .map_err(|_| std::io::Error::other("replier panicked"))?;
+    let messages = backend.journal.load_messages()?;
+    let cancelled: Value = serde_json::from_str(
+        &messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("q1"))
+            .ok_or_else(|| std::io::Error::other("missing cancelled reply"))?
+            .content,
+    )?;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(
+        cancelled["message"],
+        dilu_core::user_question::CANCELLED_MESSAGE
+    );
+    assert!(cancelled.get("answers").is_none());
+
+    // 推荐超时：按策略携带 timeout_secs，结果为 recommended_timeout + 推荐子集。
+    let directory = TempDirectory::new()?;
+    let policy = dilu_core::user_question::UserQuestionPolicy {
+        mode: dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+        timeout_secs: 7,
+    };
+    let (mut backend, question_channel, _, _) = question_backend(
+        &directory,
+        "question-timeout.jsonl",
+        VecDeque::from([
+            scripted_tool_response(
+                "q1",
+                "ask_user_question",
+                json!({"questions":[{
+                    "question":"Pick one",
+                    "options":[{"id":"a","label":"A"},{"id":"b","label":"B"}],
+                    "recommended":["a"]
+                }]}),
+            ),
+            scripted_text_response("done"),
+        ]),
+        policy,
+        false,
+        None,
+    )?;
+    let replier = std::thread::spawn(move || {
+        let prompt = wait_question(&question_channel, std::time::Duration::from_secs(10))
+            .expect("question prompt arrived");
+        assert_eq!(
+            prompt.policy.mode,
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout
+        );
+        assert_eq!(prompt.policy.timeout_secs, 7);
+        prompt.reply(dilu_core::user_question::UserQuestionOutcome::RecommendedTimeout);
+    });
+    backend
+        .respond("ask me".to_owned())
+        .map_err(|_| std::io::Error::other("turn failed"))?;
+    replier
+        .join()
+        .map_err(|_| std::io::Error::other("replier panicked"))?;
+    let messages = backend.journal.load_messages()?;
+    let timeout: Value = serde_json::from_str(
+        &messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("q1"))
+            .ok_or_else(|| std::io::Error::other("missing timeout reply"))?
+            .content,
+    )?;
+    assert_eq!(timeout["status"], "recommended_timeout");
+    assert_eq!(timeout["answers"][0]["selected"], json!(["a"]));
+    // 网关自身没有计时器：模型结果来自 UI 结算，而非网关超时。
+    Ok(())
+}
+
+/// 4.4：问题答案不是授权事实——回答后仍走审批，拒绝后写入不执行，
+/// 且问题等待期间与已答后都不产生审批请求或审批缓存放行。
+#[test]
+fn question_answer_does_not_authorize_or_cache_followup_action()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let state = Arc::new(crate::question_gate::InteractionState::default());
+    let gate = Arc::new(ApprovalGate::new_with_state(
+        Box::new(AlwaysAskInterceptor),
+        10,
+        Arc::clone(&state),
+    ));
+    let approval_channel = Arc::clone(&gate).test_channel();
+    let (mut backend, question_channel, _, _) = question_backend(
+        &directory,
+        "question-auth.jsonl",
+        VecDeque::from([
+            ask_response("q1"),
+            scripted_tool_response(
+                "w1",
+                "write_file",
+                json!({"path": "created.txt", "content": "should not exist"}),
+            ),
+            scripted_text_response("done"),
+        ]),
+        dilu_core::user_question::UserQuestionPolicy::default(),
+        true,
+        Some((gate, state)),
+    )?;
+    let audit_path = directory.0.join("question-auth-audit.jsonl");
+    backend.audit = Some(Arc::new(dilu_core::audit::AuditSubscriber::open(
+        &audit_path,
+    )?));
+
+    let replier = std::thread::spawn(move || {
+        let prompt = wait_question(&question_channel, std::time::Duration::from_secs(10))
+            .expect("question prompt arrived");
+        // 等待/回答问题期间没有任何审批请求。
+        assert!(approval_channel.try_recv_request().is_none());
+        prompt.reply(dilu_core::user_question::UserQuestionOutcome::Answered {
+            answers: vec![dilu_core::user_question::UserQuestionAnswer {
+                selected: vec!["a".to_owned()],
+                other: None,
+            }],
+        });
+        // 回答后模型尝试写文件：必须重新请求审批，不能沿用答案。
+        let approval = wait_approval(&approval_channel, std::time::Duration::from_secs(10))
+            .expect("approval prompt arrived for write");
+        assert!(approval.contains("write_file"), "prompt: {approval}");
+        approval_channel.reply(dilu_core::approval::PromptOutcome::Declined);
+    });
+    let answer = backend
+        .respond("ask then write".to_owned())
+        .map_err(|_| std::io::Error::other("turn failed"))?;
+    replier
+        .join()
+        .map_err(|_| std::io::Error::other("replier panicked"))?;
+    assert_eq!(answer, "done");
+    assert!(
+        !directory.0.join("created.txt").exists(),
+        "declined write must not execute"
+    );
+
+    let audit = std::fs::read_to_string(&audit_path)?;
+    let rows: Vec<Value> = audit
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(rows.iter().any(|row| {
+        row["event"] == "authorization_decision"
+            && row["action"] == "write_file"
+            && row["decision"] == "denied"
+    }));
+    assert!(!rows.iter().any(|row| row["action"] == "ask_user_question"));
+    Ok(())
+}
+
+/// 2.2/4.2：headless 无问题网关——工具定义隐藏，模型误调直接收
+/// interactive_input_unavailable，不等待、不触碰 UI 通道且回合正常收尾。
+#[test]
+fn headless_question_tool_is_hidden_and_direct_call_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let (mut backend, question_channel, requests, _) = question_backend(
+        &directory,
+        "question-headless.jsonl",
+        VecDeque::from([ask_response("q1"), scripted_text_response("done")]),
+        dilu_core::user_question::UserQuestionPolicy::default(),
+        false,
+        None,
+    )?;
+    let started = std::time::Instant::now();
+    let answer = backend
+        .respond_headless("ask me".to_owned())
+        .map_err(|_| std::io::Error::other("headless turn failed"))?;
+    assert_eq!(answer, "done");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(question_channel.try_recv_request().is_none());
+    let captured = requests
+        .lock()
+        .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+    assert!(
+        !captured[0]
+            .tools
+            .iter()
+            .any(|definition| definition.name == "ask_user_question")
+    );
+    let messages = backend.journal.load_messages()?;
+    let reply: Value = serde_json::from_str(
+        &messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("q1"))
+            .ok_or_else(|| std::io::Error::other("missing unavailable reply"))?
+            .content,
+    )?;
+    assert_eq!(reply["code"], "interactive_input_unavailable");
+    assert!(reply["error"].as_str().is_some_and(|text| !text.is_empty()));
+    Ok(())
+}
+
+/// 2.2：btw 零工具单发，不继承问题网关，请求里没有任何工具定义。
+#[test]
+fn btw_does_not_offer_question_tool() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let (mut backend, _, requests, _) = question_backend(
+        &directory,
+        "question-btw.jsonl",
+        VecDeque::from([scripted_text_response("btw answer")]),
+        dilu_core::user_question::UserQuestionPolicy::default(),
+        false,
+        None,
+    )?;
+    let answer = backend
+        .ask_btw("side question".to_owned())
+        .map_err(std::io::Error::other)?;
+    assert_eq!(answer, "btw answer");
+    let captured = requests
+        .lock()
+        .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+    assert!(captured[0].tools.is_empty());
     Ok(())
 }

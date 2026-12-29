@@ -2,7 +2,7 @@ use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::ExecutableCommand;
 use crossterm::cursor::{Hide, Show};
@@ -25,8 +25,13 @@ use dilu_core::usage::{
     ContextWindowScope, CostKind, CostSummary, UsageRequest, UsageSnapshot, UsageStore,
     UsageSummary, UsageTotals,
 };
+use dilu_core::user_question::{
+    UserQuestionAnswer, UserQuestionOutcome, UserQuestionPolicy, UserQuestionRequest,
+    UserQuestionWaitMode,
+};
 
 use crate::SESSION_ERROR_TEXT;
+use crate::question_gate::{QuestionChannel, QuestionPrompt as IncomingQuestionPrompt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendError {
@@ -82,6 +87,11 @@ pub trait ConversationBackend: Send + 'static {
 
     /// 审批问答桥（approval-engine）：启动时探测一次；None = 后端不开审批门。
     fn approval_channel(&self) -> Option<crate::approval_gate::ApprovalChannel> {
+        None
+    }
+
+    /// 用户问题问答桥（ask-user-question）：启动时探测一次；None = 不开问题通道。
+    fn question_channel(&self) -> Option<QuestionChannel> {
         None
     }
 
@@ -152,6 +162,7 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let injection_queue = backend.pending_injections();
     // 审批问答桥（approval-engine）：启动时探测一次；Some = 门开着，UI 要接循环。
     let approval_channel = backend.approval_channel();
+    let question_channel = backend.question_channel();
     let usage_store = backend.usage_store();
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
     let mut app = AppState {
@@ -164,12 +175,17 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     };
 
     loop {
+        let now = Instant::now();
         drain_backend_results(&mut app, &result_receiver, &command_sender);
-        drain_approval_requests(&mut app, approval_channel.as_ref());
+        // 审批到达优先：问题被冻结隐藏，计时暂停；随后才判断问题请求与超时。
+        drain_approval_requests(&mut app, approval_channel.as_ref(), now);
+        drain_question_requests(&mut app, question_channel.as_ref(), now);
+        tick_question_timeout(&mut app, now);
         if app.should_quit {
             break;
         }
-        terminal_session.set_mouse_capture(app.pending_approval.is_some())?;
+        let decision_visible = app.pending_approval.is_some() || app.pending_question.is_some();
+        terminal_session.set_mouse_capture(decision_visible)?;
         let size = terminal.size()?;
         let area = Rect::new(0, 0, size.width, size.height);
         terminal.draw(|frame| render(frame, &app))?;
@@ -186,6 +202,8 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
         }
     }
 
+    // 退出时先以取消结算待答问题，保证工具线程不悬挂；应答端丢弃也会独立结算。
+    settle_question(&mut app, UserQuestionOutcome::Cancelled);
     drop(command_sender);
     if app.busy {
         drop(worker);
@@ -306,6 +324,10 @@ fn drain_one_response(
     commands: &Sender<BackendCommand>,
 ) {
     app.interrupt_handle = response.interrupt_handle;
+    if response.turn {
+        // 回合结果已到而问题仍待答，说明应答通道已不可用：立即取消结算，不悬挂面板。
+        settle_question(app, UserQuestionOutcome::Cancelled);
+    }
     if let Some(notice) = response.notice {
         app.messages.push(UiMessage {
             role: MessageRole::System,
@@ -343,6 +365,7 @@ fn drain_backend_results(
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 app.backend_available = false;
+                settle_question(app, UserQuestionOutcome::Cancelled);
                 if app.busy {
                     app.finish(Err(BackendError::Unavailable), false, None);
                 } else {
@@ -389,6 +412,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+        // 问题待答或其下被审批冻结期间，用量面板快捷键一律无效。
+        if app.pending_question.is_some() {
+            return;
+        }
         app.usage_panel_open = !app.usage_panel_open;
         app.usage_scroll = 0;
         return;
@@ -524,6 +551,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
 fn render(frame: &mut Frame<'_>, app: &AppState) {
     let area = frame.area();
     let approval_request = app.pending_approval.as_deref();
+    let question = approval_request
+        .is_none()
+        .then_some(app.pending_question.as_ref())
+        .flatten();
     let areas = layout_areas(area, app);
     let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
 
@@ -531,6 +562,8 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
     render_transcript(frame, areas[1], app);
     if let Some(request) = approval_request {
         render_approval_panel(frame, areas[2], request, app.approval_focus);
+    } else if let Some(form) = question {
+        render_question_panel(frame, areas[2], form);
     }
     render_input(frame, areas[3], app);
     render_footer(frame, areas[4], app, snapshot.as_ref());
@@ -547,7 +580,12 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
 
 fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
     let approval_request = app.pending_approval.as_deref();
-    let footer_height = if approval_request.is_some() {
+    let question = approval_request
+        .is_none()
+        .then_some(app.pending_question.as_ref())
+        .flatten();
+    let decision_visible = approval_request.is_some() || question.is_some();
+    let footer_height = if decision_visible {
         0
     } else if area.height >= 8 && area.width >= 40 {
         2
@@ -563,19 +601,218 @@ fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
     } else {
         0
     };
-    let header_height = u16::from(area.height >= 3 && approval_request.is_none());
-    let approval_height = approval_panel_height(area, input_height, approval_request);
+    let header_height = u16::from(area.height >= 3 && !decision_visible);
+    let decision_height = if approval_request.is_some() {
+        approval_panel_height(area, input_height, approval_request)
+    } else if let Some(form) = question {
+        question_panel_height(area, input_height, form)
+    } else {
+        0
+    };
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_height),
-            Constraint::Min(if approval_request.is_some() { 0 } else { 1 }),
-            Constraint::Length(approval_height),
+            Constraint::Min(if decision_visible { 0 } else { 1 }),
+            Constraint::Length(decision_height),
             Constraint::Length(input_height),
             Constraint::Length(footer_height),
         ])
         .split(area);
     [areas[0], areas[1], areas[2], areas[3], areas[4]]
+}
+
+const QUESTION_NOTICE: &str =
+    "Answers are saved to the local session and sent to the current model.";
+
+fn question_panel_height(area: Rect, input_height: u16, form: &QuestionForm) -> u16 {
+    let question = form.current_question();
+    let prompt_rows = wrapped_rows(&question.question, area.width);
+    let notice_rows = wrapped_rows(QUESTION_NOTICE, area.width);
+    let content_rows = prompt_rows
+        .saturating_add(question.options.len())
+        .saturating_add(1) // Other
+        .saturating_add(1) // wait policy
+        .saturating_add(notice_rows);
+    let required = content_rows.saturating_add(2); // top border + controls
+    u16::try_from(required)
+        .unwrap_or(u16::MAX)
+        .min(area.height.saturating_sub(input_height))
+}
+
+fn question_policy_text(form: &QuestionForm) -> String {
+    match form.policy.mode {
+        UserQuestionWaitMode::WaitForever => {
+            "Wait policy: wait_forever (no timeout active)".to_string()
+        }
+        UserQuestionWaitMode::RecommendedAfterTimeout => {
+            let remaining = form.remaining_at(Instant::now());
+            let seconds = if remaining.is_zero() {
+                0
+            } else {
+                remaining
+                    .as_secs()
+                    .saturating_add(u64::from(remaining.subsec_nanos() > 0))
+            };
+            format!(
+                "Wait policy: recommended_after_timeout; time remaining: {:02}:{:02}",
+                seconds / 60,
+                seconds % 60
+            )
+        }
+    }
+}
+
+fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm) {
+    if area.height == 0 {
+        return;
+    }
+    let question = form.current_question();
+    let total = form.request.questions.len();
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(
+            format!("Question {}/{}", form.current + 1, total),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(block, area);
+
+    let geometry = question_geometry(area, form);
+    let content = geometry.content;
+    let content_bottom = content.y.saturating_add(content.height);
+    let focused_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let normal_style = Style::default();
+
+    if geometry.prompt_height > 0 {
+        frame.render_widget(
+            Paragraph::new(question.question.as_str()).wrap(Wrap { trim: false }),
+            Rect {
+                x: content.x,
+                y: content.y,
+                width: content.width,
+                height: geometry.prompt_height,
+            },
+        );
+    }
+    for (rect, index) in &geometry.option_rows {
+        let Some(option) = question.options.get(*index) else {
+            continue;
+        };
+        let selected = form.selected.get(*index).copied().unwrap_or(false);
+        let focused = form.focus == QuestionFocus::Fields && form.cursor == *index;
+        let recommended = question
+            .recommended
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == &option.id));
+        let line = format!(
+            "{}[{}] {}{}",
+            if focused { "> " } else { "  " },
+            if selected { "x" } else { " " },
+            option.label,
+            if recommended { " (Recommended)" } else { "" }
+        );
+        let style = if focused { focused_style } else { normal_style };
+        frame.render_widget(Paragraph::new(Span::styled(line, style)), *rect);
+    }
+    if let Some(rect) = geometry.other_row {
+        let focused = form.focus == QuestionFocus::Fields && form.cursor == question.options.len();
+        let has_text = !form.other.trim().is_empty();
+        let shown = if form.other.is_empty() {
+            "<type your answer>"
+        } else {
+            form.other.as_str()
+        };
+        let line = format!(
+            "{}[{}] Other: {shown}",
+            if focused { "> " } else { "  " },
+            if has_text { "x" } else { " " }
+        );
+        let style = if focused { focused_style } else { normal_style };
+        frame.render_widget(Paragraph::new(Span::styled(line, style)), rect);
+    }
+
+    let meta_start = content
+        .y
+        .saturating_add(geometry.prompt_height)
+        .saturating_add(u16::try_from(question.options.len()).unwrap_or(u16::MAX))
+        .saturating_add(1);
+    if meta_start < content_bottom {
+        frame.render_widget(
+            Paragraph::new(question_policy_text(form)),
+            Rect {
+                x: content.x,
+                y: meta_start,
+                width: content.width,
+                height: 1,
+            },
+        );
+    }
+    let notice_start = meta_start.saturating_add(1);
+    if notice_start < content_bottom {
+        frame.render_widget(
+            Paragraph::new(QUESTION_NOTICE).wrap(Wrap { trim: false }),
+            Rect {
+                x: content.x,
+                y: notice_start,
+                width: content.width,
+                height: content_bottom.saturating_sub(notice_start),
+            },
+        );
+    }
+
+    if area.height >= 2 && area.width > 0 {
+        let is_last = form.is_last_question();
+        let confirm_label = if is_last { "Submit" } else { "Confirm" };
+        let confirm_style = if form.focus == QuestionFocus::Confirm {
+            focused_style
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let cancel_style = if form.focus == QuestionFocus::Cancel {
+            focused_style
+        } else {
+            Style::default().fg(Color::Cyan)
+        };
+        let confirm_text = format!(
+            "{}{confirm_label}",
+            if form.focus == QuestionFocus::Confirm {
+                "> "
+            } else {
+                "  "
+            }
+        );
+        let cancel_text = format!(
+            "{}Cancel",
+            if form.focus == QuestionFocus::Cancel {
+                "> "
+            } else {
+                "  "
+            }
+        );
+        let (confirm_rect, _) = question_control_rects(area, is_last);
+        let leading = usize::from(confirm_rect.x.saturating_sub(area.x));
+        let line = Line::from(vec![
+            Span::raw(" ".repeat(leading)),
+            Span::styled(confirm_text, confirm_style),
+            Span::raw("  "),
+            Span::styled(cancel_text, cancel_style),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect {
+                x: area.x,
+                y: area.y.saturating_add(area.height.saturating_sub(1)),
+                width: area.width,
+                height: 1,
+            },
+        );
+    }
 }
 
 fn approval_panel_height(area: Rect, input_height: u16, request: Option<&str>) -> u16 {
@@ -1224,6 +1461,8 @@ struct AppState {
     /// 待审批文案（approval-engine）：Some 时启用审批区与交互；轮询自审批通道。
     pending_approval: Option<String>,
     approval_focus: ApprovalFocus,
+    /// 待答问题表单（ask-user-question）：审批到达时原地冻结隐藏，结算后恢复。
+    pending_question: Option<QuestionForm>,
     usage_store: Option<Arc<UsageStore>>,
     usage_panel_open: bool,
     usage_scroll: u16,
@@ -1247,6 +1486,7 @@ impl Default for AppState {
             injection_queue: None,
             pending_approval: None,
             approval_focus: ApprovalFocus::Deny,
+            pending_question: None,
             usage_store: None,
             usage_panel_open: false,
             usage_scroll: 0,
@@ -1270,10 +1510,103 @@ impl ApprovalFocus {
     }
 }
 
-/// 非阻塞拉取审批请求（approval-engine）：文案上屏并置待答态。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuestionFocus {
+    Fields,
+    Confirm,
+    Cancel,
+}
+
+/// TUI 侧问题表单：整份答卷只向前推进，审批冻结时保留全部状态并暂停计时。
+struct QuestionForm {
+    incoming: Option<IncomingQuestionPrompt>,
+    request: UserQuestionRequest,
+    policy: UserQuestionPolicy,
+    current: usize,
+    answers: Vec<UserQuestionAnswer>,
+    selected: Vec<bool>,
+    other: String,
+    /// 选项与 Other 之间的当前高亮位置（0..=options.len()）。
+    cursor: usize,
+    focus: QuestionFocus,
+    remaining: Duration,
+    timer_started_at: Option<Instant>,
+}
+
+impl QuestionForm {
+    fn new(incoming: IncomingQuestionPrompt, now: Instant) -> Self {
+        let request = incoming.request.clone();
+        let policy = incoming.policy;
+        let option_count = request
+            .questions
+            .first()
+            .map_or(0, |question| question.options.len());
+        let timer_started_at =
+            (policy.mode == UserQuestionWaitMode::RecommendedAfterTimeout).then_some(now);
+        Self {
+            incoming: Some(incoming),
+            request,
+            policy,
+            current: 0,
+            answers: Vec::new(),
+            selected: vec![false; option_count],
+            other: String::new(),
+            cursor: 0,
+            focus: QuestionFocus::Fields,
+            remaining: Duration::from_secs(policy.timeout_secs),
+            timer_started_at,
+        }
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        match self.timer_started_at {
+            Some(started) => self
+                .remaining
+                .saturating_sub(now.saturating_duration_since(started)),
+            None => self.remaining,
+        }
+    }
+
+    fn freeze(&mut self, now: Instant) {
+        if let Some(started) = self.timer_started_at.take() {
+            self.remaining = self
+                .remaining
+                .saturating_sub(now.saturating_duration_since(started));
+        }
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if self.policy.mode == UserQuestionWaitMode::RecommendedAfterTimeout
+            && self.timer_started_at.is_none()
+        {
+            self.timer_started_at = Some(now);
+        }
+    }
+
+    fn current_question(&self) -> &dilu_core::user_question::UserQuestionPrompt {
+        &self.request.questions[self.current]
+    }
+
+    fn is_last_question(&self) -> bool {
+        self.current + 1 >= self.request.questions.len()
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let fields = self.current_question().options.len() + 1;
+        if fields == 0 {
+            return;
+        }
+        let index = self.cursor.min(fields - 1) as isize + delta;
+        self.cursor = index.clamp(0, fields as isize - 1) as usize;
+    }
+}
+
+/// 非阻塞拉取审批请求（approval-engine）：文案上屏并置待答态；若问题在等待，
+/// 原地冻结并暂停计时，审批结算后再恢复。
 fn drain_approval_requests(
     app: &mut AppState,
     channel: Option<&crate::approval_gate::ApprovalChannel>,
+    now: Instant,
 ) {
     let Some(channel) = channel else {
         return;
@@ -1281,10 +1614,86 @@ fn drain_approval_requests(
     while app.pending_approval.is_none()
         && let Some(text) = channel.try_recv_request()
     {
+        freeze_question(app, now);
         app.pending_approval = Some(text);
         app.approval_focus = ApprovalFocus::Deny;
         app.status = "Approval needed.".to_string();
     }
+}
+
+fn freeze_question(app: &mut AppState, now: Instant) {
+    if let Some(form) = app.pending_question.as_mut() {
+        form.freeze(now);
+    }
+}
+
+fn resume_question(app: &mut AppState, now: Instant) {
+    if app.pending_approval.is_some() {
+        return;
+    }
+    if let Some(form) = app.pending_question.as_mut() {
+        form.resume(now);
+    }
+}
+
+/// 非阻塞拉取问题请求：首次展示关闭用量面板；已有待答/冻结问题或审批待答时
+/// 后到请求立即回 Busy，不覆盖当前交互状态。
+fn drain_question_requests(app: &mut AppState, channel: Option<&QuestionChannel>, now: Instant) {
+    let Some(channel) = channel else {
+        return;
+    };
+    while let Some(incoming) = channel.try_recv_request() {
+        if app.pending_question.is_some() || app.pending_approval.is_some() {
+            incoming.reply(UserQuestionOutcome::Busy);
+            continue;
+        }
+        app.usage_panel_open = false;
+        app.usage_scroll = 0;
+        app.pending_question = Some(QuestionForm::new(incoming, now));
+        app.status = "Question needs an answer.".to_string();
+    }
+}
+
+/// 单一结算点：先取走表单再回传结局；后续晚到的提交/取消/超时事件看到 None 即忽略。
+fn settle_question(app: &mut AppState, outcome: UserQuestionOutcome) {
+    let Some(form) = app.pending_question.take() else {
+        return;
+    };
+    settle_question_form(app, form, outcome);
+}
+
+fn settle_question_form(app: &mut AppState, mut form: QuestionForm, outcome: UserQuestionOutcome) {
+    if let Some(incoming) = form.incoming.take() {
+        incoming.reply(outcome);
+    }
+    app.status = if app.busy {
+        "Working...".to_string()
+    } else {
+        "Ready.".to_string()
+    };
+}
+
+/// 整组到期检查：只在问题可见且未冻结时结算；推荐结果严格来自请求显式推荐。
+fn tick_question_timeout(app: &mut AppState, now: Instant) -> bool {
+    if app.pending_approval.is_some() {
+        return false;
+    }
+    let Some(form) = app.pending_question.as_ref() else {
+        return false;
+    };
+    if form.policy.mode != UserQuestionWaitMode::RecommendedAfterTimeout
+        || form.timer_started_at.is_none()
+        || !form.remaining_at(now).is_zero()
+    {
+        return false;
+    }
+    let outcome = if form.request.recommended_answers().is_ok() {
+        UserQuestionOutcome::RecommendedTimeout
+    } else {
+        UserQuestionOutcome::Cancelled
+    };
+    settle_question(app, outcome);
+    true
 }
 
 /// 按键路由：待审批时 y/n/Esc 回答审批；打断键先拒绝待审批，避免 worker 卡在
@@ -1302,10 +1711,20 @@ fn route_key(
             return;
         }
         if is_interrupt_key(key) {
+            // 审批优先：先按既有规则拒绝审批，冻结问题同时以 cancelled 结算。
             resolve_approval(app, channel, dilu_core::approval::PromptOutcome::Declined);
+            settle_question(app, UserQuestionOutcome::Cancelled);
             if key.code == KeyCode::Esc && !app.busy {
                 return;
             }
+        }
+    } else if app.pending_question.is_some() {
+        if is_interrupt_key(key) {
+            // 硬打断先取消问题，再走既有打断/退出语义；取消不代替回合打断。
+            settle_question(app, UserQuestionOutcome::Cancelled);
+        } else {
+            handle_question_key(app, key);
+            return;
         }
     }
     handle_key(app, key, commands);
@@ -1317,26 +1736,72 @@ fn route_mouse(
     area: Rect,
     approval_channel: Option<&crate::approval_gate::ApprovalChannel>,
 ) {
-    if mouse.kind != MouseEventKind::Down(MouseButton::Left) || app.pending_approval.is_none() {
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
         return;
     }
-    let Some(channel) = approval_channel else {
-        return;
-    };
     let areas = layout_areas(area, app);
-    let Some(action_area) = approval_action_row(areas[2]) else {
+    if app.pending_approval.is_some() {
+        let Some(channel) = approval_channel else {
+            return;
+        };
+        let Some(action_area) = approval_action_row(areas[2]) else {
+            return;
+        };
+        let (deny_area, approve_area) = approval_action_regions(action_area);
+        let outcome = if point_in_rect(approve_area, mouse.column, mouse.row) {
+            Some(dilu_core::approval::PromptOutcome::Approved)
+        } else if point_in_rect(deny_area, mouse.column, mouse.row) {
+            Some(dilu_core::approval::PromptOutcome::Declined)
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            resolve_approval(app, channel, outcome);
+        }
+        return;
+    }
+    // 审批冻结时问题不接收鼠标；只有问题当前可见才按渲染坐标命中。
+    let Some(hit) = question_hit_test(areas[2], app, mouse.column, mouse.row) else {
         return;
     };
-    let (deny_area, approve_area) = approval_action_regions(action_area);
-    let outcome = if point_in_rect(approve_area, mouse.column, mouse.row) {
-        Some(dilu_core::approval::PromptOutcome::Approved)
-    } else if point_in_rect(deny_area, mouse.column, mouse.row) {
-        Some(dilu_core::approval::PromptOutcome::Declined)
-    } else {
-        None
-    };
-    if let Some(outcome) = outcome {
-        resolve_approval(app, channel, outcome);
+    match hit {
+        QuestionHit::Option(index) => {
+            let Some(form) = app.pending_question.as_mut() else {
+                return;
+            };
+            let multi = form.current_question().multi_select;
+            if multi {
+                if let Some(selected) = form.selected.get_mut(index) {
+                    *selected = !*selected;
+                }
+                form.cursor = index;
+                form.focus = QuestionFocus::Fields;
+            } else {
+                form.selected.fill(false);
+                if let Some(selected) = form.selected.get_mut(index) {
+                    *selected = true;
+                }
+                form.other.clear();
+                form.cursor = index;
+                form.focus = QuestionFocus::Fields;
+                confirm_current_question(app);
+            }
+        }
+        QuestionHit::Other => {
+            if let Some(form) = app.pending_question.as_mut() {
+                form.focus = QuestionFocus::Fields;
+                form.cursor = form.current_question().options.len();
+            }
+        }
+        QuestionHit::Confirm => {
+            if let Some(form) = app.pending_question.as_mut() {
+                form.focus = QuestionFocus::Confirm;
+            }
+            confirm_current_question(app);
+        }
+        QuestionHit::Cancel => {
+            settle_question(app, UserQuestionOutcome::Cancelled);
+        }
     }
 }
 
@@ -1400,6 +1865,318 @@ fn resolve_approval(
     } else {
         "Ready.".to_string()
     };
+    // 审批结算后恢复冻结问题的显示与剩余计时。
+    resume_question(app, Instant::now());
+}
+
+enum QuestionKeyAction {
+    None,
+    Confirm,
+    Cancel,
+}
+
+/// 问题模态键盘：所有普通键都在这里消费，不触碰输入框草稿；硬打断键由 route_key
+/// 在进入前先结算取消。仅支持前进，不回看已确认题目。
+fn handle_question_key(app: &mut AppState, key: KeyEvent) {
+    let action = {
+        let Some(form) = app.pending_question.as_mut() else {
+            return;
+        };
+        if key.code == KeyCode::Tab {
+            let backward = key.modifiers.contains(KeyModifiers::SHIFT);
+            form.focus = match (form.focus, backward) {
+                (QuestionFocus::Fields, false) => QuestionFocus::Confirm,
+                (QuestionFocus::Confirm, false) => QuestionFocus::Cancel,
+                (QuestionFocus::Cancel, false) => QuestionFocus::Fields,
+                (QuestionFocus::Fields, true) => QuestionFocus::Cancel,
+                (QuestionFocus::Cancel, true) => QuestionFocus::Confirm,
+                (QuestionFocus::Confirm, true) => QuestionFocus::Fields,
+            };
+            return;
+        }
+        match form.focus {
+            QuestionFocus::Confirm => {
+                if key.code == KeyCode::Enter {
+                    QuestionKeyAction::Confirm
+                } else {
+                    QuestionKeyAction::None
+                }
+            }
+            QuestionFocus::Cancel => {
+                if key.code == KeyCode::Enter {
+                    QuestionKeyAction::Cancel
+                } else {
+                    QuestionKeyAction::None
+                }
+            }
+            QuestionFocus::Fields => {
+                let question = &form.request.questions[form.current];
+                let option_count = question.options.len();
+                let multi = question.multi_select;
+                match key.code {
+                    KeyCode::Up => {
+                        form.move_cursor(-1);
+                        QuestionKeyAction::None
+                    }
+                    KeyCode::Down => {
+                        form.move_cursor(1);
+                        QuestionKeyAction::None
+                    }
+                    KeyCode::Char(' ') if form.cursor < option_count => {
+                        if multi && let Some(selected) = form.selected.get_mut(form.cursor) {
+                            *selected = !*selected;
+                        }
+                        QuestionKeyAction::None
+                    }
+                    KeyCode::Enter => {
+                        if form.cursor < option_count && !multi {
+                            form.selected.fill(false);
+                            if let Some(selected) = form.selected.get_mut(form.cursor) {
+                                *selected = true;
+                            }
+                            form.other.clear();
+                            QuestionKeyAction::Confirm
+                        } else {
+                            QuestionKeyAction::Confirm
+                        }
+                    }
+                    KeyCode::Backspace if form.cursor == option_count => {
+                        form.other.pop();
+                        QuestionKeyAction::None
+                    }
+                    KeyCode::Char(character)
+                        if form.cursor == option_count
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if form.other.chars().count() < 4000 {
+                            if !multi {
+                                form.selected.fill(false);
+                            }
+                            form.other.push(character);
+                        }
+                        QuestionKeyAction::None
+                    }
+                    _ => QuestionKeyAction::None,
+                }
+            }
+        }
+    };
+    match action {
+        QuestionKeyAction::Confirm => confirm_current_question(app),
+        QuestionKeyAction::Cancel => settle_question(app, UserQuestionOutcome::Cancelled),
+        QuestionKeyAction::None => {}
+    }
+}
+
+/// 把当前题的选择整理成契约答案；无效时返回 None，界面留在原题等待。
+fn build_current_answer(form: &QuestionForm) -> Option<UserQuestionAnswer> {
+    let question = form.current_question();
+    let selected: Vec<String> = question
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| form.selected.get(*index).copied().unwrap_or(false))
+        .map(|(_, option)| option.id.clone())
+        .collect();
+    let other = if form.other.trim().is_empty() {
+        None
+    } else {
+        Some(form.other.clone())
+    };
+    if question.multi_select {
+        if selected.is_empty() && other.is_none() && question.options.is_empty() {
+            return None;
+        }
+        Some(UserQuestionAnswer { selected, other })
+    } else {
+        if selected.len() > 1 {
+            return None;
+        }
+        if selected.is_empty() {
+            return other.map(|other| UserQuestionAnswer {
+                selected: Vec::new(),
+                other: Some(other),
+            });
+        }
+        if other.is_some() {
+            return None;
+        }
+        Some(UserQuestionAnswer {
+            selected,
+            other: None,
+        })
+    }
+}
+
+/// 确认当前题：非最后一题只记录并前进；最后一题先整份校验再一次性提交。
+fn confirm_current_question(app: &mut AppState) {
+    let Some(mut form) = app.pending_question.take() else {
+        return;
+    };
+    let Some(answer) = build_current_answer(&form) else {
+        app.pending_question = Some(form);
+        return;
+    };
+    if form.is_last_question() {
+        let mut answers = form.answers.clone();
+        answers.push(answer);
+        match form.request.validate_answer(answers) {
+            Ok(answers) => {
+                settle_question_form(app, form, UserQuestionOutcome::Answered { answers });
+            }
+            Err(_) => {
+                app.pending_question = Some(form);
+            }
+        }
+    } else {
+        form.answers.push(answer);
+        form.current += 1;
+        let option_count = form
+            .request
+            .questions
+            .get(form.current)
+            .map_or(0, |question| question.options.len());
+        form.selected = vec![false; option_count];
+        form.other.clear();
+        form.cursor = 0;
+        form.focus = QuestionFocus::Fields;
+        app.pending_question = Some(form);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuestionHit {
+    Option(usize),
+    Other,
+    Confirm,
+    Cancel,
+}
+
+struct QuestionGeometry {
+    content: Rect,
+    prompt_height: u16,
+    option_rows: Vec<(Rect, usize)>,
+    other_row: Option<Rect>,
+    confirm: Option<Rect>,
+    cancel: Option<Rect>,
+}
+
+fn wrapped_rows(text: &str, width: u16) -> usize {
+    let width = usize::from(width.max(1));
+    text.lines()
+        .map(|line| Line::from(line).width().max(1).div_ceil(width))
+        .sum::<usize>()
+        .max(1)
+}
+
+fn question_control_rects(area: Rect, is_last: bool) -> (Rect, Rect) {
+    let confirm_width = if is_last { 8 } else { 9 };
+    let cancel_width = 8;
+    let total = confirm_width + 2 + cancel_width;
+    let row_x = area.x.saturating_add(area.width.saturating_sub(total) / 2);
+    let row_y = area.y.saturating_add(area.height.saturating_sub(1));
+    let confirm = Rect {
+        x: row_x,
+        y: row_y,
+        width: confirm_width.min(area.width),
+        height: 1,
+    };
+    let cancel_x = row_x.saturating_add(confirm_width).saturating_add(2);
+    let cancel_width = cancel_width.min(area.x.saturating_add(area.width).saturating_sub(cancel_x));
+    let cancel = Rect {
+        x: cancel_x,
+        y: row_y,
+        width: cancel_width,
+        height: 1,
+    };
+    (confirm, cancel)
+}
+
+fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
+    let controls_present = area.height >= 2;
+    let content_top = area.y.saturating_add(1);
+    let content_bottom = if controls_present {
+        area.y.saturating_add(area.height).saturating_sub(1)
+    } else {
+        area.y.saturating_add(area.height)
+    };
+    let content = Rect {
+        x: area.x,
+        y: content_top,
+        width: area.width,
+        height: content_bottom.saturating_sub(content_top),
+    };
+    let question = form.current_question();
+    let prompt_height = u16::try_from(wrapped_rows(&question.question, area.width))
+        .unwrap_or(u16::MAX)
+        .min(content.height);
+    let mut option_rows = Vec::with_capacity(question.options.len());
+    let mut y = content_top.saturating_add(prompt_height);
+    for index in 0..question.options.len() {
+        if y < content_bottom {
+            option_rows.push((
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                },
+                index,
+            ));
+        }
+        y = y.saturating_add(1);
+    }
+    let other_row = (y < content_bottom).then_some(Rect {
+        x: area.x,
+        y,
+        width: area.width,
+        height: 1,
+    });
+    let (confirm, cancel) = if controls_present {
+        let (confirm, cancel) = question_control_rects(area, form.is_last_question());
+        (Some(confirm), Some(cancel))
+    } else {
+        (None, None)
+    };
+    QuestionGeometry {
+        content,
+        prompt_height,
+        option_rows,
+        other_row,
+        confirm,
+        cancel,
+    }
+}
+
+fn question_hit_test(area: Rect, app: &AppState, column: u16, row: u16) -> Option<QuestionHit> {
+    let form = app.pending_question.as_ref()?;
+    let geometry = question_geometry(area, form);
+    if geometry
+        .confirm
+        .is_some_and(|rect| point_in_rect(rect, column, row))
+    {
+        return Some(QuestionHit::Confirm);
+    }
+    if geometry
+        .cancel
+        .is_some_and(|rect| point_in_rect(rect, column, row))
+    {
+        return Some(QuestionHit::Cancel);
+    }
+    for (rect, index) in &geometry.option_rows {
+        if point_in_rect(*rect, column, row) {
+            return Some(QuestionHit::Option(*index));
+        }
+    }
+    if geometry
+        .other_row
+        .is_some_and(|rect| point_in_rect(rect, column, row))
+    {
+        return Some(QuestionHit::Other);
+    }
+    None
 }
 
 /// 分叉 / 导出的能力探测句柄（由 run_tui 启动时对后端探测一次）。
@@ -1629,6 +2406,13 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use dilu_core::user_question::UserQuestionOutcome;
 
     use super::{
         AppState, BackendError, ContextWindowScope, CostKind, CostSummary, MessageRole, UsageStore,
@@ -3756,5 +4540,818 @@ mod tests {
         assert!(totals.contains("cost $0.001929 USD"), "{totals}");
         let footer = super::usage_footer_text(Some(&snapshot));
         assert!(!footer.contains("cost"), "{footer}");
+    }
+
+    fn question_request(
+        questions: serde_json::Value,
+        mode: dilu_core::user_question::UserQuestionWaitMode,
+    ) -> dilu_core::user_question::UserQuestionRequest {
+        dilu_core::user_question::UserQuestionRequest::parse(&questions, mode)
+            .expect("valid test question request")
+    }
+
+    fn wait_forever_policy() -> dilu_core::user_question::UserQuestionPolicy {
+        dilu_core::user_question::UserQuestionPolicy::default()
+    }
+
+    fn timed_policy(timeout_secs: u64) -> dilu_core::user_question::UserQuestionPolicy {
+        dilu_core::user_question::UserQuestionPolicy {
+            mode: dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+            timeout_secs,
+        }
+    }
+
+    fn open_question(
+        app: &mut AppState,
+        request: dilu_core::user_question::UserQuestionRequest,
+        policy: dilu_core::user_question::UserQuestionPolicy,
+        now: Instant,
+    ) -> std::sync::mpsc::Receiver<UserQuestionOutcome> {
+        let (prompt, receiver) =
+            crate::question_gate::QuestionPrompt::for_test("call-1", request, policy);
+        app.pending_question = Some(super::QuestionForm::new(prompt, now));
+        receiver
+    }
+
+    fn question_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn send_question_keys(app: &mut AppState, keys: &[KeyCode]) {
+        let (commands, _receiver) = mpsc::channel();
+        for code in keys {
+            super::route_key(app, question_key(*code), &commands, None);
+        }
+    }
+
+    #[test]
+    fn question_panel_renders_all_required_copy_and_dynamic_control_label() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "Choose deployment target",
+                        "options": [{"id": "prod", "label": "Production"}],
+                        "recommended": ["prod"]
+                    },
+                    {
+                        "question": "Pick extras",
+                        "options": [{"id": "logs", "label": "Logs"}],
+                        "multi_select": true
+                    }
+                ]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+
+        let text = render_tui_text(&app, 80, 24);
+        for expected in [
+            "Question 1/2",
+            "Choose deployment target",
+            "Production",
+            "(Recommended)",
+            "Other",
+            "Wait policy: wait_forever (no timeout active)",
+            "Answers are saved to the local session",
+            "Confirm",
+            "Cancel",
+            "[ ]",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(!text.contains("Submit"));
+        // 推荐项只标记不预选。
+        assert!(text.contains("[ ] Production (Recommended)") || text.contains("[ ] Production"));
+
+        send_question_keys(&mut app, &[KeyCode::Enter]);
+        let text = render_tui_text(&app, 80, 24);
+        assert!(text.contains("Question 2/2"));
+        assert!(text.contains("Submit"));
+        assert!(!text.contains("Confirm"));
+    }
+
+    #[test]
+    fn timed_question_panel_shows_remaining_time_without_preselecting() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick one",
+                    "options": [{"id": "a", "label": "Alpha"}],
+                    "recommended": ["a"]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, timed_policy(5), Instant::now());
+        let text = render_tui_text(&app, 80, 24);
+        assert!(text.contains("recommended_after_timeout"));
+        assert!(text.contains("time remaining:"));
+        assert!(text.contains("[ ] Alpha (Recommended)"));
+    }
+
+    #[test]
+    fn keyboard_flow_advances_forward_only_and_preserves_other_text() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "First",
+                        "options": [
+                            {"id": "a", "label": "A"},
+                            {"id": "b", "label": "B"}
+                        ]
+                    },
+                    {
+                        "question": "Second",
+                        "multi_select": true,
+                        "options": [
+                            {"id": "x", "label": "X"},
+                            {"id": "y", "label": "Y"}
+                        ]
+                    }
+                ]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+
+        send_question_keys(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+        let form = app.pending_question.as_ref().expect("second question");
+        assert_eq!(form.current, 1);
+        assert_eq!(form.answers.len(), 1);
+        assert_eq!(form.answers[0].selected, vec!["b".to_string()]);
+        assert!(receiver.try_recv().is_err());
+
+        // 已确认题目不能回退。
+        send_question_keys(&mut app, &[KeyCode::Up, KeyCode::Up]);
+        assert_eq!(
+            app.pending_question
+                .as_ref()
+                .expect("still pending")
+                .current,
+            1
+        );
+
+        // 选中第二题 Y 并输入带首尾空格的 Other，再按 Enter 提交。
+        let mut keys = vec![
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            KeyCode::Char('n'),
+            KeyCode::Char('o'),
+            KeyCode::Char('t'),
+            KeyCode::Char('e'),
+            KeyCode::Char(' '),
+            KeyCode::Char(' '),
+        ];
+        keys.push(KeyCode::Enter);
+        let (commands, _receiver) = mpsc::channel();
+        for code in keys {
+            super::route_key(&mut app, question_key(code), &commands, None);
+        }
+        let outcome = receiver.try_recv().expect("question submitted");
+        let UserQuestionOutcome::Answered { answers } = outcome else {
+            panic!("expected answered outcome");
+        };
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1].selected, vec!["y".to_string()]);
+        assert_eq!(answers[1].other.as_deref(), Some(" note  "));
+    }
+
+    #[test]
+    fn other_validation_limit_and_multi_empty_submission() {
+        // 单选 Other 仅空白不能确认，题目保持不变。
+        let single = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let receiver = open_question(&mut app, single, wait_forever_policy(), Instant::now());
+        send_question_keys(&mut app, &[KeyCode::Down]);
+        for _ in 0..3 {
+            send_question_keys(&mut app, &[KeyCode::Char(' ')]);
+        }
+        send_question_keys(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.pending_question.as_ref().expect("pending").current, 0);
+        assert!(receiver.try_recv().is_err());
+
+        // 多选有选项时允许空集合确认。
+        let multi = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick any",
+                    "multi_select": true,
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let receiver = open_question(&mut app, multi, wait_forever_policy(), Instant::now());
+        send_question_keys(&mut app, &[KeyCode::Enter]);
+        assert!(matches!(
+            receiver.try_recv().expect("multi empty submitted"),
+            UserQuestionOutcome::Answered { answers }
+                if answers[0].selected.is_empty() && answers[0].other.is_none()
+        ));
+
+        // Other 上限 4000 个 Unicode 标量，超限字符被忽略，Backspace 可删。
+        let free = question_request(
+            serde_json::json!({
+                "questions": [{"question": "Explain", "options": []}]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let receiver = open_question(&mut app, free, wait_forever_policy(), Instant::now());
+        for _ in 0..4000 {
+            super::handle_question_key(&mut app, question_key(KeyCode::Char('a')));
+        }
+        super::handle_question_key(&mut app, question_key(KeyCode::Char('b')));
+        let form = app.pending_question.as_ref().expect("pending");
+        assert_eq!(form.other.chars().count(), 4000);
+        assert!(form.other.chars().all(|character| character == 'a'));
+        super::handle_question_key(&mut app, question_key(KeyCode::Backspace));
+        super::handle_question_key(&mut app, question_key(KeyCode::Enter));
+        assert!(matches!(
+            receiver.try_recv().expect("free text submitted"),
+            UserQuestionOutcome::Answered { answers }
+                if answers[0].other.as_deref() == Some(&"a".repeat(3999))
+        ));
+    }
+
+    #[test]
+    fn question_arrival_closes_usage_panel_and_cancel_preserves_draft() {
+        use dilu_core::user_question::UserQuestionGateway;
+        use std::thread;
+        use std::time::Duration;
+
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let state = Arc::new(crate::question_gate::InteractionState::default());
+        let gate = Arc::new(crate::question_gate::QuestionGate::new(
+            wait_forever_policy(),
+            state,
+        ));
+        let channel = Arc::clone(&gate).channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting_request = request.clone();
+        let waiting = thread::spawn(move || waiting_gate.ask("call-1", waiting_request));
+        let mut app = AppState {
+            input: "draft text".to_string(),
+            usage_panel_open: true,
+            ..AppState::default()
+        };
+        let started = Instant::now();
+        loop {
+            super::drain_question_requests(
+                &mut app,
+                Some(&channel),
+                started + Duration::from_millis(1),
+            );
+            if app.pending_question.is_some() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+        assert!(!app.usage_panel_open);
+
+        let (commands, _receiver) = mpsc::channel();
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &commands,
+            None,
+        );
+        assert!(!app.usage_panel_open);
+        assert!(app.pending_question.is_some());
+
+        // Tab 到 Cancel 并 Enter：只取消问题，不打断回合、不改普通输入草稿。
+        for code in [KeyCode::Tab, KeyCode::Tab, KeyCode::Enter] {
+            super::route_key(&mut app, question_key(code), &commands, None);
+        }
+        assert!(app.pending_question.is_none());
+        assert_eq!(app.input, "draft text");
+        assert_eq!(
+            waiting.join().expect("question thread"),
+            UserQuestionOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn timeout_uses_shared_timer_and_recommended_answers() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "First",
+                        "options": [{"id": "a", "label": "A"}],
+                        "recommended": ["a"]
+                    },
+                    {
+                        "question": "Second",
+                        "multi_select": true,
+                        "options": [{"id": "y", "label": "Y"}],
+                        "recommended": []
+                    }
+                ]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+        );
+        let mut app = AppState::default();
+        let t0 = Instant::now();
+        let receiver = open_question(&mut app, request, timed_policy(10), t0);
+        assert!(!super::tick_question_timeout(&mut app, t0));
+        send_question_keys(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.pending_question.as_ref().expect("pending").current, 1);
+        // 切题不重置整组计时。
+        assert!(!super::tick_question_timeout(
+            &mut app,
+            t0 + Duration::from_secs(9)
+        ));
+        assert!(super::tick_question_timeout(
+            &mut app,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(app.pending_question.is_none());
+        assert_eq!(
+            receiver.try_recv().expect("timeout outcome"),
+            UserQuestionOutcome::RecommendedTimeout
+        );
+    }
+
+    #[test]
+    fn approval_freezes_and_resumes_question_timer_state() {
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptRequest,
+        };
+        use dilu_core::tools::PermissionTier;
+        use std::thread;
+        use std::time::Duration;
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}],
+                    "recommended": ["a"]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+        );
+        let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+        let channel = gate.test_channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting = thread::spawn(move || {
+            ApprovalGateway::prompt(
+                waiting_gate.as_ref(),
+                PromptRequest {
+                    action_kind: "test".to_string(),
+                    target_digest: None,
+                    summary: "write a file".to_string(),
+                    rationale: None,
+                },
+            )
+        });
+        let t0 = Instant::now();
+        let mut app = AppState {
+            busy: true,
+            ..AppState::default()
+        };
+        let receiver = open_question(&mut app, request, timed_policy(10), t0);
+        // 冻结期间计时暂停，审批界面的硬打断由后续测试覆盖；这里让审批到达并恢复。
+        let frozen_at = t0 + Duration::from_secs(4);
+        let started = Instant::now();
+        loop {
+            super::drain_approval_requests(&mut app, Some(&channel), frozen_at);
+            if app.pending_approval.is_some() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+        let form = app.pending_question.as_ref().expect("frozen question");
+        assert_eq!(form.remaining_at(frozen_at), Duration::from_secs(6));
+        assert!(form.timer_started_at.is_none());
+        // 审批冻结时不会超时。
+        assert!(!super::tick_question_timeout(
+            &mut app,
+            frozen_at + Duration::from_secs(100)
+        ));
+        // 审批优先展示，问题面板隐藏。
+        let text = render_tui_text(&app, 80, 24);
+        assert!(text.contains("Approval"));
+        assert!(!text.contains("Question 1/1"));
+
+        let (commands, _receiver) = mpsc::channel();
+        super::route_key(
+            &mut app,
+            question_key(KeyCode::Char('y')),
+            &commands,
+            Some(&channel),
+        );
+        let approval = waiting.join().expect("approval thread");
+        assert!(matches!(
+            approval,
+            dilu_core::approval::PromptOutcome::Approved
+        ));
+        assert!(app.pending_approval.is_none());
+        let form = app.pending_question.as_ref().expect("resumed question");
+        let resumed_at = form.timer_started_at.expect("timer resumed");
+        assert_eq!(
+            form.remaining_at(resumed_at + Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+        assert!(!super::tick_question_timeout(
+            &mut app,
+            resumed_at + Duration::from_secs(5)
+        ));
+        assert!(super::tick_question_timeout(
+            &mut app,
+            resumed_at + Duration::from_secs(6)
+        ));
+        assert_eq!(
+            receiver.try_recv().expect("timeout outcome"),
+            UserQuestionOutcome::RecommendedTimeout
+        );
+    }
+
+    #[test]
+    fn hard_interrupt_cancels_question_then_triggers_interrupt() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState {
+            input: "draft".to_string(),
+            busy: true,
+            ..AppState::default()
+        };
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+        let receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        let (commands, _receiver) = mpsc::channel();
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &commands,
+            None,
+        );
+        assert!(handle.is_triggered());
+        assert!(app.pending_question.is_none());
+        assert_eq!(app.input, "draft");
+        assert_eq!(
+            receiver.try_recv().expect("cancel outcome"),
+            UserQuestionOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn mouse_clicks_route_only_to_visible_question_surface() {
+        use ratatui::layout::Rect;
+
+        let area = Rect::new(0, 0, 80, 24);
+        let click = |column: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick many",
+                    "multi_select": true,
+                    "options": [
+                        {"id": "a", "label": "Alpha"},
+                        {"id": "b", "label": "Beta"}
+                    ]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        let geometry = super::question_geometry(
+            super::layout_areas(area, &app)[2],
+            app.pending_question.as_ref().expect("form"),
+        );
+        let first = geometry.option_rows[0].0;
+        let second = geometry.option_rows[1].0;
+        super::route_mouse(&mut app, click(first.x + 2, first.y), area, None);
+        super::route_mouse(&mut app, click(second.x + 2, second.y), area, None);
+        let form = app.pending_question.as_ref().expect("still multi");
+        assert_eq!(form.selected, vec![true, true]);
+
+        let other = geometry.other_row.expect("other row");
+        super::route_mouse(&mut app, click(other.x + 2, other.y), area, None);
+        let form = app.pending_question.as_ref().expect("focused other");
+        assert_eq!(form.focus, super::QuestionFocus::Fields);
+        assert_eq!(form.cursor, 2);
+        send_question_keys(&mut app, &[KeyCode::Char('h'), KeyCode::Char('i')]);
+        let geometry = super::question_geometry(
+            super::layout_areas(area, &app)[2],
+            app.pending_question.as_ref().expect("form"),
+        );
+        let submit = geometry.confirm.expect("submit");
+        super::route_mouse(&mut app, click(submit.x + 1, submit.y), area, None);
+        let UserQuestionOutcome::Answered { answers } = receiver.try_recv().expect("mouse submit")
+        else {
+            panic!("expected answered outcome");
+        };
+        assert_eq!(answers[0].selected, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(answers[0].other.as_deref(), Some("hi"));
+
+        // 单选点击选项立即前进；冻结在审批下时不接收任何点击。
+        let request = question_request(
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": "First",
+                        "options": [
+                            {"id": "a", "label": "A"},
+                            {"id": "b", "label": "B"}
+                        ]
+                    },
+                    {
+                        "question": "Second",
+                        "options": [{"id": "c", "label": "C"}]
+                    }
+                ]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        let geometry = super::question_geometry(
+            super::layout_areas(area, &app)[2],
+            app.pending_question.as_ref().expect("form"),
+        );
+        let second_option = geometry.option_rows[1].0;
+        super::route_mouse(
+            &mut app,
+            click(second_option.x + 2, second_option.y),
+            area,
+            None,
+        );
+        assert_eq!(app.pending_question.as_ref().expect("next").current, 1);
+
+        let Some(form) = app.pending_question.as_mut() else {
+            return;
+        };
+        form.other = "kept".to_string();
+        app.pending_approval = Some("approval".to_string());
+        let geometry = super::question_geometry(
+            super::layout_areas(area, &app)[2],
+            app.pending_question.as_ref().expect("frozen"),
+        );
+        // 点击原本会取消的 Cancel 区也不生效：冻结问题不接收点击。
+        let cancel = geometry.cancel.expect("cancel");
+        super::route_mouse(&mut app, click(cancel.x + 1, cancel.y), area, None);
+        let frozen = app.pending_question.as_ref().expect("still frozen");
+        assert_eq!(frozen.current, 1);
+        assert_eq!(frozen.other, "kept");
+    }
+
+    #[test]
+    fn ctrl_c_first_press_and_ctrl_i_cancel_question_then_interrupt() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState {
+            input: "draft".to_string(),
+            busy: true,
+            ..AppState::default()
+        };
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+        let receiver = open_question(
+            &mut app,
+            request.clone(),
+            wait_forever_policy(),
+            Instant::now(),
+        );
+        let (commands, _receiver) = mpsc::channel();
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+            None,
+        );
+        assert!(handle.is_triggered());
+        assert!(app.pending_question.is_none());
+        assert!(app.busy);
+        assert!(!app.should_quit);
+        assert_eq!(app.input, "draft");
+        assert_eq!(
+            receiver.try_recv().expect("cancel outcome"),
+            UserQuestionOutcome::Cancelled
+        );
+        assert!(app.status.contains("Ctrl+C again"));
+        // 第二次 Ctrl+C 仍按既有两段式退出。
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &commands,
+            None,
+        );
+        assert!(app.should_quit);
+        assert!(app.exit_requested);
+
+        // Ctrl+I 同样先取消问题，再触发既有硬打断；问题本身不触发打断。
+        let mut app = AppState {
+            input: "keep".to_string(),
+            busy: true,
+            ..AppState::default()
+        };
+        let handle = dilu_core::agent::InterruptFlag::new();
+        app.interrupt_handle = Some(handle.clone());
+        let receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        super::route_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            &commands,
+            None,
+        );
+        assert!(handle.is_triggered());
+        assert!(app.pending_question.is_none());
+        assert_eq!(app.input, "keep");
+        assert_eq!(
+            receiver.try_recv().expect("cancel outcome"),
+            UserQuestionOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn hard_interrupt_under_approval_declines_approval_and_cancels_question() {
+        use dilu_core::approval::{
+            ApprovalDecision, ApprovalGateway, ApprovalInterceptor, PromptOutcome, PromptRequest,
+        };
+        use dilu_core::tools::PermissionTier;
+        use std::thread;
+        use std::time::Duration;
+
+        struct AskAll;
+        impl ApprovalInterceptor for AskAll {
+            fn decide(
+                &self,
+                _: &dilu_core::tools::ToolAction,
+                _: PermissionTier,
+            ) -> ApprovalDecision {
+                ApprovalDecision::Ask(None)
+            }
+        }
+
+        for key in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let request = question_request(
+                serde_json::json!({
+                    "questions": [{
+                        "question": "Pick",
+                        "options": [{"id": "a", "label": "A"}]
+                    }]
+                }),
+                dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+            );
+            let gate = crate::approval_gate::ApprovalGate::for_test(Box::new(AskAll), 1);
+            let channel = gate.test_channel();
+            let waiting_gate = Arc::clone(&gate);
+            let waiting = thread::spawn(move || {
+                ApprovalGateway::prompt(
+                    waiting_gate.as_ref(),
+                    PromptRequest {
+                        action_kind: "test".to_string(),
+                        target_digest: None,
+                        summary: "write a file".to_string(),
+                        rationale: None,
+                    },
+                )
+            });
+            let mut app = AppState {
+                busy: true,
+                ..AppState::default()
+            };
+            let interrupt = dilu_core::agent::InterruptFlag::new();
+            app.interrupt_handle = Some(interrupt.clone());
+            let receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+            let started = Instant::now();
+            loop {
+                super::drain_approval_requests(&mut app, Some(&channel), Instant::now());
+                if app.pending_approval.is_some() {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(1));
+                thread::yield_now();
+            }
+            let (commands, _receiver) = mpsc::channel();
+            super::route_key(&mut app, key, &commands, Some(&channel));
+            let outcome = waiting.join().expect("approval thread");
+            assert!(matches!(outcome, PromptOutcome::Declined));
+            assert!(app.pending_approval.is_none());
+            assert!(app.pending_question.is_none());
+            assert!(interrupt.is_triggered());
+            assert_eq!(
+                receiver.try_recv().expect("cancel outcome"),
+                UserQuestionOutcome::Cancelled
+            );
+            // 第二次 Ctrl+C 才退出，与既有两段式一致。
+            if key.code == KeyCode::Char('c') {
+                assert!(!app.should_quit);
+                super::route_key(&mut app, key, &commands, Some(&channel));
+                assert!(app.should_quit);
+            }
+        }
+    }
+
+    #[test]
+    fn question_arrival_during_pending_or_frozen_state_replies_busy() {
+        use dilu_core::user_question::UserQuestionGateway;
+        use std::thread;
+        use std::time::Duration;
+
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "A"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let state = Arc::new(crate::question_gate::InteractionState::default());
+        let gate = Arc::new(crate::question_gate::QuestionGate::new(
+            wait_forever_policy(),
+            state,
+        ));
+        let channel = Arc::clone(&gate).channel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiting_request = request.clone();
+        let waiting = thread::spawn(move || waiting_gate.ask("first", waiting_request));
+        let mut app = AppState::default();
+        let started = Instant::now();
+        loop {
+            super::drain_question_requests(&mut app, Some(&channel), Instant::now());
+            if app.pending_question.is_some() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+        // 问题待答时第二个请求立即 Busy；冻结期间同样 Busy。
+        assert_eq!(
+            gate.ask("second", request.clone()),
+            UserQuestionOutcome::Busy
+        );
+        app.pending_approval = Some("approval".to_string());
+        assert_eq!(gate.ask("third", request), UserQuestionOutcome::Busy);
+        app.pending_approval = None;
+        super::settle_question(&mut app, UserQuestionOutcome::Cancelled);
+        assert_eq!(
+            waiting.join().expect("first question"),
+            UserQuestionOutcome::Cancelled
+        );
     }
 }

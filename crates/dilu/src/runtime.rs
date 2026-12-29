@@ -17,6 +17,7 @@ use dilu_session::SessionError;
 use crate::approval_gate::{ApprovalChannel, ApprovalGate};
 use crate::config::{McpConnectOutcome, RegistryBuildError, RuntimeConfig};
 use crate::pair_rollback::{pair_rollback_notice, persist_file_anchor};
+use crate::question_gate::{InteractionState, QuestionChannel, QuestionGate};
 use crate::sandbox_setup::sandbox_startup_warnings;
 use crate::session_journal::{SessionJournal, journal_poisoned};
 use crate::tui::{BackendError, ConversationBackend};
@@ -157,6 +158,8 @@ pub struct RuntimeBackend {
     /// 审批门（approval-engine）：Some 时执行类动作经拦截器收紧，Ask 经网关问 UI；
     /// None = off 模式，行为与旧版完全一致。
     approval: Option<Arc<ApprovalGate>>,
+    /// 问题网关（ask-user-question）：根交互会话注入，等待策略来自同一份配置。
+    question_gate: Arc<QuestionGate>,
     /// 共享授权缓存代（approval-cache 场景 3）：透传给 AgentLoop，
     /// plugin_manager 启停插件时 invalidate_all 即时失效进程内批准。
     approval_cache: Option<Arc<dilu_core::approval::ApprovalCacheState>>,
@@ -369,6 +372,8 @@ impl RuntimeBackend {
         // 共享授权缓存代（approval-cache 场景 3）：宿主持一份 Arc，
         // plugin_manager 停用/启用插件时 invalidate_all 即时失效进程内批准。
         let approval_cache = Arc::new(dilu_core::approval::ApprovalCacheState::load(&workspace));
+        let interaction_state = Arc::new(InteractionState::default());
+        let approval_state = Arc::clone(&interaction_state);
         let approval = config
             .build_approval_interceptor(
                 &workspace,
@@ -376,8 +381,13 @@ impl RuntimeBackend {
                 Some(&approval_cache),
             )
             .map(|interceptor| {
-                interceptor
-                    .map(|inner| Arc::new(ApprovalGate::new(inner, config.approval_timeout_secs())))
+                interceptor.map(|inner| {
+                    Arc::new(ApprovalGate::new_with_state(
+                        inner,
+                        config.approval_timeout_secs(),
+                        Arc::clone(&approval_state),
+                    ))
+                })
             });
         let approval = match approval {
             Ok(approval) => approval,
@@ -389,6 +399,10 @@ impl RuntimeBackend {
                 None
             }
         };
+        let question_gate = Arc::new(QuestionGate::new(
+            config.question_policy(),
+            interaction_state,
+        ));
         Ok((
             Self {
                 registry,
@@ -421,6 +435,7 @@ impl RuntimeBackend {
                 interrupt_flag: Mutex::new(None),
                 pending_injections: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 approval,
+                question_gate,
                 approval_cache: Some(approval_cache),
                 headless_event_sink: None,
                 task_budget: None,
@@ -449,6 +464,11 @@ impl RuntimeBackend {
         self.approval
             .as_ref()
             .map(|gate| Arc::clone(gate).channel())
+    }
+
+    /// 问题问答桥句柄：run_tui 启动时取一次（拿走请求端）。
+    pub fn question_channel(&self) -> QuestionChannel {
+        Arc::clone(&self.question_gate).channel()
     }
 
     /// 测试注入审批门（file-pair-rollback 3.2）。
@@ -536,6 +556,10 @@ impl ConversationBackend for RuntimeBackend {
         self.approval
             .as_ref()
             .map(|gate| Arc::clone(gate).channel())
+    }
+
+    fn question_channel(&self) -> Option<QuestionChannel> {
+        Some(RuntimeBackend::question_channel(self))
     }
 
     fn respond(&mut self, prompt: String) -> Result<String, BackendError> {
@@ -833,6 +857,14 @@ impl RuntimeBackend {
                 agent.with_approval_opt(Some(interceptor), None)
             }
             None => agent,
+        };
+        // 问题网关只注入交互式根会话；headless / btw / 子代理没有网关。
+        let agent = if interactive {
+            let gateway: Arc<dyn dilu_core::user_question::UserQuestionGateway> =
+                Arc::clone(&self.question_gate) as _;
+            agent.with_question_gateway_opt(Some(gateway))
+        } else {
+            agent.with_question_gateway_opt(None)
         };
         // 共享缓存代透传（approval-cache 场景 3）：plugin_manager 启停时失效。
         let agent = match self.approval_cache.as_ref() {

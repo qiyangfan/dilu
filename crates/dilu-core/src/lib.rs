@@ -18,6 +18,7 @@ pub mod tools;
 pub mod trace;
 pub mod trust;
 pub mod usage;
+pub mod user_question;
 pub(crate) mod virtual_tools;
 
 use std::collections::{BTreeMap, BTreeSet};

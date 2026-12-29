@@ -442,3 +442,62 @@ fn code_mode_entry_is_denied_for_read_only_tier() {
         "read-only tier must not enter the sandbox: {result:?}"
     );
 }
+
+/// 交互能力工具在 call_tool 门面授权/执行前拒绝：不阻塞、不触碰网关，
+/// 返回稳定错误码，且结果 JSON 兼容既有 error 字段。
+#[test]
+fn interactive_tool_is_rejected_before_facade_execution() -> std::io::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use dilu_core::tools::AskUserQuestionTool;
+    use dilu_core::user_question::{
+        QUESTION_ERROR_INTERACTIVE_INPUT_UNAVAILABLE, UserQuestionGateway, UserQuestionOutcome,
+        UserQuestionPolicy, UserQuestionRequest,
+    };
+
+    struct CountingGateway(Arc<AtomicUsize>);
+    impl UserQuestionGateway for CountingGateway {
+        fn policy(&self) -> UserQuestionPolicy {
+            UserQuestionPolicy::default()
+        }
+        fn ask(&self, _: &str, _: UserQuestionRequest) -> UserQuestionOutcome {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            UserQuestionOutcome::Cancelled
+        }
+    }
+
+    let ws = TempWorkspace::new()?;
+    let mut registry = PluginRegistry::default();
+    registry
+        .register(AskUserQuestionTool)
+        .map_err(std::io::Error::other)?;
+    let registry = Arc::new(registry);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let context = ToolContext::build(
+        &ws.0,
+        Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution)),
+    )
+    .with_question_gateway_opt(Some(Arc::new(CountingGateway(Arc::clone(&asked)))))
+    .finish()
+    .expect("context");
+    let tool = attached_tool(&registry).expect("tool");
+    let started = Instant::now();
+    let result = tool_result(tool.execute(
+        &json!({"code": "call_tool('ask_user_question', JSON.stringify({questions:[{question:'Pick',options:[{id:'a',label:'A'}]}]}))"}),
+        &context,
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        result["code"],
+        json!(QUESTION_ERROR_INTERACTIVE_INPUT_UNAVAILABLE)
+    );
+    assert!(
+        result["error"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert_eq!(asked.load(Ordering::Relaxed), 0);
+    Ok(())
+}

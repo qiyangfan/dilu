@@ -19,6 +19,7 @@ pub(super) struct VirtualDeps<'a> {
     pub approval_interceptor: Option<&'a dyn crate::approval::ApprovalInterceptor>,
     pub approval_gateway: Option<&'a dyn crate::approval::ApprovalGateway>,
     pub approval_cache: Option<&'a crate::approval::ApprovalCacheState>,
+    pub question_gateway_available: bool,
 }
 
 /// plugin_manager 执行：list / enable / disable。改工具面必须过执行类审批；
@@ -114,6 +115,13 @@ pub(super) fn execute_virtual_tool(
     if let Some(allowlist) = deps.tool_allowlist {
         definitions.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
     }
+    if !deps.question_gateway_available {
+        definitions.retain(|definition| {
+            deps.registry
+                .tool(&definition.name)
+                .is_none_or(|tool| !tool.requires_interaction())
+        });
+    }
     let payload = if name == "tool_catalog" {
         serde_json::to_value(&definitions).unwrap_or_else(|_| Value::Array(vec![]))
     } else {
@@ -144,6 +152,20 @@ pub(super) fn tool_error_message(call_id: &str, error: &str) -> Message {
     Message {
         role: Role::Tool,
         content: json!({"error": error}).to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_owned()),
+    }
+}
+
+/// 带类型化错误码的工具错误消息；无 code 时保持既有 `{"error":...}` 形状。
+pub(super) fn tool_error_message_typed(call_id: &str, error: &crate::tools::ToolError) -> Message {
+    let mut payload = json!({"error": error.to_string()});
+    if let Some(code) = error.code() {
+        payload["code"] = Value::String(code.to_owned());
+    }
+    Message {
+        role: Role::Tool,
+        content: payload.to_string(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
     }

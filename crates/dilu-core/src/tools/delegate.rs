@@ -796,6 +796,7 @@ impl Tool for DelegateTool {
                 return Err(ToolError {
                     kind: error.kind,
                     detail: Some(message),
+                    code: error.code,
                 });
             }
         };
@@ -1142,7 +1143,11 @@ mod tests {
     /// 角色指令，系统上下文保持通用形态。
     #[test]
     fn no_profile_means_no_role_instruction() {
-        // SAFETY: 同上，测试内串行清理。
+        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释），否则并发测试会读到被清空的环境。
+        let _env_guard = PROMPTS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: 同上，持锁期间独占环境变量。
         unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
         // resolve_profile_instruction 只在 profile 存在时被调用（run 内分支），
         // 此处断言装配面：None 分支不产生指令（由 run 路径的 match None => agent 保证）。
@@ -2972,4 +2977,168 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
         "background child must inherit the background task table"
     );
     Ok(())
+}
+
+/// ask-user-question 2.2：子代理不继承问题网关——即使父 Agent 有网关，
+/// 子请求工具面仍隐藏交互工具，直接调用返回 interactive_input_unavailable。
+#[test]
+fn subagent_does_not_inherit_question_gateway() {
+    use crate::user_question::{
+        UserQuestionGateway, UserQuestionOutcome, UserQuestionPolicy, UserQuestionRequest,
+    };
+    use crate::{
+        ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
+        ProviderId, ToolCall,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    struct ScriptProvider {
+        responses: StdArc<StdMutex<VecDeque<ModelResponse>>>,
+        requests: StdArc<StdMutex<Vec<ModelRequest>>>,
+    }
+    impl NativePlugin for ScriptProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.question_child",
+                permissions: &[],
+            }
+        }
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+    impl Provider for ScriptProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAiChat
+        }
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            self.requests
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .push(request.clone());
+            self.responses
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            ModelMetadata::default()
+        }
+    }
+
+    struct ParentGateway(StdArc<AtomicUsize>);
+    impl UserQuestionGateway for ParentGateway {
+        fn policy(&self) -> UserQuestionPolicy {
+            UserQuestionPolicy::default()
+        }
+        fn ask(&self, _: &str, _: UserQuestionRequest) -> UserQuestionOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            UserQuestionOutcome::Cancelled
+        }
+    }
+
+    let responses = StdArc::new(StdMutex::new(VecDeque::from([
+        ModelResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "parent-delegate".to_owned(),
+                name: "delegate".to_owned(),
+                arguments: json!({"prompt": "try asking"}),
+                provider_metadata: None,
+            }],
+            usage: None,
+        },
+        ModelResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "child-ask".to_owned(),
+                name: "ask_user_question".to_owned(),
+                arguments: json!({"questions":[{"question":"Pick","options":[{"id":"a","label":"A"}]}]}),
+                provider_metadata: None,
+            }],
+            usage: None,
+        },
+        ModelResponse {
+            text: "sub done".to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+        },
+        ModelResponse {
+            text: "parent done".to_owned(),
+            tool_calls: Vec::new(),
+            usage: None,
+        },
+    ])));
+    let requests = StdArc::new(StdMutex::new(Vec::new()));
+    let mut registry = crate::plugins::PluginRegistry::default();
+    registry
+        .register(ScriptProvider {
+            responses,
+            requests: StdArc::clone(&requests),
+        })
+        .unwrap_or_else(|_| unreachable!("provider registered"));
+    registry
+        .register(crate::tools::AskUserQuestionTool)
+        .unwrap_or_else(|_| unreachable!("question tool registered"));
+    let runner = StdArc::new(SubagentRunner::new(std::env::temp_dir()));
+    let delegate = DelegateTool::new(StdArc::clone(&runner), "provider.question_child", "model");
+    registry
+        .register(delegate)
+        .unwrap_or_else(|_| unreachable!("delegate registered"));
+    let registry = StdArc::new(registry);
+    assert!(runner.attach(StdArc::clone(&registry)), "attach once");
+
+    let gateway_calls = StdArc::new(AtomicUsize::new(0));
+    let gateway: StdArc<dyn UserQuestionGateway> =
+        StdArc::new(ParentGateway(StdArc::clone(&gateway_calls)));
+    let agent = AgentLoop::new(
+        "provider.question_child",
+        "model",
+        registry,
+        std::env::temp_dir(),
+        StdArc::new(crate::tools::ApplicationAuthorizer::new(
+            PermissionTier::CommandExecution,
+        )),
+    )
+    .with_delegation_depth(0)
+    .with_question_gateway_opt(Some(gateway));
+    let mut journal = MemoryJournal::default();
+    let answer = agent
+        .respond("delegate something".to_owned(), &mut journal)
+        .unwrap_or_else(|_| unreachable!("agent answered"));
+    assert_eq!(answer, "parent done");
+
+    let captured = requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        captured[0]
+            .tools
+            .iter()
+            .any(|definition| definition.name == "ask_user_question"),
+        "parent with gateway sees the tool"
+    );
+    assert!(
+        !captured[1]
+            .tools
+            .iter()
+            .any(|definition| definition.name == "ask_user_question"),
+        "child must not see interactive tool"
+    );
+    let child_tool_result = captured[2]
+        .messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("child-ask"))
+        .unwrap_or_else(|| unreachable!("child tool result present"));
+    assert!(
+        child_tool_result
+            .content
+            .contains("interactive_input_unavailable"),
+        "child receives typed unavailable error: {}",
+        child_tool_result.content
+    );
+    assert_eq!(gateway_calls.load(Ordering::SeqCst), 0);
 }

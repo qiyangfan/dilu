@@ -14,6 +14,7 @@ pub enum PluginPermission {
     CommandExecution,
     NetworkAccess,
     ReadContextControl,
+    UserInteraction,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

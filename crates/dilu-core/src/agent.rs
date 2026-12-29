@@ -196,6 +196,8 @@ pub struct AgentLoop {
     summary_fallback: Arc<std::sync::OnceLock<Arc<Mutex<Option<SummaryFallback>>>>>,
     /// Ask 升级的用户询问网关；None = Ask 直接拒绝（fail closed）。
     approval_gateway: Option<Arc<dyn crate::approval::ApprovalGateway>>,
+    /// 结构化用户提问网关；仅交互式根会话注入，子代理/headless 不继承。
+    question_gateway: Option<Arc<dyn crate::user_question::UserQuestionGateway>>,
     /// 共享授权缓存代（approval-cache 场景 3）：plugin_manager 停用/启用插件时
     /// 调 invalidate_all，让已批准动作立即重新询问；None = 缓存不接进程内失效。
     approval_cache: Option<Arc<crate::approval::ApprovalCacheState>>,
@@ -238,6 +240,7 @@ impl AgentLoop {
             tool_allowlist: None,
             approval_interceptor: None,
             approval_gateway: None,
+            question_gateway: None,
             approval_cache: None,
             file_touches: None,
             summary_fallback: Arc::new(std::sync::OnceLock::new()),
@@ -262,6 +265,15 @@ impl AgentLoop {
     ) -> Self {
         self.approval_interceptor = interceptor;
         self.approval_gateway = gateway;
+        self
+    }
+
+    /// 结构化用户提问网关：仅交互式根会话注入；None 时 ask_user_question 不可见/不可调用。
+    pub fn with_question_gateway_opt(
+        mut self,
+        gateway: Option<Arc<dyn crate::user_question::UserQuestionGateway>>,
+    ) -> Self {
+        self.question_gateway = gateway;
         self
     }
 
@@ -301,6 +313,13 @@ impl AgentLoop {
         let mut all = self.registry.tool_definitions();
         if let Some(allowlist) = self.tool_allowlist.as_ref() {
             all.retain(|definition| allowlist.iter().any(|name| name == &definition.name));
+        }
+        if self.question_gateway.is_none() {
+            all.retain(|definition| {
+                self.registry
+                    .tool(&definition.name)
+                    .is_none_or(|tool| !tool.requires_interaction())
+            });
         }
         // plugin_manager 不进注册表；仍按 allowlist 控制可见面与执行面一致。
         if self
@@ -1166,7 +1185,9 @@ impl AgentLoop {
         let builder = builder.with_project_instructions_opt(self.project_instructions.clone());
         let builder = builder
             .with_approval_opt(self.approval_interceptor.clone())
-            .with_approval_gateway_opt(self.approval_gateway.clone());
+            .with_approval_gateway_opt(self.approval_gateway.clone())
+            .with_question_gateway_opt(self.question_gateway.clone())
+            .with_call_id(call_id.to_owned());
         let context = match builder.finish() {
             Ok(context) => context,
             Err(_) => return tool_error_message(call_id, "The selected workspace is unavailable."),
@@ -1179,7 +1200,7 @@ impl AgentLoop {
                     Err(error) => tool_error_message(call_id, &error.to_string()),
                 }
             }
-            Err(error) => tool_error_message(call_id, &error.to_string()),
+            Err(error) => crate::virtual_tools::tool_error_message_typed(call_id, &error),
         }
     }
 
@@ -1257,6 +1278,7 @@ impl AgentLoop {
             approval_interceptor: self.approval_interceptor.as_deref(),
             approval_gateway: self.approval_gateway.as_deref(),
             approval_cache: self.approval_cache.as_deref(),
+            question_gateway_available: self.question_gateway.is_some(),
         }
     }
 
@@ -4446,6 +4468,234 @@ mod tests {
                 .count(),
             before
         );
+        Ok(())
+    }
+
+    struct CountingQuestionGateway {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::user_question::UserQuestionGateway for CountingQuestionGateway {
+        fn policy(&self) -> crate::user_question::UserQuestionPolicy {
+            crate::user_question::UserQuestionPolicy::default()
+        }
+
+        fn ask(
+            &self,
+            _: &str,
+            request: crate::user_question::UserQuestionRequest,
+        ) -> crate::user_question::UserQuestionOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let answers = request
+                .questions
+                .iter()
+                .map(|_| crate::user_question::UserQuestionAnswer {
+                    selected: vec!["a".to_owned()],
+                    other: None,
+                })
+                .collect();
+            crate::user_question::UserQuestionOutcome::Answered { answers }
+        }
+    }
+
+    fn question_agent_fixture(
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        call: ToolCall,
+        extra_tools: usize,
+    ) -> Arc<PluginRegistry> {
+        let provider = MockProvider {
+            responses: Mutex::new(VecDeque::from([
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![call],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_owned(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ])),
+            requests,
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("provider registered");
+        registry
+            .register(crate::tools::AskUserQuestionTool)
+            .expect("question tool registered");
+        registry
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))
+            .expect("probe registered");
+        for index in 0..extra_tools {
+            registry
+                .register(ProbeToolNamed {
+                    name: Box::leak(format!("question_filler_{index}").into_boxed_str()),
+                })
+                .expect("filler registered");
+        }
+        Arc::new(registry)
+    }
+
+    #[test]
+    fn interaction_tool_visible_only_with_gateway_and_searchable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 有网关 + 目录模式：搜索结果包含交互工具。
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = question_agent_fixture(
+            requests.clone(),
+            ToolCall {
+                id: "search-1".to_owned(),
+                name: "tool_search".to_owned(),
+                arguments: json!({"query": "ask_user_question"}),
+                provider_metadata: None,
+            },
+            11,
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gateway: Arc<dyn crate::user_question::UserQuestionGateway> =
+            Arc::new(CountingQuestionGateway {
+                calls: Arc::clone(&calls),
+            });
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_visible_tools(super::VisibleTools::CatalogWithSearch)
+        .with_question_gateway_opt(Some(gateway));
+        let mut journal = MemoryJournal::default();
+        assert_eq!(agent.respond("go".to_owned(), &mut journal)?, "done");
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert!(
+            captured[0]
+                .tools
+                .iter()
+                .any(|definition| definition.name == "tool_search")
+        );
+        let search_reply = journal
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("search-1"))
+            .ok_or_else(|| std::io::Error::other("missing search reply"))?;
+        let definitions: Value = serde_json::from_str(&search_reply.content)?;
+        assert!(definitions.as_array().is_some_and(|definitions| {
+            definitions
+                .iter()
+                .any(|definition| definition["name"] == "ask_user_question")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn interaction_tool_hidden_without_gateway_and_direct_call_is_typed_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = question_agent_fixture(
+            requests.clone(),
+            ToolCall {
+                id: "ask-1".to_owned(),
+                name: "ask_user_question".to_owned(),
+                arguments: json!({"questions":[{"question":"Pick one","options":[{"id":"a","label":"A"}]}]}),
+                provider_metadata: None,
+            },
+            0,
+        );
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        );
+        let mut journal = MemoryJournal::default();
+        assert_eq!(agent.respond("go".to_owned(), &mut journal)?, "done");
+        let captured = requests
+            .lock()
+            .map_err(|_| std::io::Error::other("request lock poisoned"))?;
+        assert!(
+            !captured[0]
+                .tools
+                .iter()
+                .any(|definition| definition.name == "ask_user_question")
+        );
+        let reply = journal
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("ask-1"))
+            .ok_or_else(|| std::io::Error::other("missing ask reply"))?;
+        let payload: Value = serde_json::from_str(&reply.content)?;
+        assert_eq!(payload["code"], "interactive_input_unavailable");
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_tool_use_veto_blocks_question_before_gateway() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = question_agent_fixture(
+            requests,
+            ToolCall {
+                id: "ask-1".to_owned(),
+                name: "ask_user_question".to_owned(),
+                arguments: json!({"questions":[{"question":"Pick one","options":[{"id":"a","label":"A"}]}]}),
+                provider_metadata: None,
+            },
+            0,
+        );
+        let script = workspace.0.join("deny-question.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 2\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let hooks_config = crate::hooks::load_hooks_config_for_test(&format!(
+            r#"[{{"on":"pre_tool_use","match":"ask_user_question","command":["{}"]}}]"#,
+            script.display()
+        ));
+        let mut bus = crate::events::EventBus::new();
+        crate::hooks::attach_hooks(
+            &mut bus,
+            crate::hooks::HookSubscriber::new(
+                hooks_config,
+                crate::tools::PermissionTier::CommandExecution,
+            ),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gateway: Arc<dyn crate::user_question::UserQuestionGateway> =
+            Arc::new(CountingQuestionGateway {
+                calls: Arc::clone(&calls),
+            });
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_event_bus(Arc::new(bus))
+        .with_question_gateway_opt(Some(gateway));
+        let mut journal = MemoryJournal::default();
+        assert_eq!(agent.respond("go".to_owned(), &mut journal)?, "done");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reply = journal
+            .messages
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("ask-1"))
+            .ok_or_else(|| std::io::Error::other("missing veto reply"))?;
+        assert!(reply.content.contains("Blocked by pre_tool_use hook"));
         Ok(())
     }
 }

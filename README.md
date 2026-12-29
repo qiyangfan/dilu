@@ -48,6 +48,16 @@ dilu
 - `Ctrl+B`：发送 `btw` 旁问；`Ctrl+G`：召回 `btw` 旁问；`Ctrl+U`：撤回最近一条用户消息；`Ctrl+W`：用输入框内容编辑最近一条用户消息；`Ctrl+F` / `Ctrl+E` / `Ctrl+R`：分叉 / 导出 / 回溯
 - 排队消息：busy 时输入 `Enter` 入队，工具边界注入或回合后接续投递
 
+### 问题面板（ask_user_question）
+
+模型需要澄清时会在决策区显示问题面板，与审批面板互斥；审批到达时问题状态和剩余时间冻结，审批结束后恢复。
+
+- 键位：`↑` / `↓` 移动选项或 `Other`，`Space` 切换多选；单选 `Enter` 选中并确认，多选 `Enter` 确认当前题；`Other` 直接输入文本（最多 4000 个 Unicode 标量，纯空白不提交）；`Tab` / `Shift+Tab` 在选项、`Confirm` / `Submit`、`Cancel` 间移动，`Enter` 触发当前控件。面板严格向前，已确认的题不能返回修改。
+- 鼠标：单击单选即确认，多选单击切换；点击 `Other` 聚焦，点击 `Confirm` / `Submit` / `Cancel` 执行对应动作。
+- 取消：`Cancel` 只取消当前问题并让回合继续；`Esc` / `Ctrl+I` / `Ctrl+C` 取消当前问题后继续硬打断回合；问题待答时不打开用量面板（`Ctrl+O` 被忽略）。
+- 等待策略：默认 `DILU_USER_QUESTION_WAIT_MODE=wait_forever` 永久等待，没有超时；设为 `recommended_after_timeout` 时，`DILU_USER_QUESTION_TIMEOUT_SECS` 控制整组问题的超时秒数（默认 300，必须为 `1..=3600` 的整数，非法值启动失败）。定时模式会在界面上标记推荐项但从不预选，到期后丢弃整份未提交答卷，只按各题显式推荐项结算并标记 `recommended_timeout`。
+- 隐私与界限：问题和答案会写入本地会话记录、发送给当前模型，不是安全输入框；模型被要求不要索取密码、API key、token 等凭据，请不要在 `Other` 或回答里填写凭据。`dilu run`、btw、子代理和 code mode `call_tool` 不提供此工具。
+
 ## 用量显示
 
 底栏显示最近一次完成 provider 请求的可选摘要，`Ctrl+O` 面板列出当前进程的逐请求与累计用量与费用。token 数值只取 provider 回报的 usage，缺失时显示未知，不做本地 token 估算也不按零累计；总量已包含缓存读写与 reasoning 子集，子集不重复相加。

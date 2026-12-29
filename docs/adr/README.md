@@ -29,6 +29,7 @@
 | [0025](0025-context-guard-tier.md) | 上下文守护层：硬窗口前的确定性轮次移出，无可移时显式报错终止 | 已接受（2026-12-27） |
 | [0026](0026-provider-ureq3-native-tls.md) | provider 使用 ureq 3.6.0 与 native-tls-no-default 系统证书校验 | 已接受（2026-12-27，补记 98dcb20 已落地翻转） |
 | [0027](0027-plugin-permission-metadata.md) | 插件权限声明面降级为声明性元数据，授权锚定动作面 | 已接受（2026-12-27，推翻 ADR-0016 决策 4 接线方向） |
+| [0028](0028-user-question-channel-unattended-policy.md) | 问答面与审批授权面分离、无人值守不代答、交互提问默认无限等待 | 已接受（2026-12-29） |
 
 约定：
 

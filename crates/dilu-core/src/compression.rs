@@ -1684,6 +1684,7 @@ mod tests {
             Err(ToolError {
                 kind: ToolErrorKind::AuthorizationDenied,
                 detail: None,
+                code: None,
             })
         ));
         assert_eq!(std::fs::read_dir(workspace.path())?.count(), 0);

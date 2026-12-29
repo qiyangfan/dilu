@@ -242,6 +242,15 @@ fn call_tool_entry(
     };
     let context: &ToolContext = unsafe { &*context_ptr };
 
+    // 交互能力工具在授权/执行前拒绝：脚本不得阻塞在用户输入上。
+    if tool.requires_interaction() {
+        return json!({
+            "error": crate::user_question::UserQuestionError::unavailable().message,
+            "code": crate::user_question::QUESTION_ERROR_INTERACTIVE_INPUT_UNAVAILABLE,
+        })
+        .to_string();
+    }
+
     // 授权动作从工具自身推导（Tool::action 单一事实源），None 即 fail closed。
     let Some(action) = tool.action(&args, context) else {
         return format!("{{\"error\":\"cannot authorize tool: {name}\"}}");
@@ -255,7 +264,13 @@ fn call_tool_entry(
         tool.execute_for_code_mode(&args, context, deadline)
     }) {
         Ok(value) => value.to_string(),
-        Err(error) => format!("{{\"error\":\"{error}\"}}"),
+        Err(error) => {
+            let mut payload = json!({"error": error.to_string()});
+            if let Some(code) = error.code() {
+                payload["code"] = Value::String(code.to_owned());
+            }
+            payload.to_string()
+        }
     }
 }
 

@@ -2,7 +2,70 @@
 
 # Built-in Tool Reference
 
-20 tools registered.
+21 tools registered.
+
+### ask_user_question
+
+Ask the user 1 to 4 structured questions when a preference or missing information blocks progress. Bounds: 1-4 questions, up to 8 options per question, question text up to 1000 Unicode scalars, option label up to 200, option id up to 64, and free-text Other up to 4000; unknown fields are rejected and option ids must be non-empty, have no leading or trailing whitespace, be unique case-sensitively, and must not be the reserved word Other (case-insensitive). Never request passwords, API keys, tokens, or other credentials; the interface always allows a free-text Other answer and is not a secure input field. Questions and answers are written to the local session log and sent to the current model. Results are JSON with status answered, recommended_timeout, or cancelled; cancelled is not an answer or an authorization decision. Errors return JSON with an English message and a stable code: invalid_input, interaction_busy, or interactive_input_unavailable.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "multi_select": {
+            "type": "boolean"
+          },
+          "recommended": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "question",
+          "options"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "questions"
+  ],
+  "additionalProperties": false
+}
+```
 
 ### background_status
 

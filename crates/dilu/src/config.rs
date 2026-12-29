@@ -14,12 +14,14 @@ use dilu_core::memory::{MemoryIndexTool, MemoryReadTool, MemoryWriteTool};
 use dilu_core::plugins::{PluginRegistry, PluginRegistryError};
 use dilu_core::symbol::{FindDefinitionTool, FindReferencesTool};
 use dilu_core::tools::delegate::{DelegateTool, SubagentRunner};
+use dilu_core::tools::user_question::AskUserQuestionTool;
 use dilu_core::tools::{
     ApplicationAuthorizer, BackgroundStatusTool, BashTool, ContextCompressTool,
     ContextDecompressTool, ContextSearchTool, ContextStatusTool, DeleteFileTool, EditFileTool,
     PermissionTier, ReadFileTool, RestoreFileTool, SearchFilesTool, WebSearchProvider,
     WebSearchTool, WriteFileTool,
 };
+use dilu_core::user_question::{UserQuestionPolicy, UserQuestionWaitMode};
 use dilu_core::{Provider, ProviderError, ProviderId};
 use dilu_mcp::{McpBridge, McpServerConfig};
 use dilu_providers::{
@@ -33,6 +35,7 @@ const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 
 /// 审批询问超时缺省（design D2）：120 秒。
 const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
+const QUESTION_DEFAULT_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -46,6 +49,8 @@ pub enum ConfigError {
     InvalidMcpServers,
     InvalidApprovalMode,
     InvalidApprovalTimeout,
+    InvalidQuestionWaitMode,
+    InvalidQuestionTimeout,
     InvalidSummaryExecutor,
     InvalidCompressionGateConfig,
     InvalidGuardTierConfig,
@@ -79,6 +84,11 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidApprovalTimeout => formatter
                 .write_str("DILU_APPROVAL_TIMEOUT_SECS must be a positive integer up to 3600"),
+            Self::InvalidQuestionWaitMode => formatter.write_str(
+                "DILU_USER_QUESTION_WAIT_MODE must be wait_forever or recommended_after_timeout",
+            ),
+            Self::InvalidQuestionTimeout => formatter
+                .write_str("DILU_USER_QUESTION_TIMEOUT_SECS must be a positive integer up to 3600"),
             Self::InvalidSummaryExecutor => {
                 formatter.write_str("DILU_SUMMARY_EXECUTOR must be provider or local")
             }
@@ -155,6 +165,7 @@ pub struct RuntimeConfig {
     mcp_servers: Vec<McpServerConfig>,
     approval_mode: ApprovalMode,
     approval_timeout_secs: u64,
+    question_policy: UserQuestionPolicy,
     review_provider: Option<ProviderId>,
     review_model: Option<String>,
     summary_executor: SummaryExecutorChoice,
@@ -287,6 +298,27 @@ impl RuntimeConfig {
             },
             _ => APPROVAL_DEFAULT_TIMEOUT_SECS,
         };
+        // 出现即校验（含空串/纯空白）：这两个变量属于交互提问的安全边界，
+        // 非法值必须启动失败，不静默回落默认等待策略（user-questions spec）。
+        let question_mode = match variables.get("DILU_USER_QUESTION_WAIT_MODE") {
+            None => UserQuestionWaitMode::WaitForever,
+            Some(raw) => match raw.trim() {
+                "wait_forever" => UserQuestionWaitMode::WaitForever,
+                "recommended_after_timeout" => UserQuestionWaitMode::RecommendedAfterTimeout,
+                _ => return Err(ConfigError::InvalidQuestionWaitMode),
+            },
+        };
+        let question_timeout_secs = match variables.get("DILU_USER_QUESTION_TIMEOUT_SECS") {
+            None => QUESTION_DEFAULT_TIMEOUT_SECS,
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(secs) if (1..=3600).contains(&secs) => secs,
+                _ => return Err(ConfigError::InvalidQuestionTimeout),
+            },
+        };
+        let question_policy = UserQuestionPolicy {
+            mode: question_mode,
+            timeout_secs: question_timeout_secs,
+        };
         // 裁判模型缝（design D4）：缺省跟随主 provider/model；
         // 未配的 provider 名报错（fail closed，防静默回落主 provider）。
         let review_provider = match non_empty(variables, "DILU_REVIEW_PROVIDER") {
@@ -321,6 +353,7 @@ impl RuntimeConfig {
             mcp_servers,
             approval_mode,
             approval_timeout_secs,
+            question_policy,
             review_provider,
             review_model,
             summary_executor,
@@ -539,6 +572,7 @@ impl RuntimeConfig {
         registry.register(FindReferencesTool)?;
         registry.register(BashTool::new("bash", self.shell_environment.clone()))?;
         registry.register(BackgroundStatusTool)?;
+        registry.register(AskUserQuestionTool)?;
         // 长期记忆三工具（ADR-0008 最小形态）：读/写主题/重写索引（行数守护在工具内）。
         registry.register(MemoryReadTool)?;
         registry.register(MemoryWriteTool)?;
@@ -603,6 +637,10 @@ impl RuntimeConfig {
 
     pub fn approval_timeout_secs(&self) -> u64 {
         self.approval_timeout_secs
+    }
+
+    pub fn question_policy(&self) -> UserQuestionPolicy {
+        self.question_policy
     }
 
     pub fn review_provider(&self) -> Option<ProviderId> {
@@ -1703,6 +1741,57 @@ mod approval_config_tests {
         );
         assert_eq!(config.review_provider(), None);
         assert_eq!(config.review_model(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn question_policy_defaults_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
+        let defaults = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "k")]))?;
+        assert_eq!(
+            defaults.question_policy().mode,
+            UserQuestionWaitMode::WaitForever
+        );
+        assert_eq!(defaults.question_policy().timeout_secs, 300);
+
+        let configured = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_USER_QUESTION_WAIT_MODE", "recommended_after_timeout"),
+            ("DILU_USER_QUESTION_TIMEOUT_SECS", "12"),
+        ]))?;
+        assert_eq!(
+            configured.question_policy().mode,
+            UserQuestionWaitMode::RecommendedAfterTimeout
+        );
+        assert_eq!(configured.question_policy().timeout_secs, 12);
+
+        let bad_mode = RuntimeConfig::from_env_map(&env(&[
+            ("GEMINI_API_KEY", "k"),
+            ("DILU_USER_QUESTION_WAIT_MODE", "later"),
+        ]));
+        assert!(matches!(
+            bad_mode,
+            Err(ConfigError::InvalidQuestionWaitMode)
+        ));
+        for bad in ["0", "3601", "abc", "", "  "] {
+            let result = RuntimeConfig::from_env_map(&env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("DILU_USER_QUESTION_TIMEOUT_SECS", bad),
+            ]));
+            assert!(
+                matches!(result, Err(ConfigError::InvalidQuestionTimeout)),
+                "value {bad:?}"
+            );
+        }
+        for bad_mode in ["", "  "] {
+            let result = RuntimeConfig::from_env_map(&env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("DILU_USER_QUESTION_WAIT_MODE", bad_mode),
+            ]));
+            assert!(
+                matches!(result, Err(ConfigError::InvalidQuestionWaitMode)),
+                "mode {bad_mode:?}"
+            );
+        }
         Ok(())
     }
 
