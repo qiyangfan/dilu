@@ -21,22 +21,18 @@ use crate::tools::{
 /// 子代理模型轮次预算（design D4，1.4 后语义：TaskBudget 轮次而非单回合工具数）。
 pub const SUBAGENT_TOOL_CALL_LIMIT: usize = 8;
 
-/// 角色提示词目录覆盖环境变量（built-in-subagent-roles 2.2）：
-/// 设值时从该目录读 `<profile-id>.md`，缺失/不可读/非 UTF-8 为类型化配置错误。
-pub const AGENT_PROMPTS_DIR_ENV: &str = "DILU_AGENT_PROMPTS_DIR";
-
 /// 角色指令覆盖文件大小上限；超限按配置错误拒绝，避免大文件撑爆内存。
 pub const MAX_PROFILE_PROMPT_BYTES: usize = 64 * 1024;
 
-/// 解析角色指令（2.1/2.2）：`DILU_AGENT_PROMPTS_DIR` 设值时读覆盖目录的
-/// `<id>.md`（存在但不可读/非 UTF-8 → 类型化错误，在子代理启动前失败）；
-/// 文件不存在回落内置默认；未设环境变量直接用默认。
-pub fn resolve_profile_instruction(profile_id: &str) -> Result<String, String> {
-    let dir = match std::env::var(AGENT_PROMPTS_DIR_ENV) {
-        Ok(dir) if !dir.is_empty() => dir,
-        _ => return Ok(default_profile_prompt(profile_id).to_owned()),
+/// 按显式目录解析角色指令（None = 内置默认）；目录由配置传入，不读取环境变量。
+pub fn resolve_profile_instruction_in(
+    profile_id: &str,
+    dir: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let Some(dir) = dir else {
+        return Ok(default_profile_prompt(profile_id).to_owned());
     };
-    let path = std::path::Path::new(&dir).join(format!("{profile_id}.md"));
+    let path = dir.join(format!("{profile_id}.md"));
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -315,6 +311,7 @@ impl InheritedSeams {
 pub struct SubagentRunner {
     registry: Arc<std::sync::OnceLock<Arc<crate::plugins::PluginRegistry>>>,
     workspace: std::path::PathBuf,
+    prompt_dir: Option<std::path::PathBuf>,
 }
 
 impl SubagentRunner {
@@ -322,7 +319,13 @@ impl SubagentRunner {
         Self {
             registry: Arc::new(std::sync::OnceLock::new()),
             workspace,
+            prompt_dir: None,
         }
+    }
+
+    pub fn with_prompt_dir(mut self, prompt_dir: Option<std::path::PathBuf>) -> Self {
+        self.prompt_dir = prompt_dir;
+        self
     }
 
     /// 冻结注册表；重复 attach 返回 False（首次生效）。
@@ -371,14 +374,16 @@ impl SubagentRunner {
         // 角色指令解析先于预算 fork（评审回归）：解析失败提前返回时，fork 的
         // 预扣必须还没发生，否则父预算被失败路径泄漏。
         let profile_instruction = match profile {
-            Some(profile) => match resolve_profile_instruction(profile.id) {
-                Ok(instruction) => Some(instruction),
-                Err(reason) => {
-                    context.push_delegation_note(format!("profile prompt error: {reason}"));
-                    return Err(ToolError::new(ToolErrorKind::InvalidInput)
-                        .with_message(format!("profile prompt error: {reason}")));
+            Some(profile) => {
+                match resolve_profile_instruction_in(profile.id, self.prompt_dir.as_deref()) {
+                    Ok(instruction) => Some(instruction),
+                    Err(reason) => {
+                        context.push_delegation_note(format!("profile prompt error: {reason}"));
+                        return Err(ToolError::new(ToolErrorKind::InvalidInput)
+                            .with_message(format!("profile prompt error: {reason}")));
+                    }
                 }
-            },
+            }
             None => None,
         };
         // 任务预算（built-in-subagent-roles 1.4 / P1-2）：子代理从父预算 fork
@@ -537,7 +542,7 @@ impl Tool for DelegateTool {
                           review (read-only defect review), implement (write/edit/bash within \
                           parent permissions); unknown or empty ids are rejected before startup. \
                           Role prompts are embedded by default and overridable via \
-                          DILU_AGENT_PROMPTS_DIR."
+                          the configured prompt directory."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
@@ -849,13 +854,6 @@ mod tests {
     use super::*;
     use crate::tools::ApplicationAuthorizer;
 
-    /// 环境变量串行锁：DILU_AGENT_PROMPTS_DIR 是进程级全局，四个测试
-    /// （broken_profile_prompt、profile_prompt_resolution、两个 profiled e2e）
-    /// 都在测试体内 set/remove 并在 run() 深处读取。此前靠进场防御性
-    /// remove_var，并发时仍有窗口（CI 高并行实撞：e2e 读到对方
-    /// "override research"）。持锁贯穿整个测试体（含 run 调用）才真正互斥。
-    static PROMPTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct RecordingSandbox {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -914,10 +912,6 @@ mod tests {
     /// 父预算不被预扣（评审回归：指令解析曾晚于 fork，失败路径泄漏父预算）。
     #[test]
     fn broken_profile_prompt_fails_before_budget_fork() -> Result<(), Box<dyn std::error::Error>> {
-        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
-        let _env_guard = PROMPTS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::agent::TaskBudget;
         use crate::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry};
 
@@ -955,16 +949,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dilu-prompts-broken-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("research.md"), "   \n\t")?;
-        // SAFETY: 单变量、测试内串行；结束前恢复。
-        unsafe { std::env::set_var(AGENT_PROMPTS_DIR_ENV, &dir) };
-
         let parent = TaskBudget::new(Some(1_000), Some(20));
         let authorizer = Arc::new(ApplicationAuthorizer::new(PermissionTier::CommandExecution));
         let context = ToolContext::build(std::env::temp_dir(), authorizer)
             .with_task_budget_opt(Some(std::sync::Arc::clone(&parent)))
             .finish()
             .unwrap();
-        let runner = Arc::new(SubagentRunner::new(std::env::temp_dir()));
+        let runner =
+            Arc::new(SubagentRunner::new(std::env::temp_dir()).with_prompt_dir(Some(dir.clone())));
         let mut registry = PluginRegistry::default();
         registry.register(StubProvider).expect("register stub");
         let registry = Arc::new(registry);
@@ -995,8 +987,6 @@ mod tests {
         // fork 前失败：父预算一个 token、一次轮次都没被预扣。
         assert_eq!(parent.remaining(), (Some(1_000), Some(20)));
 
-        // SAFETY: 恢复环境，避免污染并发测试。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1067,23 +1057,11 @@ mod tests {
 
     /// 角色提示词装载（2.1/2.2）：默认内嵌、目录覆盖、缺失回落、
     /// 不可读/非 UTF-8/空文件类型化报错（在子代理启动前失败）。
-    /// env set/remove 在 edition 2024 下是 unsafe（线程局部安全性）。
-    /// 并发：env 是进程级全局，全部 env 测试经 PROMPTS_ENV_LOCK 全程持锁
-    /// 串行，set/remove 与其他线程的 resolve 不再互踩（CI 曾实撞）。
-    // SAFETY: 持 PROMPTS_ENV_LOCK 期间无其他并发写者；
-    // set/remove 只影响本测试进程内的 resolve 查表路径。
     #[test]
     fn profile_prompt_resolution_defaults_and_overrides() -> Result<(), Box<dyn std::error::Error>>
     {
-        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
-        let _env_guard = PROMPTS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 默认：三角色都有非空内嵌指令；环境变量未设时不走目录。
-        // SAFETY: 单变量、测试内串行，无并发读写（见函数头注释）。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
         for profile in SubagentProfile::ALL {
-            let text = resolve_profile_instruction(profile.id)?;
+            let text = resolve_profile_instruction_in(profile.id, None)?;
             assert!(
                 !text.is_empty(),
                 "default prompt for {} must exist",
@@ -1099,14 +1077,11 @@ mod tests {
         std::fs::write(dir.join("review.md"), [0xff, 0xfe, 0x00])?;
         // 空覆盖文件（含纯空白）：存在但空 → 类型化错误而非裸跑/回落（P1-1）。
         std::fs::write(dir.join("implement.md"), "   \n\t")?;
-        // SAFETY: 同上，测试内串行设置。
-        unsafe { std::env::set_var(AGENT_PROMPTS_DIR_ENV, &dir) };
-
-        let overridden = resolve_profile_instruction("research")?;
+        let overridden = resolve_profile_instruction_in("research", Some(&dir))?;
         assert_eq!(overridden, "override research");
-        let bad = resolve_profile_instruction("review");
+        let bad = resolve_profile_instruction_in("review", Some(&dir));
         assert!(bad.is_err(), "non-UTF-8 override must be a typed error");
-        let empty = resolve_profile_instruction("implement");
+        let empty = resolve_profile_instruction_in("implement", Some(&dir));
         assert!(
             empty.is_err(),
             "empty override must be a typed error, not silent fallback"
@@ -1116,7 +1091,7 @@ mod tests {
             dir.join("research.md"),
             vec![b'x'; MAX_PROFILE_PROMPT_BYTES + 1],
         )?;
-        let oversized = resolve_profile_instruction("research");
+        let oversized = resolve_profile_instruction_in("research", Some(&dir));
         assert!(
             oversized
                 .as_deref()
@@ -1125,7 +1100,7 @@ mod tests {
         );
         std::fs::remove_file(dir.join("research.md"))?;
         std::fs::create_dir(dir.join("research.md"))?;
-        let non_file = resolve_profile_instruction("research");
+        let non_file = resolve_profile_instruction_in("research", Some(&dir));
         assert!(
             non_file
                 .as_deref()
@@ -1133,8 +1108,6 @@ mod tests {
             "non-file override must be rejected: {non_file:?}"
         );
 
-        // SAFETY: 同上，测试结束前恢复环境。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1143,13 +1116,7 @@ mod tests {
     /// 角色指令，系统上下文保持通用形态。
     #[test]
     fn no_profile_means_no_role_instruction() {
-        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释），否则并发测试会读到被清空的环境。
-        let _env_guard = PROMPTS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: 同上，持锁期间独占环境变量。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
-        // resolve_profile_instruction 只在 profile 存在时被调用（run 内分支），
+        // resolve_profile_instruction_in 只在 profile 存在时被调用（run 内分支），
         // 此处断言装配面：None 分支不产生指令（由 run 路径的 match None => agent 保证）。
         // 直接验证默认表与 profile id 一一对应，防止表漂移。
         for profile in SubagentProfile::ALL {
@@ -2304,15 +2271,6 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
-        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）：本测试断言
-        // research 内置角色指令进子系统上下文，此前只靠进场防御性 remove_var，
-        // 与目录覆盖测试并发时窗口互踩（CI 实撞：读到 "override research"）。
-        let _env_guard = PROMPTS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: 单变量、仅测试路径，持锁期间无其他写者。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
-
         // (请求内容快照, 响应队列)；快照用于断言子代理首轮系统上下文。
         struct ScriptState {
             responses: VecDeque<ModelResponse>,
@@ -2587,13 +2545,6 @@ mod tests {
         };
         use std::collections::VecDeque;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
-
-        // 进程级 env 读写全程持锁（见 PROMPTS_ENV_LOCK 注释）。
-        let _env_guard = PROMPTS_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: 单变量、仅测试路径，持锁期间无其他写者。
-        unsafe { std::env::remove_var(AGENT_PROMPTS_DIR_ENV) };
 
         struct ScriptState {
             responses: VecDeque<ModelResponse>,

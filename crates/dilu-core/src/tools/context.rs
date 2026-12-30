@@ -845,6 +845,7 @@ mod tests {
         Message {
             role,
             content: content.to_owned(),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }
@@ -901,6 +902,7 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+            attachments: Vec::new(),
         };
         ContextControl::new(
             (0..7).map(|index| format!("message-{index}")).collect(),

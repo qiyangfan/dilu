@@ -52,7 +52,7 @@ fn appends_records_without_changing_existing_bytes() -> Result<(), Box<dyn Error
 
     assert!(all_bytes.starts_with(&first_bytes));
     assert_eq!(store.read_all()?.len(), 2);
-    assert_eq!(CURRENT_FORMAT_VERSION, 1);
+    assert_eq!(CURRENT_FORMAT_VERSION, 2);
     Ok(())
 }
 
@@ -161,5 +161,72 @@ fn rejects_malformed_record_without_changing_file() -> Result<(), Box<dyn Error>
         Err(SessionError::InvalidRecord { line: 1 })
     ));
     assert_eq!(fs::read(&temporary.file)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn migrates_version_one_records_and_keeps_existing_bytes() -> Result<(), Box<dyn Error>> {
+    let temporary = TempSession::new()?;
+    let legacy = b"{\"format_version\":1,\"id\":\"root\",\"parent_id\":null,\"kind\":\"message\",\"payload\":{\"text\":\"old\"}}\n";
+    fs::write(&temporary.file, legacy)?;
+
+    let mut store = SessionStore::open(&temporary.file)?;
+    let records = store.read_all()?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].format_version, CURRENT_FORMAT_VERSION);
+    assert_eq!(records[0].payload["text"], "old");
+    assert!(fs::read(&temporary.file)?.starts_with(legacy));
+
+    store.append(record("child", Some("root")))?;
+    let bytes = fs::read(&temporary.file)?;
+    assert!(bytes.starts_with(legacy));
+    assert_eq!(store.read_all()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn roundtrips_image_attachments_in_version_two_records() -> Result<(), Box<dyn Error>> {
+    let temporary = TempSession::new()?;
+    let mut store = SessionStore::open(&temporary.file)?;
+    let payload = json!({
+        "text": "see image",
+        "attachments": [{
+            "media_type": "image/png",
+            "name": "shot.png",
+            "data": "iVBORw0KGgo="
+        }]
+    });
+    let entry = SessionRecord::new("root".to_owned(), None, "message".to_owned(), payload);
+    store.append(entry)?;
+
+    let reopened = SessionStore::open(&temporary.file)?;
+    let records = reopened.read_all()?;
+    assert_eq!(
+        records[0].payload["attachments"][0]["media_type"],
+        "image/png"
+    );
+    assert_eq!(records[0].payload["attachments"][0]["data"], "iVBORw0KGgo=");
+    Ok(())
+}
+
+#[test]
+fn rejects_malformed_or_mismatched_attachments_in_version_two_records() -> Result<(), Box<dyn Error>>
+{
+    for attachment in [
+        json!({"media_type": "image/png", "data": "not base64"}),
+        json!({"media_type": "image/jpeg", "data": "iVBORw0KGgo="}),
+        json!({"media_type": "image/svg+xml", "data": "iVBORw0KGgo="}),
+        json!({"media_type": "image/png", "name": 7, "data": "iVBORw0KGgo="}),
+    ] {
+        let temporary = TempSession::new()?;
+        let payload = json!({"text": "x", "attachments": [attachment]});
+        let entry = SessionRecord::new("root".to_owned(), None, "message".to_owned(), payload);
+        let mut store = SessionStore::open(&temporary.file)?;
+        let result = store.append(entry);
+        assert!(matches!(
+            result,
+            Err(SessionError::InvalidRecord { line: 0 })
+        ));
+    }
     Ok(())
 }

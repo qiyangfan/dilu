@@ -3,7 +3,8 @@
 //! 返回 unknown，绝不从名称猜窗口。
 
 use dilu_core::usage::ContextWindowScope;
-use dilu_core::{ModelMetadata, ProviderId};
+use dilu_core::{ModelCapability, ModelMetadata, ProviderId};
+use std::collections::BTreeSet;
 
 const ANTHROPIC_SOURCE: &str =
     "https://platform.claude.com/docs/en/build-with-claude/context-windows";
@@ -17,6 +18,7 @@ struct CatalogEntry {
     context_window: u32,
     scope: ContextWindowScope,
     source: &'static str,
+    image_input: bool,
 }
 
 const CATALOG: &[CatalogEntry] = &[
@@ -26,6 +28,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
         source: ANTHROPIC_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::Anthropic,
@@ -33,6 +36,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
         source: ANTHROPIC_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::Anthropic,
@@ -40,6 +44,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
         source: ANTHROPIC_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiChat,
@@ -47,6 +52,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiChat,
@@ -54,6 +60,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiChat,
@@ -61,6 +68,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 1_047_576,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiChat,
@@ -68,6 +76,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 128_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiResponses,
@@ -75,6 +84,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiResponses,
@@ -82,6 +92,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiResponses,
@@ -89,6 +100,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 1_047_576,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::OpenAiResponses,
@@ -96,6 +108,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 128_000,
         scope: ContextWindowScope::Unspecified,
         source: OPENAI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::Gemini,
@@ -103,6 +116,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 1_048_576,
         scope: ContextWindowScope::InputOnly,
         source: GEMINI_SOURCE,
+        image_input: true,
     },
     CatalogEntry {
         provider: ProviderId::Gemini,
@@ -110,6 +124,7 @@ const CATALOG: &[CatalogEntry] = &[
         context_window: 1_048_576,
         scope: ContextWindowScope::InputOnly,
         source: GEMINI_SOURCE,
+        image_input: true,
     },
 ];
 
@@ -118,6 +133,12 @@ pub fn metadata(provider: ProviderId, model: &str) -> ModelMetadata {
         .iter()
         .find(|entry| entry.provider == provider && entry.model == model)
         .map(|entry| ModelMetadata {
+            capabilities: Some(
+                [ModelCapability::ToolCalls]
+                    .into_iter()
+                    .chain(entry.image_input.then_some(ModelCapability::ImageInput))
+                    .collect::<BTreeSet<_>>(),
+            ),
             context_window: Some(entry.context_window),
             context_window_scope: Some(entry.scope),
             context_window_source: Some(entry.source),
@@ -142,6 +163,10 @@ mod tests {
         );
         assert!(meta.context_window_source.unwrap().contains("claude.com"));
         assert_eq!(meta.context_window_verified_at, Some(VERIFIED_AT));
+        assert!(meta.capabilities.as_ref().is_some_and(|caps| {
+            caps.contains(&ModelCapability::ToolCalls)
+                && caps.contains(&ModelCapability::ImageInput)
+        }));
 
         let gemini = metadata(ProviderId::Gemini, "gemini-3.1-pro-preview");
         assert_eq!(gemini.context_window, Some(1_048_576));

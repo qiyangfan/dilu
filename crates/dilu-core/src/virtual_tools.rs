@@ -11,6 +11,7 @@ use crate::tools::{AuthorizationDecision, ToolAction, ToolAuthorizer};
 use crate::{Message, Role};
 
 /// 虚拟工具执行所需的 AgentLoop 依赖快照（借用型，零拷贝）。
+#[derive(Clone, Copy)]
 pub(super) struct VirtualDeps<'a> {
     pub registry: &'a PluginRegistry,
     pub authorizer: &'a dyn ToolAuthorizer,
@@ -41,31 +42,16 @@ pub(super) fn execute_plugin_manager_tool(
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| "missing required string field 'action'".to_owned())?;
-        // 授权在解析出动作后一次判定：整个 plugin_manager 动作面按执行类审批。
-        if deps.authorizer.authorize(&ToolAction::ManagePlugins) != AuthorizationDecision::Allowed {
-            return Err("denied".to_owned());
-        }
-        // 审批拦截缝（approval-engine delta SHALL）：档位放行的执行类动作
-        // 仍须过拦截器；Deny/Ask无网关（headless）一律拒绝（fail closed）。
-        // 决策树单源化（B3）：与宿主工具缝共用 approval 模块的样本，
-        // 历史偏差（批准不入缓存、rationale 不透传、文案前缀、账面口径）
-        // 全部落在本缝 policy，不再靠注释对账。
-        enforce_action_approval(
-            Some(deps.event_bus),
-            deps.approval_interceptor,
-            deps.approval_gateway,
-            &ToolAction::ManagePlugins,
-            deps.authorizer.tier(),
-            ApprovalAuditName::Fixed("manage_plugins"),
-            ApprovalSeamPolicy {
-                note_approval: false,
-                pass_rationale: false,
-                prompt_outcome_source: None,
-                decline_denial_audit: true,
-                deny_prefix: Some("approval denied"),
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let target = if matches!(action, "enable" | "disable") {
+            let id = arguments
+                .get("plugin")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string field 'plugin'".to_owned())?;
+            format!("{action}:{id}")
+        } else {
+            action.to_owned()
+        };
+        authorize_plugin_management(deps, &target)?;
         match action {
             "list" => serde_json::to_value(deps.registry.list_plugins())
                 .map_err(|error| error.to_string()),
@@ -97,9 +83,51 @@ pub(super) fn execute_plugin_manager_tool(
     Message {
         role: Role::Tool,
         content,
+        attachments: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
     }
+}
+
+pub(super) fn authorize_plugin_management(
+    deps: VirtualDeps<'_>,
+    target: &str,
+) -> Result<(), String> {
+    let action = ToolAction::ManagePlugins;
+    let target_digest = crate::events::digest_prefix(target);
+    let decision = deps.authorizer.authorize(&action);
+    let decision_name = match decision {
+        AuthorizationDecision::Allowed => "allowed",
+        AuthorizationDecision::Denied => "denied",
+        AuthorizationDecision::Indeterminate => "indeterminate",
+    };
+    crate::events::emit_authorization_decision(
+        Some(deps.event_bus),
+        "plugin_manager",
+        Some(&target_digest),
+        decision_name,
+        "application_tier",
+    );
+    if decision != AuthorizationDecision::Allowed {
+        return Err("denied".to_owned());
+    }
+    // 同 plugin_manager 虚拟工具动作面共用执行类审批缝；target 只以摘要入审计与缓存键。
+    enforce_action_approval(
+        Some(deps.event_bus),
+        deps.approval_interceptor,
+        deps.approval_gateway,
+        &action,
+        deps.authorizer.tier(),
+        ApprovalAuditName::FixedTarget("manage_plugins", target_digest),
+        ApprovalSeamPolicy {
+            note_approval: false,
+            pass_rationale: false,
+            prompt_outcome_source: None,
+            decline_denial_audit: true,
+            deny_prefix: Some("approval denied"),
+        },
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// 虚拟工具执行：tool_catalog 返回目录 JSON；tool_search 子串匹配
@@ -144,6 +172,7 @@ pub(super) fn execute_virtual_tool(
         content: payload.to_string(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
+        attachments: Vec::new(),
     }
 }
 
@@ -154,6 +183,7 @@ pub(super) fn tool_error_message(call_id: &str, error: &str) -> Message {
         content: json!({"error": error}).to_string(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
+        attachments: Vec::new(),
     }
 }
 
@@ -168,5 +198,6 @@ pub(super) fn tool_error_message_typed(call_id: &str, error: &crate::tools::Tool
         content: payload.to_string(),
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
+        attachments: Vec::new(),
     }
 }

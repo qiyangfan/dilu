@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
     ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId, Role,
-    TokenUsage, ToolCall,
+    TokenUsage, ToolCall, base64_encode_image,
 };
 use serde_json::{Value, json};
 
@@ -88,10 +88,26 @@ impl Provider for GeminiProvider {
             }
             match message.role {
                 Role::System => system.push(message.content.clone()),
-                Role::User => contents.push(json!({
-                    "role": "user",
-                    "parts": [{"text": message.content}],
-                })),
+                Role::User => {
+                    let parts = if message.attachments.is_empty() {
+                        vec![json!({"text": message.content})]
+                    } else {
+                        let mut parts = Vec::new();
+                        if !message.content.is_empty() {
+                            parts.push(json!({"text": message.content}));
+                        }
+                        for attachment in &message.attachments {
+                            parts.push(json!({
+                                "inline_data": {
+                                    "mime_type": attachment.media_type,
+                                    "data": base64_encode_image(&attachment.data),
+                                },
+                            }));
+                        }
+                        parts
+                    };
+                    contents.push(json!({"role": "user", "parts": parts}));
+                }
                 Role::Assistant => {
                     let mut parts = Vec::new();
                     if !message.content.is_empty() {

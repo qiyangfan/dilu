@@ -1,7 +1,8 @@
 mod support;
 
 use dilu_core::{
-    Message, ModelRequest, Provider, ProviderErrorKind, Role, TokenUsage, ToolDefinition,
+    ImageAttachment, Message, ModelRequest, Provider, ProviderErrorKind, Role, TokenUsage,
+    ToolDefinition,
 };
 use serde_json::{Value, json};
 
@@ -23,12 +24,14 @@ fn sends_anthropic_messages_and_preserves_text_tools_and_usage()
                 content: "Be concise".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::User,
                 content: "Read the README".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ],
         tools: vec![ToolDefinition {
@@ -175,18 +178,21 @@ fn anthropic_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::
                 content: "first".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::User,
                 content: "second".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -244,5 +250,68 @@ fn anthropic_usage_preserves_1h_write_thinking_and_rejects_bad_subsets()
         };
         assert_eq!(error.kind, ProviderErrorKind::InvalidResponse);
     }
+    Ok(())
+}
+
+#[test]
+fn anthropic_serializes_text_then_images_and_keeps_text_only_shape()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) =
+        support::serve_once("200 OK", r#"{"content":[{"type":"text","text":"ok"}]}"#)?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "claude-test".to_owned(),
+        messages: vec![Message {
+            role: Role::User,
+            content: "look".to_owned(),
+            attachments: vec![
+                ImageAttachment::from_bytes(
+                    "image/png",
+                    None,
+                    vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+                ),
+                ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 1]),
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+        max_output_tokens: Some(64),
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    assert_eq!(
+        body["messages"][0]["content"][0],
+        json!({"type":"text","text":"look"})
+    );
+    assert_eq!(body["messages"][0]["content"][1]["type"], "image");
+    assert_eq!(
+        body["messages"][0]["content"][1]["source"]["media_type"],
+        "image/png"
+    );
+    assert_eq!(
+        body["messages"][0]["content"][1]["source"]["data"],
+        "iVBORw0KGgoBAgM="
+    );
+    assert_eq!(
+        body["messages"][0]["content"][2]["source"]["media_type"],
+        "image/jpeg"
+    );
+    assert_eq!(
+        body["messages"][0]["content"][2]["source"]["data"],
+        "/9j/AQ=="
+    );
+
+    let (endpoint, worker) =
+        support::serve_once("200 OK", r#"{"content":[{"type":"text","text":"ok"}]}"#)?;
+    let provider = AnthropicProvider::with_endpoint(&endpoint, "test-key")?;
+    let mut plain = request.clone();
+    plain.messages[0].attachments.clear();
+    provider.complete(&plain)?;
+    let raw = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    assert_eq!(body["messages"][0]["content"], "look");
     Ok(())
 }

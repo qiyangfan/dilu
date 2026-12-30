@@ -1,6 +1,8 @@
 mod support;
 
-use dilu_core::{Message, ModelRequest, Provider, Role, TokenUsage, ToolDefinition};
+use dilu_core::{
+    ImageAttachment, Message, ModelRequest, Provider, Role, TokenUsage, ToolDefinition,
+};
 use serde_json::{Value, json};
 
 use dilu_providers::GeminiProvider;
@@ -20,12 +22,14 @@ fn gemini_preserves_text_function_calls_and_usage() -> Result<(), Box<dyn std::e
                 content: "Be concise".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::User,
                 content: "Read the README".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ],
         tools: vec![ToolDefinition {
@@ -177,6 +181,7 @@ fn live_gemini_smoke() -> Result<(), Box<dyn std::error::Error>> {
             content: "Reply with exactly OK".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }],
         tools: Vec::new(),
         max_output_tokens: Some(16),
@@ -204,18 +209,21 @@ fn gemini_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Err
                 content: "first".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::User,
                 content: "second".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -298,5 +306,44 @@ fn gemini_usage_ignores_native_total_and_keeps_missing_cache_write_unknown()
         dilu_core::usage::UsageRecord::from_token_usage(&usage).total_tokens(),
         Some(112)
     );
+    Ok(())
+}
+
+#[test]
+fn gemini_serializes_text_then_inline_images() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+    )?;
+    let provider = GeminiProvider::with_base_url(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gemini-test".to_owned(),
+        messages: vec![Message {
+            role: Role::User,
+            content: "look".to_owned(),
+            attachments: vec![
+                ImageAttachment::from_bytes(
+                    "image/png",
+                    None,
+                    vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+                ),
+                ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 1]),
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+        max_output_tokens: Some(64),
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    let parts = &body["contents"][0]["parts"];
+    assert_eq!(parts[0], json!({"text":"look"}));
+    assert_eq!(parts[1]["inline_data"]["mime_type"], "image/png");
+    assert_eq!(parts[1]["inline_data"]["data"], "iVBORw0KGgoBAgM=");
+    assert_eq!(parts[2]["inline_data"]["mime_type"], "image/jpeg");
+    assert_eq!(parts[2]["inline_data"]["data"], "/9j/AQ==");
     Ok(())
 }

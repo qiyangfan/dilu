@@ -3,6 +3,7 @@
 //! 入口负责读取配置并启动真实 agent 后端；终端界面仍接受可注入的对话后端。
 
 pub mod approval_gate;
+pub mod clipboard_image;
 pub mod config;
 pub mod instructions_compat;
 pub mod pair_rollback;

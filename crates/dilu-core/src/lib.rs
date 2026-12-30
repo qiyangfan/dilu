@@ -38,8 +38,205 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub content: String,
+    pub attachments: Vec<ImageAttachment>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+}
+
+/// 图片输入限制：格式按字节识别，不信任扩展名。
+pub const IMAGE_MAX_COUNT: usize = 10;
+pub const IMAGE_MAX_BYTES: usize = 5 * 1024 * 1024;
+pub const IMAGE_MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub media_type: String,
+    pub name: Option<String>,
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl ImageAttachment {
+    pub fn from_bytes(
+        media_type: impl Into<String>,
+        name: Option<String>,
+        data: impl Into<std::sync::Arc<[u8]>>,
+    ) -> Self {
+        Self {
+            media_type: media_type.into(),
+            name,
+            data: data.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserInput {
+    pub text: String,
+    pub attachments: Vec<ImageAttachment>,
+}
+
+impl UserInput {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn new(text: impl Into<String>, attachments: Vec<ImageAttachment>) -> Self {
+        Self {
+            text: text.into(),
+            attachments,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.attachments.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageError {
+    UnsupportedFormat,
+    TooMany,
+    TooLarge,
+    TotalTooLarge,
+    Empty,
+    InvalidBase64,
+}
+
+impl std::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedFormat => "unsupported image format",
+            Self::TooMany => "too many image attachments",
+            Self::TooLarge => "image attachment exceeds size limit",
+            Self::TotalTooLarge => "image attachments exceed total size limit",
+            Self::Empty => "image attachment is empty",
+            Self::InvalidBase64 => "image attachment is not valid base64",
+        })
+    }
+}
+impl std::error::Error for ImageError {}
+
+pub fn detect_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn is_supported_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    )
+}
+
+pub fn validate_image_attachments(attachments: &[ImageAttachment]) -> Result<(), ImageError> {
+    if attachments.len() > IMAGE_MAX_COUNT {
+        return Err(ImageError::TooMany);
+    }
+    let mut total = 0usize;
+    for attachment in attachments {
+        if attachment.data.is_empty() {
+            return Err(ImageError::Empty);
+        }
+        if attachment.data.len() > IMAGE_MAX_BYTES {
+            return Err(ImageError::TooLarge);
+        }
+        if !is_supported_image_media_type(&attachment.media_type)
+            || detect_image_media_type(&attachment.data) != Some(attachment.media_type.as_str())
+        {
+            return Err(ImageError::UnsupportedFormat);
+        }
+        total = total
+            .checked_add(attachment.data.len())
+            .ok_or(ImageError::TotalTooLarge)?;
+        if total > IMAGE_MAX_TOTAL_BYTES {
+            return Err(ImageError::TotalTooLarge);
+        }
+    }
+    Ok(())
+}
+
+pub fn base64_encode_image(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        output.push(TABLE[usize::from(first >> 2)] as char);
+        output.push(TABLE[usize::from(((first & 0x03) << 4) | (second >> 4))] as char);
+        if chunk.len() > 1 {
+            output.push(TABLE[usize::from(((second & 0x0f) << 2) | (third >> 6))] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(TABLE[usize::from(third & 0x3f)] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+pub fn base64_decode_image(text: &str) -> Result<Vec<u8>, ImageError> {
+    if !text.len().is_multiple_of(4) {
+        return Err(ImageError::InvalidBase64);
+    }
+    let mut output = Vec::with_capacity(text.len() / 4 * 3);
+    let value = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = text.as_bytes();
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let a = value(chunk[0]).ok_or(ImageError::InvalidBase64)?;
+        let b = value(chunk[1]).ok_or(ImageError::InvalidBase64)?;
+        let c = if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' {
+                return Err(ImageError::InvalidBase64);
+            }
+            None
+        } else {
+            Some(value(chunk[2]).ok_or(ImageError::InvalidBase64)?)
+        };
+        let d = if chunk[3] == b'=' {
+            if !last {
+                return Err(ImageError::InvalidBase64);
+            }
+            None
+        } else {
+            Some(value(chunk[3]).ok_or(ImageError::InvalidBase64)?)
+        };
+        output.push((a << 2) | (b >> 4));
+        if let Some(c) = c {
+            output.push((b << 4) | (c >> 2));
+            if let Some(d) = d {
+                output.push((c << 6) | d);
+            }
+        } else if d.is_some() {
+            return Err(ImageError::InvalidBase64);
+        }
+    }
+    Ok(output)
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -169,6 +366,32 @@ pub enum ProviderId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ModelCapability {
     ToolCalls,
+    ImageInput,
+}
+
+/// 用户配置对单个模型的元数据覆盖（配置驱动模型能力；未设置字段沿用目录值）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelMetadataOverride {
+    pub image_input: Option<bool>,
+    pub context_window: Option<u32>,
+}
+
+impl ModelMetadataOverride {
+    pub fn apply_to(&self, metadata: &mut ModelMetadata) {
+        if let Some(enabled) = self.image_input {
+            if enabled {
+                metadata
+                    .capabilities
+                    .get_or_insert_with(BTreeSet::new)
+                    .insert(ModelCapability::ImageInput);
+            } else if let Some(capabilities) = metadata.capabilities.as_mut() {
+                capabilities.remove(&ModelCapability::ImageInput);
+            }
+        }
+        if let Some(window) = self.context_window {
+            metadata.context_window = Some(window);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -208,20 +431,39 @@ impl ModelRegistry {
         provider: ProviderId,
         request: &ModelRequest,
     ) -> Result<(), ProviderError> {
+        let has_images = request
+            .messages
+            .iter()
+            .any(|message| !message.attachments.is_empty());
+        if has_images {
+            let Some(capabilities) = self
+                .get(provider, &request.model)
+                .and_then(|metadata| metadata.capabilities.as_ref())
+            else {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::UnsupportedCapability,
+                    None,
+                ));
+            };
+            if !capabilities.contains(&ModelCapability::ImageInput) {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::UnsupportedCapability,
+                    None,
+                ));
+            }
+        }
         let Some(metadata) = self.get(provider, &request.model) else {
             return Ok(());
         };
         let Some(capabilities) = &metadata.capabilities else {
             return Ok(());
         };
-
         if !request.tools.is_empty() && !capabilities.contains(&ModelCapability::ToolCalls) {
             return Err(ProviderError::new(
                 ProviderErrorKind::UnsupportedCapability,
                 None,
             ));
         }
-
         Ok(())
     }
 }
@@ -309,6 +551,38 @@ pub trait Provider: NativePlugin + Send + Sync {
     fn id(&self) -> ProviderId;
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError>;
     fn metadata(&self, model: &str) -> ModelMetadata;
+
+    /// 供应商名称，与协议解耦；例如 DeepSeek 与自定义端点的协议都是 openai_chat。
+    fn vendor(&self) -> &'static str {
+        match self.id() {
+            ProviderId::Anthropic => "anthropic",
+            ProviderId::OpenAiChat | ProviderId::OpenAiResponses => "openai",
+            ProviderId::Gemini => "gemini",
+            ProviderId::DeepSeek => "deepseek",
+            ProviderId::OpenAiCompatible => "custom",
+        }
+    }
+
+    /// 通信协议名称，与供应商解耦。
+    fn protocol(&self) -> &'static str {
+        match self.id() {
+            ProviderId::Anthropic => "anthropic",
+            ProviderId::OpenAiChat | ProviderId::OpenAiCompatible | ProviderId::DeepSeek => {
+                "openai_chat"
+            }
+            ProviderId::OpenAiResponses => "openai_responses",
+            ProviderId::Gemini => "gemini",
+        }
+    }
+
+    /// 供应商内置默认模型；没有默认模型时返回 None，由配置显式指定。
+    fn default_model(&self) -> Option<&'static str> {
+        match self.id() {
+            ProviderId::Gemini => Some("gemini-3.5-flash-lite"),
+            ProviderId::DeepSeek => Some("deepseek-flash"),
+            _ => None,
+        }
+    }
 
     /// 基于请求实际计费条件与 provider usage 返回费用；默认未知。
     fn cost_summary(
@@ -398,6 +672,182 @@ mod tests {
         assert_eq!(error.kind, ProviderErrorKind::HttpStatus);
         assert_eq!(error.status, Some(401));
         assert_eq!(error.to_string(), "provider returned HTTP status 401");
+    }
+
+    fn png_attachment(extra: usize) -> ImageAttachment {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(bytes.len() + extra, 0);
+        ImageAttachment::from_bytes("image/png", Some("a.png".to_string()), bytes)
+    }
+
+    #[test]
+    fn image_attachments_accept_supported_formats_in_order() {
+        let png = png_attachment(0);
+        let jpeg = ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 0xe0]);
+        let gif = ImageAttachment::from_bytes("image/gif", None, b"GIF89a".to_vec());
+        let webp =
+            ImageAttachment::from_bytes("image/webp", None, b"RIFF\x00\x00\x00\x00WEBP".to_vec());
+        let attachments = vec![png.clone(), jpeg.clone(), gif.clone(), webp.clone()];
+        assert_eq!(validate_image_attachments(&attachments), Ok(()));
+        assert_eq!(attachments[0].media_type, "image/png");
+        assert_eq!(attachments[1].media_type, "image/jpeg");
+        assert_eq!(attachments[2].media_type, "image/gif");
+        assert_eq!(attachments[3].media_type, "image/webp");
+    }
+
+    #[test]
+    fn image_attachments_reject_invalid_empty_and_mismatched_formats() {
+        assert_eq!(
+            validate_image_attachments(&[ImageAttachment::from_bytes(
+                "image/png",
+                None,
+                Vec::new()
+            )]),
+            Err(ImageError::Empty)
+        );
+        assert_eq!(
+            validate_image_attachments(&[ImageAttachment::from_bytes(
+                "image/png",
+                None,
+                b"not an image".to_vec()
+            )]),
+            Err(ImageError::UnsupportedFormat)
+        );
+        assert_eq!(
+            validate_image_attachments(&[ImageAttachment::from_bytes(
+                "image/jpeg",
+                None,
+                b"\x89PNG\r\n\x1a\n".to_vec()
+            )]),
+            Err(ImageError::UnsupportedFormat)
+        );
+        assert_eq!(
+            validate_image_attachments(&[ImageAttachment::from_bytes(
+                "image/bmp",
+                None,
+                b"BM".to_vec()
+            )]),
+            Err(ImageError::UnsupportedFormat)
+        );
+    }
+
+    #[test]
+    fn image_attachments_enforce_count_and_size_limits() {
+        let ten = vec![png_attachment(0); IMAGE_MAX_COUNT];
+        assert_eq!(validate_image_attachments(&ten), Ok(()));
+        let eleven = vec![png_attachment(0); IMAGE_MAX_COUNT + 1];
+        assert_eq!(
+            validate_image_attachments(&eleven),
+            Err(ImageError::TooMany)
+        );
+
+        let single_too_large = png_attachment(IMAGE_MAX_BYTES);
+        assert_eq!(
+            validate_image_attachments(&[single_too_large]),
+            Err(ImageError::TooLarge)
+        );
+
+        let mut total = Vec::new();
+        let each = (IMAGE_MAX_BYTES - 8) / 4;
+        for _ in 0..4 {
+            total.push(png_attachment(each));
+        }
+        // 4 * (8 + each) 仍在 20 MiB 内，再加一张 PNG 头会超过总量限制。
+        total.push(png_attachment(0));
+        assert_eq!(validate_image_attachments(&total), Ok(()));
+        total.push(png_attachment(0));
+        // 5 张约 5 MiB + 1 张仍可能未超过 20 MiB，改用 5 张整图。
+        let five_full = vec![png_attachment(IMAGE_MAX_BYTES - 8); 5];
+        assert_eq!(
+            validate_image_attachments(&five_full),
+            Err(ImageError::TotalTooLarge)
+        );
+    }
+
+    fn request_with_image() -> ModelRequest {
+        ModelRequest {
+            model: "model-x".to_owned(),
+            messages: vec![Message {
+                role: Role::User,
+                content: "look".to_owned(),
+                attachments: vec![png_attachment(0)],
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn image_request_requires_explicit_image_capability() {
+        let request = request_with_image();
+        let mut unknown = ModelRegistry::default();
+        unknown.register(ProviderId::Anthropic, "model-x", ModelMetadata::default());
+        assert!(matches!(
+            unknown.validate_request(ProviderId::Anthropic, &request),
+            Err(error) if error.kind == ProviderErrorKind::UnsupportedCapability
+        ));
+
+        let mut without = ModelRegistry::default();
+        without.register(
+            ProviderId::Anthropic,
+            "model-x",
+            ModelMetadata {
+                capabilities: Some(BTreeSet::new()),
+                ..ModelMetadata::default()
+            },
+        );
+        assert!(matches!(
+            without.validate_request(ProviderId::Anthropic, &request),
+            Err(error) if error.kind == ProviderErrorKind::UnsupportedCapability
+        ));
+
+        let mut with = ModelRegistry::default();
+        let mut capabilities = BTreeSet::new();
+        capabilities.insert(ModelCapability::ImageInput);
+        with.register(
+            ProviderId::Anthropic,
+            "model-x",
+            ModelMetadata {
+                capabilities: Some(capabilities),
+                ..ModelMetadata::default()
+            },
+        );
+        assert!(
+            with.validate_request(ProviderId::Anthropic, &request)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn text_request_stays_allowed_when_image_capability_is_unknown() {
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: "hello".to_owned(),
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            ..request_with_tool()
+        };
+        let mut registry = ModelRegistry::default();
+        registry.register(ProviderId::Anthropic, "model-x", ModelMetadata::default());
+        assert!(
+            registry
+                .validate_request(ProviderId::Anthropic, &request)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn image_base64_roundtrip_is_standard_and_rejects_invalid_input() {
+        let bytes = b"\x89PNG\r\n\x1a\nhello";
+        let encoded = base64_encode_image(bytes);
+        assert_eq!(base64_decode_image(&encoded).as_deref(), Ok(&bytes[..]));
+        assert_eq!(base64_decode_image("@@@"), Err(ImageError::InvalidBase64));
     }
 
     #[test]

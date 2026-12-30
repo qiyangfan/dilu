@@ -1,4 +1,4 @@
-use std::io::{self, Stdout};
+use std::io::{self, Read, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::ExecutableCommand;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{
@@ -30,13 +30,14 @@ use dilu_core::user_question::{
     UserQuestionAnswer, UserQuestionOutcome, UserQuestionPolicy, UserQuestionRequest,
     UserQuestionWaitMode,
 };
+use dilu_core::{ImageAttachment, UserInput};
 
 use crate::question_gate::{QuestionChannel, QuestionPrompt as IncomingQuestionPrompt};
 
 /// TUI 侧会话错误文案；runtime 的协议错误文本保持英文，避免影响 CLI 契约。
 const TUI_SESSION_ERROR_TEXT: &str = "会话出错，对话可能不完整。";
 
-/// TUI 用户可见语言：默认跟随系统，可用 DILU_LANG 或输入框 /lang 切换。
+/// TUI 用户可见语言：默认跟随系统语言，启动配置或命令行参数可覆盖。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Locale {
     #[default]
@@ -59,14 +60,11 @@ impl Locale {
         )
     }
 
-    fn detect() -> Self {
-        Self::resolve(
-            std::env::var("DILU_LANG").ok().as_deref(),
-            system_locale().as_deref(),
-        )
+    fn detect(override_value: Option<&str>) -> Self {
+        Self::resolve(override_value, system_locale().as_deref())
     }
 
-    /// 显式 DILU_LANG 优先；auto/空/未知值回落到系统语言，未知系统语言默认英文。
+    /// 配置或命令行显式值优先；auto/空/未知值回落到系统语言，未知系统语言默认英文。
     fn resolve(override_value: Option<&str>, system_locale: Option<&str>) -> Self {
         if let Some(value) = override_value
             .map(str::trim)
@@ -118,75 +116,506 @@ fn system_locale() -> Option<String> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LanguageCommand {
-    Toggle,
-    Set(Locale),
-    Invalid,
+enum SlashAvailability {
+    Always,
+    Backend,
+    Management,
+    IdleSession,
 }
 
-/// 只识别输入框整行的 /lang（或 /language）命令；不当作普通消息发给模型。
-fn parse_language_command(input: &str) -> Option<LanguageCommand> {
-    let mut parts = input.split_whitespace();
-    let command = parts.next()?;
-    if !command.eq_ignore_ascii_case("/lang") && !command.eq_ignore_ascii_case("/language") {
-        return None;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SlashSuggestion {
+    completion: &'static str,
+    label: &'static str,
+    description_zh: &'static str,
+    description_en: &'static str,
+    availability: SlashAvailability,
+}
+
+const SLASH_SUGGESTIONS: &[SlashSuggestion] = &[
+    SlashSuggestion {
+        completion: "/usage",
+        label: "/usage",
+        description_zh: "查看请求用量明细",
+        description_en: "View request usage details",
+        availability: SlashAvailability::Always,
+    },
+    SlashSuggestion {
+        completion: "/btw ",
+        label: "/btw <question>",
+        description_zh: "在主对话之外提问",
+        description_en: "Ask outside the main conversation",
+        availability: SlashAvailability::Backend,
+    },
+    SlashSuggestion {
+        completion: "/btw back",
+        label: "/btw back",
+        description_zh: "把最近的旁问带回主对话",
+        description_en: "Bring the latest side answer back",
+        availability: SlashAvailability::Backend,
+    },
+    SlashSuggestion {
+        completion: "/fork",
+        label: "/fork",
+        description_zh: "从最近一条用户消息分叉",
+        description_en: "Fork from the latest user message",
+        availability: SlashAvailability::IdleSession,
+    },
+    SlashSuggestion {
+        completion: "/export",
+        label: "/export",
+        description_zh: "导出当前对话",
+        description_en: "Export the current conversation",
+        availability: SlashAvailability::IdleSession,
+    },
+    SlashSuggestion {
+        completion: "/rewind",
+        label: "/rewind",
+        description_zh: "回溯对话到较早位置",
+        description_en: "Rewind the conversation to an earlier point",
+        availability: SlashAvailability::IdleSession,
+    },
+    SlashSuggestion {
+        completion: "/mcp list",
+        label: "/mcp list",
+        description_zh: "查看已配置服务器的连接状态",
+        description_en: "List configured servers and connection state",
+        availability: SlashAvailability::Backend,
+    },
+    SlashSuggestion {
+        completion: "/mcp install ",
+        label: "/mcp install <name> <json>",
+        description_zh: "添加一个待启用的 stdio 服务器",
+        description_en: "Add a disabled stdio server definition",
+        availability: SlashAvailability::Management,
+    },
+    SlashSuggestion {
+        completion: "/mcp start ",
+        label: "/mcp start <name>",
+        description_zh: "启动指定 MCP 服务器",
+        description_en: "Start one MCP server",
+        availability: SlashAvailability::Management,
+    },
+    SlashSuggestion {
+        completion: "/mcp stop ",
+        label: "/mcp stop <name>",
+        description_zh: "停止指定 MCP 服务器",
+        description_en: "Stop one MCP server",
+        availability: SlashAvailability::Management,
+    },
+    SlashSuggestion {
+        completion: "/mcp reconnect ",
+        label: "/mcp reconnect <name>",
+        description_zh: "重连指定 MCP 服务器",
+        description_en: "Reconnect one MCP server",
+        availability: SlashAvailability::Management,
+    },
+    SlashSuggestion {
+        completion: "/skills list",
+        label: "/skills list",
+        description_zh: "列出工作区已安装技能",
+        description_en: "List installed workspace skills",
+        availability: SlashAvailability::Backend,
+    },
+    SlashSuggestion {
+        completion: "/skills install ",
+        label: "/skills install <local-path>",
+        description_zh: "从本地目录安装技能",
+        description_en: "Install a skill from a local path",
+        availability: SlashAvailability::Management,
+    },
+    SlashSuggestion {
+        completion: "/skill ",
+        label: "/skill <name> [request]",
+        description_zh: "为本轮请求调用一个技能",
+        description_en: "Use one skill for this request",
+        availability: SlashAvailability::Management,
+    },
+];
+
+fn slash_suggestions(app: &AppState) -> Vec<&'static SlashSuggestion> {
+    if !app.slash_menu_open
+        || app.exit_requested
+        || app.pending_approval.is_some()
+        || app.pending_question.is_some()
+    {
+        return Vec::new();
     }
-    let Some(argument) = parts.next() else {
-        return Some(LanguageCommand::Toggle);
+    let prefix = app.input.to_ascii_lowercase();
+    if !prefix.starts_with('/') {
+        return Vec::new();
+    }
+    SLASH_SUGGESTIONS
+        .iter()
+        .filter(|suggestion| {
+            let available = match suggestion.availability {
+                SlashAvailability::Always => true,
+                SlashAvailability::Backend => app.backend_available,
+                SlashAvailability::Management => {
+                    app.backend_available
+                        && !app.busy
+                        && app.pending_approval.is_none()
+                        && app.pending_question.is_none()
+                }
+                SlashAvailability::IdleSession => {
+                    app.backend_available
+                        && app.session_actions.is_some()
+                        && !app.busy
+                        && app.pending_approval.is_none()
+                        && app.pending_question.is_none()
+                }
+            };
+            available
+                && suggestion
+                    .completion
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix)
+        })
+        .collect()
+}
+
+fn complete_slash_suggestion(app: &mut AppState) -> bool {
+    let suggestions = slash_suggestions(app);
+    let Some(suggestion) = suggestions.get(app.slash_selected).copied() else {
+        return false;
     };
-    if parts.next().is_some() {
-        return Some(LanguageCommand::Invalid);
-    }
-    let argument = argument.to_ascii_lowercase();
-    match argument.as_str() {
-        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "cn" | "chinese" | "中文" => {
-            Some(LanguageCommand::Set(Locale::Zh))
-        }
-        "en" | "en-us" | "en_us" | "en-gb" | "english" | "英文" => {
-            Some(LanguageCommand::Set(Locale::En))
-        }
-        _ => Some(LanguageCommand::Invalid),
+    app.input = suggestion.completion.to_string();
+    app.slash_menu_open = false;
+    app.slash_selected = 0;
+    true
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SlashCommand {
+    Usage,
+    BtwMissing,
+    BtwQuestion(String),
+    BtwBack,
+    Fork,
+    Export,
+    Rewind,
+    McpList,
+    McpInstall { name: String, definition: String },
+    McpStart(String),
+    McpStop(String),
+    McpReconnect(String),
+    SkillsList,
+    SkillsInstall(PathBuf),
+    SkillInvoke { name: String, request: String },
+    InvalidUsage(&'static str),
+}
+
+fn split_name_and_rest(arguments: &str) -> Option<(&str, &str)> {
+    let split = arguments.find(char::is_whitespace)?;
+    let name = arguments.get(..split)?.trim();
+    let rest = arguments.get(split..)?.trim();
+    (!name.is_empty() && !rest.is_empty()).then_some((name, rest))
+}
+
+fn parse_local_path(argument: &str) -> Option<PathBuf> {
+    if argument.starts_with('"') {
+        serde_json::from_str::<String>(argument)
+            .ok()
+            .map(PathBuf::from)
+    } else {
+        (!argument.trim().is_empty()).then(|| PathBuf::from(argument.trim()))
     }
 }
 
-/// 状态栏短句随语言切换同步翻译；后端原始错误/会话文本保持原样。
-fn translate_status(status: &str, target: Locale, queued: usize) -> String {
-    let translated = match status {
-        "就绪" | "Ready" => target.text("就绪", "Ready"),
-        "处理中..." | "Working..." => target.text("处理中...", "Working..."),
-        "后端不可用。" | "Backend unavailable." => {
-            target.text("后端不可用。", "Backend unavailable.")
+fn parse_slash_command(input: &str) -> Option<SlashCommand> {
+    let trimmed = input.trim();
+    let command = trimmed.split_whitespace().next()?;
+    let arguments = trimmed.get(command.len()..).unwrap_or_default().trim();
+    match command.to_ascii_lowercase().as_str() {
+        "/usage" if arguments.is_empty() => Some(SlashCommand::Usage),
+        "/usage" => Some(SlashCommand::InvalidUsage("usage")),
+        "/btw" if arguments.is_empty() => Some(SlashCommand::BtwMissing),
+        "/btw" if arguments.eq_ignore_ascii_case("back") => Some(SlashCommand::BtwBack),
+        "/btw" => Some(SlashCommand::BtwQuestion(arguments.to_string())),
+        "/fork" if arguments.is_empty() => Some(SlashCommand::Fork),
+        "/fork" => Some(SlashCommand::InvalidUsage("fork")),
+        "/export" if arguments.is_empty() => Some(SlashCommand::Export),
+        "/export" => Some(SlashCommand::InvalidUsage("export")),
+        "/rewind" if arguments.is_empty() => Some(SlashCommand::Rewind),
+        "/rewind" => Some(SlashCommand::InvalidUsage("rewind")),
+        "/mcp" if arguments.is_empty() || arguments.eq_ignore_ascii_case("list") => {
+            Some(SlashCommand::McpList)
         }
-        "需要批准。" | "Approval required." => target.text("需要批准。", "Approval required."),
-        "等待回答问题。" | "Waiting for answer." => {
-            target.text("等待回答问题。", "Waiting for answer.")
+        "/mcp" => {
+            let mut parts = arguments.splitn(2, char::is_whitespace);
+            let subcommand = parts.next().unwrap_or_default();
+            let rest = parts.next().unwrap_or_default().trim();
+            match subcommand.to_ascii_lowercase().as_str() {
+                "install" => split_name_and_rest(rest).map_or(
+                    Some(SlashCommand::InvalidUsage("mcp-install")),
+                    |(name, definition)| {
+                        Some(SlashCommand::McpInstall {
+                            name: name.to_owned(),
+                            definition: definition.to_owned(),
+                        })
+                    },
+                ),
+                "start" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
+                    Some(SlashCommand::McpStart(rest.to_owned()))
+                }
+                "stop" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
+                    Some(SlashCommand::McpStop(rest.to_owned()))
+                }
+                "reconnect" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
+                    Some(SlashCommand::McpReconnect(rest.to_owned()))
+                }
+                "start" => Some(SlashCommand::InvalidUsage("mcp-start")),
+                "stop" => Some(SlashCommand::InvalidUsage("mcp-stop")),
+                "reconnect" => Some(SlashCommand::InvalidUsage("mcp-reconnect")),
+                _ => Some(SlashCommand::InvalidUsage("mcp")),
+            }
         }
-        "正在打断..." | "Interrupting..." => target.text("正在打断...", "Interrupting..."),
-        "正在打断...（再按 Ctrl+C 退出）" | "Interrupting... (press Ctrl+C again to exit)" => {
-            target.text(
-                "正在打断...（再按 Ctrl+C 退出）",
-                "Interrupting... (press Ctrl+C again to exit)",
-            )
+        "/skills" if arguments.is_empty() || arguments.eq_ignore_ascii_case("list") => {
+            Some(SlashCommand::SkillsList)
         }
-        "正在打断，撤回已排队..." | "Interrupting, retract queued..." => {
-            target.text("正在打断，撤回已排队...", "Interrupting, retract queued...")
+        "/skills" => {
+            let mut parts = arguments.splitn(2, char::is_whitespace);
+            let subcommand = parts.next().unwrap_or_default();
+            let rest = parts.next().unwrap_or_default().trim();
+            if subcommand.eq_ignore_ascii_case("install") {
+                Some(parse_local_path(rest).map_or(
+                    SlashCommand::InvalidUsage("skills-install"),
+                    SlashCommand::SkillsInstall,
+                ))
+            } else {
+                Some(SlashCommand::InvalidUsage("skills"))
+            }
         }
-        "正在打断，编辑已排队..." | "Interrupting, edit queued..." => {
-            target.text("正在打断，编辑已排队...", "Interrupting, edit queued...")
+        "/skill" => {
+            if arguments.is_empty() {
+                Some(SlashCommand::InvalidUsage("skill"))
+            } else if let Some((name, request)) = split_name_and_rest(arguments) {
+                Some(SlashCommand::SkillInvoke {
+                    name: name.to_owned(),
+                    request: request.to_owned(),
+                })
+            } else {
+                Some(SlashCommand::SkillInvoke {
+                    name: arguments.to_owned(),
+                    request: "Follow this skill for the current task.".to_owned(),
+                })
+            }
         }
-        "会话出错，对话可能不完整。" | "Session error; the conversation may be incomplete." => {
-            target.session_error_text()
+        _ => None,
+    }
+}
+
+fn run_slash_command(app: &mut AppState, commands: &Sender<BackendCommand>, command: SlashCommand) {
+    match command {
+        SlashCommand::Usage => {
+            if app.pending_question.is_some() {
+                return;
+            }
+            app.input.clear();
+            app.usage_panel_open = !app.usage_panel_open;
+            app.usage_scroll = 0;
         }
-        "请求失败。" | "Request failed." => target.text("请求失败。", "Request failed."),
-        _ if status.starts_with("处理中...（") || status.starts_with("Working... (") => {
-            return match target {
-                Locale::Zh => format!("处理中...（{queued} 条排队）"),
-                Locale::En => format!("Working... ({queued} queued)"),
+        SlashCommand::BtwMissing => {
+            app.status = app
+                .locale
+                .text(
+                    "用法：/btw <问题> 或 /btw back",
+                    "Usage: /btw <question> or /btw back",
+                )
+                .to_string();
+        }
+        SlashCommand::BtwQuestion(question) => {
+            if !app.backend_available || app.exit_requested {
+                app.status = app
+                    .locale
+                    .text("后端不可用。", "Backend unavailable.")
+                    .to_string();
+                return;
+            }
+            if !app.attachments.is_empty() {
+                app.status = app
+                    .locale
+                    .text(
+                        "旁问不支持图片，请先移除图片。",
+                        "Side questions do not support images; remove images first.",
+                    )
+                    .to_string();
+                return;
+            }
+            app.input.clear();
+            app.messages.push(UiMessage {
+                role: MessageRole::BtwQuestion,
+                content: question.clone(),
+                attachments: Vec::new(),
+            });
+            dispatch(app, commands, BackendCommand::AskBtw(question));
+        }
+        SlashCommand::BtwBack => {
+            if !app.backend_available || app.exit_requested {
+                app.status = app
+                    .locale
+                    .text("后端不可用。", "Backend unavailable.")
+                    .to_string();
+                return;
+            }
+            app.input.clear();
+            dispatch(app, commands, BackendCommand::BringBackBtw);
+        }
+        action @ (SlashCommand::Fork | SlashCommand::Export | SlashCommand::Rewind) => {
+            if !app.backend_available || app.exit_requested {
+                app.status = app
+                    .locale
+                    .text("后端不可用。", "Backend unavailable.")
+                    .to_string();
+                return;
+            }
+            if app.busy {
+                app.status = app
+                    .locale
+                    .text(
+                        "回合进行中，暂不能修改会话历史。",
+                        "Session history actions are unavailable during a turn.",
+                    )
+                    .to_string();
+                return;
+            }
+            if app.session_actions.is_none() {
+                app.status = app
+                    .locale
+                    .text(
+                        "当前后端不支持会话操作。",
+                        "Session actions are unavailable for this backend.",
+                    )
+                    .to_string();
+                return;
+            }
+            let backend_command = match action {
+                SlashCommand::Fork => BackendCommand::ForkLastUser,
+                SlashCommand::Export => BackendCommand::ExportTranscript,
+                SlashCommand::Rewind => BackendCommand::Rewind,
+                _ => return,
+            };
+            app.input.clear();
+            dispatch(app, commands, backend_command);
+        }
+        SlashCommand::McpList => {
+            dispatch_management(app, commands, ManagementAction::McpList, true)
+        }
+        SlashCommand::McpInstall { name, definition } => dispatch_management(
+            app,
+            commands,
+            ManagementAction::McpInstall { name, definition },
+            false,
+        ),
+        SlashCommand::McpStart(name) => {
+            dispatch_management(app, commands, ManagementAction::McpStart(name), false)
+        }
+        SlashCommand::McpStop(name) => {
+            dispatch_management(app, commands, ManagementAction::McpStop(name), false)
+        }
+        SlashCommand::McpReconnect(name) => {
+            dispatch_management(app, commands, ManagementAction::McpReconnect(name), false)
+        }
+        SlashCommand::SkillsList => {
+            dispatch_management(app, commands, ManagementAction::SkillsList, true)
+        }
+        SlashCommand::SkillsInstall(path) => {
+            dispatch_management(app, commands, ManagementAction::SkillsInstall(path), false)
+        }
+        SlashCommand::SkillInvoke { name, request } => {
+            if !app.backend_available || app.exit_requested {
+                app.status = app
+                    .locale
+                    .text("后端不可用。", "Backend unavailable.")
+                    .to_owned();
+                return;
+            }
+            if app.busy || app.pending_approval.is_some() || app.pending_question.is_some() {
+                app.status = app
+                    .locale
+                    .text(
+                        "请等当前操作结束后再调用技能。",
+                        "Wait for the current action before invoking a skill.",
+                    )
+                    .to_owned();
+                return;
+            }
+            if app.session_info.as_ref().is_some_and(|info| {
+                !info
+                    .resources
+                    .skills
+                    .iter()
+                    .any(|installed| installed == &name)
+            }) {
+                app.status = match app.locale {
+                    Locale::Zh => format!("技能不可用：{name}"),
+                    Locale::En => format!("Skill unavailable: {name}"),
+                };
+                return;
+            }
+            app.slash_menu_open = false;
+            let slash_draft = std::mem::replace(&mut app.input, request);
+            let Some(input) = app.submit() else {
+                app.input = slash_draft;
+                return;
+            };
+            dispatch(
+                app,
+                commands,
+                BackendCommand::PromptWithSkill { name, input },
+            );
+        }
+        SlashCommand::InvalidUsage(command) => {
+            let usage = match command {
+                "usage" => "/usage",
+                "fork" => "/fork",
+                "export" => "/export",
+                "rewind" => "/rewind",
+                "mcp" => "/mcp list | install <name> <json> | start|stop|reconnect <name>",
+                "mcp-install" => "/mcp install <name> <json>",
+                "mcp-start" => "/mcp start <name>",
+                "mcp-stop" => "/mcp stop <name>",
+                "mcp-reconnect" => "/mcp reconnect <name>",
+                "skills-install" => "/skills install <local-path>",
+                "skill" => "/skill <name> [request]",
+                _ => "/skills list | /skills install <local-path>",
+            };
+            app.status = match app.locale {
+                Locale::Zh => format!("用法：{usage}"),
+                Locale::En => format!("Usage: {usage}"),
             };
         }
-        _ => return status.to_owned(),
-    };
-    translated.to_owned()
+    }
+}
+
+fn dispatch_management(
+    app: &mut AppState,
+    commands: &Sender<BackendCommand>,
+    action: ManagementAction,
+    allow_busy: bool,
+) {
+    if !app.backend_available || app.exit_requested {
+        app.status = app
+            .locale
+            .text("后端不可用。", "Backend unavailable.")
+            .to_owned();
+        return;
+    }
+    if (!allow_busy && app.busy) || app.pending_approval.is_some() || app.pending_question.is_some()
+    {
+        app.status = app
+            .locale
+            .text(
+                "请等当前操作结束后再管理资源。",
+                "Wait for the current action before managing resources.",
+            )
+            .to_owned();
+        return;
+    }
+    app.input.clear();
+    app.slash_menu_open = false;
+    app.slash_selected = 0;
+    dispatch(app, commands, BackendCommand::Management(action));
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -205,6 +634,32 @@ pub struct SessionInfo {
     pub model: String,
     pub workspace: PathBuf,
     pub resources: SessionResources,
+    pub image_input_supported: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagementAction {
+    McpList,
+    McpInstall { name: String, definition: String },
+    McpStart(String),
+    McpStop(String),
+    McpReconnect(String),
+    SkillsList,
+    SkillsInstall(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum McpServerStatus {
+    Connected,
+    Stopped,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagementResult {
+    McpList(Vec<(String, McpServerStatus)>),
+    SkillsList(Vec<String>),
+    Completed(Option<String>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -218,6 +673,23 @@ pub enum BackendError {
 
 pub trait ConversationBackend: Send + 'static {
     fn respond(&mut self, prompt: String) -> Result<String, BackendError>;
+
+    /// 带附件输入；默认退化为纯文本，测试/简单后端无需实现。
+    fn respond_input(&mut self, input: UserInput) -> Result<String, BackendError> {
+        self.respond(input.text)
+    }
+
+    fn respond_with_skill(
+        &mut self,
+        _name: String,
+        _input: UserInput,
+    ) -> Result<String, BackendError> {
+        Err(BackendError::Unavailable)
+    }
+
+    fn manage(&mut self, _action: ManagementAction) -> Result<ManagementResult, String> {
+        Err("Management actions are unavailable for this backend.".to_owned())
+    }
 
     fn is_session_error(&self) -> bool {
         false
@@ -294,6 +766,10 @@ pub trait ConversationBackend: Send + 'static {
         Err("Edit is not supported by this backend.".to_string())
     }
 
+    fn edit_last_message_input(&mut self, input: UserInput) -> Result<String, String> {
+        self.edit_last_message(input.text)
+    }
+
     /// 当前进程用量账本；None 表示后端不报告用量。
     fn usage_store(&self) -> Option<Arc<UsageStore>> {
         None
@@ -307,14 +783,16 @@ pub trait ConversationBackend: Send + 'static {
 
 #[derive(Debug, PartialEq, Eq)]
 enum BackendCommand {
-    Prompt(String),
+    Prompt(UserInput),
+    PromptWithSkill { name: String, input: UserInput },
+    Management(ManagementAction),
     ForkLastUser,
     ExportTranscript,
     AskBtw(String),
     BringBackBtw,
     Rewind,
     RetractLastUser,
-    EditLastUser(String),
+    EditLastUser(UserInput),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -322,6 +800,7 @@ enum Notice {
     Text(String),
     Retracted(String),
     BtwAnswer(String),
+    Management(ManagementAction, ManagementResult),
 }
 
 #[derive(Clone)]
@@ -337,7 +816,58 @@ struct BackendResponse {
     interrupt_handle: Option<InterruptFlag>,
 }
 
+/// 底栏信息密度：full 默认，compact 省掉精确 token 数，minimal 只留模型与上下文。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TuiStatusMode {
+    #[default]
+    Full,
+    Compact,
+    Minimal,
+}
+
+impl TuiStatusMode {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("compact") => Self::Compact,
+            Some("minimal") => Self::Minimal,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// TUI 启动偏好：来自配置文件与命令行，不从 `DILU_*` 环境变量读取。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TuiPreferences {
+    language: Option<Locale>,
+    status_mode: TuiStatusMode,
+}
+
+impl TuiPreferences {
+    pub fn from_config(language: Option<&str>, status_mode: Option<&str>) -> Self {
+        let language = match language
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("zh") => Some(Locale::Zh),
+            Some("en") => Some(Locale::En),
+            _ => None,
+        };
+        Self {
+            language,
+            status_mode: TuiStatusMode::parse(status_mode),
+        }
+    }
+}
+
+
 pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
+    run_tui_with_preferences(backend, TuiPreferences::default())
+}
+
+pub fn run_tui_with_preferences<B: ConversationBackend>(
+    backend: B,
+    preferences: TuiPreferences,
+) -> io::Result<()> {
     let mut terminal_session = TerminalSession::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (command_sender, command_receiver) = mpsc::channel();
@@ -351,7 +881,10 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let question_channel = backend.question_channel();
     let usage_store = backend.usage_store();
     let session_info = backend.session_info();
-    let locale = Locale::detect();
+    let locale = Locale::detect(preferences.language.map(|locale| match locale {
+        Locale::Zh => "zh",
+        Locale::En => "en",
+    }));
     let branch = session_info
         .as_ref()
         .and_then(|info| read_git_branch(&info.workspace, locale));
@@ -366,12 +899,14 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
         usage_store,
         session_info,
         branch,
+        status_mode: preferences.status_mode,
         ..AppState::default()
     };
 
     loop {
         let now = Instant::now();
         drain_backend_results(&mut app, &result_receiver, &command_sender);
+        app.poll_clipboard();
         // 审批到达优先：问题被冻结隐藏，计时暂停；随后才判断问题请求与超时。
         drain_approval_requests(&mut app, approval_channel.as_ref(), now);
         drain_question_requests(&mut app, question_channel.as_ref(), now);
@@ -381,6 +916,7 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
         }
         let decision_visible = app.pending_approval.is_some() || app.pending_question.is_some();
         terminal_session.set_mouse_capture(decision_visible)?;
+        flush_pending_clipboard(terminal.backend_mut(), &mut app);
         let size = terminal.size()?;
         let area = Rect::new(0, 0, size.width, size.height);
         terminal.draw(|frame| render(frame, &app))?;
@@ -392,6 +928,7 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
                 Event::Mouse(mouse) => {
                     route_mouse(&mut app, mouse, area, approval_channel.as_ref())
                 }
+                Event::Paste(text) => route_paste(&mut app, &text),
                 _ => {}
             }
         }
@@ -423,8 +960,8 @@ fn spawn_backend<B: ConversationBackend>(
         .spawn(move || {
             for command in commands {
                 let response = match command {
-                    BackendCommand::Prompt(prompt) => {
-                        let result = backend.respond(prompt);
+                    BackendCommand::Prompt(input) => {
+                        let result = backend.respond_input(input);
                         BackendResponse {
                             result,
                             // 回合结果只经 finish 投影为一条 Assistant/Error，不再额外生成 System 通知。
@@ -432,6 +969,31 @@ fn spawn_backend<B: ConversationBackend>(
                             turn: true,
                             session_error: backend.is_session_error(),
                             unpersisted_response: backend.take_unpersisted_response(),
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::PromptWithSkill { name, input } => {
+                        let result = backend.respond_with_skill(name, input);
+                        BackendResponse {
+                            result,
+                            notice: None,
+                            turn: true,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: backend.take_unpersisted_response(),
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    BackendCommand::Management(action) => {
+                        let (result, notice) = match backend.manage(action.clone()) {
+                            Ok(result) => (Ok(String::new()), Notice::Management(action, result)),
+                            Err(error) => (Err(BackendError::Failed), Notice::Text(error)),
+                        };
+                        BackendResponse {
+                            result,
+                            notice: Some(notice),
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
                             interrupt_handle: backend.interrupt_handle(),
                         }
                     }
@@ -456,7 +1018,7 @@ fn spawn_backend<B: ConversationBackend>(
                                 Box::new(|text| Notice::Retracted(text.to_owned())),
                             ),
                             BackendCommand::EditLastUser(content) => (
-                                Box::new(move |b| b.edit_last_message(content)),
+                                Box::new(move |b| b.edit_last_message_input(content)),
                                 Box::new(|text| Notice::Text(text.to_owned())),
                             ),
                             // 答案文本直接上屏（notice 模式），result 只作成败信号。
@@ -468,7 +1030,11 @@ fn spawn_backend<B: ConversationBackend>(
                                 Box::new(|b| b.bring_back_btw()),
                                 Box::new(|text| Notice::Text(text.to_owned())),
                             ),
-                            BackendCommand::Prompt(_) => unreachable!("Prompt handled above"),
+                            BackendCommand::Prompt(_)
+                            | BackendCommand::PromptWithSkill { .. }
+                            | BackendCommand::Management(_) => {
+                                unreachable!("Prompt handled above")
+                            }
                         };
                         let (result, notice) = match call(&mut backend) {
                             Ok(text) => (Ok(text.clone()), Some(transform(&text))),
@@ -529,10 +1095,15 @@ fn drain_one_response(
                 Locale::Zh => format!("[旁问回答] {answer}"),
                 Locale::En => format!("[Side question] {answer}"),
             },
+            Notice::Management(action, result) => {
+                update_session_resources(app, &action, &result);
+                format_management_result(app.locale, action, result)
+            }
         };
         app.messages.push(UiMessage {
             role: MessageRole::System,
             content,
+            attachments: Vec::new(),
         });
     }
     // 动作响应（fork/export/btw）不是回合：不进 finish，避免空闲窗内把
@@ -552,6 +1123,118 @@ fn drain_one_response(
         response.unpersisted_response,
     ) {
         dispatch(app, commands, BackendCommand::Prompt(next));
+    }
+}
+
+fn update_session_resources(
+    app: &mut AppState,
+    action: &ManagementAction,
+    result: &ManagementResult,
+) {
+    let Some(resources) = app.session_info.as_mut().map(|info| &mut info.resources) else {
+        return;
+    };
+    match (action, result) {
+        (ManagementAction::McpList, ManagementResult::McpList(servers)) => {
+            resources.mcp_servers = servers
+                .iter()
+                .filter(|(_, status)| *status == McpServerStatus::Connected)
+                .map(|(name, _)| name.clone())
+                .collect();
+        }
+        (
+            ManagementAction::McpStart(name) | ManagementAction::McpReconnect(name),
+            ManagementResult::Completed(_),
+        ) => {
+            if !resources.mcp_servers.contains(name) {
+                resources.mcp_servers.push(name.clone());
+            }
+        }
+        (ManagementAction::McpStop(name), ManagementResult::Completed(_)) => {
+            resources.mcp_servers.retain(|server| server != name);
+        }
+        (ManagementAction::SkillsList, ManagementResult::SkillsList(skills)) => {
+            resources.skills.clone_from(skills);
+        }
+        (ManagementAction::SkillsInstall(_), ManagementResult::Completed(Some(name)))
+            if !resources.skills.contains(name) =>
+        {
+            resources.skills.push(name.clone());
+        }
+        _ => {}
+    }
+}
+
+fn format_management_result(
+    locale: Locale,
+    action: ManagementAction,
+    result: ManagementResult,
+) -> String {
+    match (action, result) {
+        (ManagementAction::McpList, ManagementResult::McpList(servers)) => {
+            if servers.is_empty() {
+                return locale
+                    .text(
+                        "当前没有配置 MCP 服务器。",
+                        "No MCP servers are configured.",
+                    )
+                    .to_owned();
+            }
+            let mut lines = vec![locale.text("MCP 服务器：", "MCP servers:").to_owned()];
+            lines.extend(servers.into_iter().map(|(name, status)| {
+                let status = match (locale, status) {
+                    (Locale::Zh, McpServerStatus::Connected) => "已连接",
+                    (Locale::Zh, McpServerStatus::Stopped) => "已停止",
+                    (Locale::Zh, McpServerStatus::Unavailable) => "未连接",
+                    (Locale::En, McpServerStatus::Connected) => "connected",
+                    (Locale::En, McpServerStatus::Stopped) => "stopped",
+                    (Locale::En, McpServerStatus::Unavailable) => "unavailable",
+                };
+                format!("{name} — {status}")
+            }));
+            lines.join("\n")
+        }
+        (ManagementAction::SkillsList, ManagementResult::SkillsList(skills)) => {
+            if skills.is_empty() {
+                locale
+                    .text("当前没有已安装的技能。", "No skills are installed.")
+                    .to_owned()
+            } else {
+                format!(
+                    "{}:\n{}",
+                    locale.text("已安装技能", "Installed skills"),
+                    skills.join("\n")
+                )
+            }
+        }
+        (ManagementAction::McpInstall { name, .. }, ManagementResult::Completed(_)) => match locale
+        {
+            Locale::Zh => format!("已安装 MCP 配置“{name}”；运行 /mcp start {name} 启动。"),
+            Locale::En => {
+                format!("Installed MCP config for {name}; run /mcp start {name} to start it.")
+            }
+        },
+        (ManagementAction::McpStart(name), ManagementResult::Completed(_)) => match locale {
+            Locale::Zh => format!("MCP 服务器“{name}”已启动。"),
+            Locale::En => format!("MCP server {name} started."),
+        },
+        (ManagementAction::McpStop(name), ManagementResult::Completed(_)) => match locale {
+            Locale::Zh => format!("MCP 服务器“{name}”已停止。"),
+            Locale::En => format!("MCP server {name} stopped."),
+        },
+        (ManagementAction::McpReconnect(name), ManagementResult::Completed(_)) => match locale {
+            Locale::Zh => format!("MCP 服务器“{name}”已重新连接。"),
+            Locale::En => format!("MCP server {name} reconnected."),
+        },
+        (ManagementAction::SkillsInstall(_), ManagementResult::Completed(Some(name))) => {
+            match locale {
+                Locale::Zh => format!("技能“{name}”已安装。"),
+                Locale::En => format!("Skill {name} installed."),
+            }
+        }
+        _ => locale
+            .text("管理操作已完成。", "Management action completed.")
+            .to_owned(),
     }
 }
 
@@ -626,13 +1309,18 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         if app.pending_question.is_some() {
             return;
         }
+        app.slash_menu_open = false;
+        app.slash_selected = 0;
         app.usage_panel_open = !app.usage_panel_open;
         app.usage_scroll = 0;
         return;
     }
     // 硬打断优先于用量面板；Esc 仅在空闲时关闭面板，忙时必须停下当前回合。
     if key.code == KeyCode::Esc {
-        if app.busy {
+        if app.slash_menu_open {
+            app.slash_menu_open = false;
+            app.slash_selected = 0;
+        } else if app.busy {
             if let Some(handle) = app.interrupt_handle.as_ref() {
                 handle.trigger();
             }
@@ -672,16 +1360,52 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         }
         return;
     }
+    if app.slash_menu_open {
+        let suggestion_count = slash_suggestions(app).len();
+        match key.code {
+            KeyCode::Up if suggestion_count > 0 => {
+                app.slash_selected = if app.slash_selected == 0 {
+                    suggestion_count - 1
+                } else {
+                    app.slash_selected - 1
+                };
+                return;
+            }
+            KeyCode::Down if suggestion_count > 0 => {
+                app.slash_selected = (app.slash_selected + 1) % suggestion_count;
+                return;
+            }
+            KeyCode::Tab if suggestion_count > 0 => {
+                complete_slash_suggestion(app);
+                return;
+            }
+            _ => {}
+        }
+    }
     // btw 旁路（btw-side-channel）：busy 也可用——插问不干扰主任务；
     // 空输入不发（无问题可问）；命令在 worker 通道排队，主回合结束后处理。
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
-        if !app.backend_available || app.exit_requested || app.input.trim().is_empty() {
+        if !app.backend_available || app.exit_requested {
+            return;
+        }
+        if !app.attachments.is_empty() {
+            app.status = app
+                .locale
+                .text(
+                    "旁问不支持图片，请先移除图片。",
+                    "Side questions do not support images; remove images first.",
+                )
+                .to_string();
+            return;
+        }
+        if app.input.trim().is_empty() {
             return;
         }
         let question = std::mem::take(&mut app.input);
         app.messages.push(UiMessage {
             role: MessageRole::BtwQuestion,
             content: question.clone(),
+            attachments: Vec::new(),
         });
         dispatch(app, commands, BackendCommand::AskBtw(question));
         return;
@@ -713,7 +1437,20 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
-        if !app.backend_available || app.exit_requested || app.input.trim().is_empty() {
+        if !app.backend_available
+            || app.exit_requested
+            || (app.input.trim().is_empty() && app.attachments.is_empty())
+        {
+            return;
+        }
+        if !app.attachments.is_empty() && !app.image_input_supported() {
+            app.status = app
+                .locale
+                .text(
+                    "当前模型不支持图片输入。",
+                    "The current model does not support image input.",
+                )
+                .to_string();
             return;
         }
         // 编辑 = 用输入框文本替换最近一条 user 消息（新分支新记录，原文永存）。
@@ -728,7 +1465,12 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
                 .to_string();
         }
         let content = std::mem::take(&mut app.input);
-        dispatch(app, commands, BackendCommand::EditLastUser(content));
+        let attachments = std::mem::take(&mut app.attachments);
+        dispatch(
+            app,
+            commands,
+            BackendCommand::EditLastUser(UserInput::new(content, attachments)),
+        );
         return;
     }
     // 分叉 / 导出：忙时忽略（活跃 turn 不可改历史，ADR-0017 硬语义同口径）；
@@ -749,24 +1491,105 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
     if app.exit_requested {
         return;
     }
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.code == KeyCode::Char('y')
+        && app.pending_approval.is_none()
+    {
+        app.copy_last_assistant();
+        return;
+    }
+    // Ctrl+V（Windows/WSL 也可 Alt+V）只触发异步读图，不插入终端传来的控制字符。
+    // 审批或问题模态打开时忽略，避免弹窗期间偷偷改动草稿附件。
+    if key.code == KeyCode::Char('v')
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        if app.pending_approval.is_some() || app.pending_question.is_some() {
+            return;
+        }
+        app.request_clipboard_image();
+        return;
+    }
 
     match key.code {
         KeyCode::Enter => {
-            if let Some(command) = parse_language_command(&app.input) {
-                app.apply_language_command(command);
-            } else if let Some(prompt) = app.submit() {
-                dispatch(app, commands, BackendCommand::Prompt(prompt));
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                // Shift+Enter 只换行，不触发发送；发送仍由不带修饰的 Enter 负责。
+                app.input.push('\n');
+                app.slash_menu_open = false;
+            } else {
+                let command = app
+                    .slash_execution_armed
+                    .then(|| parse_slash_command(&app.input))
+                    .flatten();
+                let suggestions = slash_suggestions(app);
+                let exact_suggestion = suggestions.iter().any(|suggestion| {
+                    suggestion
+                        .completion
+                        .trim()
+                        .eq_ignore_ascii_case(app.input.trim())
+                });
+                let incomplete_btw = matches!(command, Some(SlashCommand::BtwMissing));
+                if app.slash_menu_open
+                    && !suggestions.is_empty()
+                    && (incomplete_btw || !exact_suggestion)
+                {
+                    complete_slash_suggestion(app);
+                } else {
+                    app.slash_menu_open = false;
+                    app.slash_selected = 0;
+                    app.slash_execution_armed = false;
+                    if let Some(command) = command {
+                        run_slash_command(app, commands, command);
+                    } else if let Some(prompt) = app.submit() {
+                        dispatch(app, commands, BackendCommand::Prompt(prompt));
+                    }
+                }
             }
         }
         KeyCode::Backspace => {
-            app.input.pop();
+            if app.input.is_empty() && !app.attachments.is_empty() {
+                app.attachments.pop();
+                app.status = match app.locale {
+                    Locale::Zh => format!("已移除图片（剩余 {} 张）", app.attachments.len()),
+                    Locale::En => format!("Image removed ({} left)", app.attachments.len()),
+                };
+            } else {
+                app.input.pop();
+            }
+            if app.input.is_empty() {
+                app.slash_execution_armed = false;
+            }
+            if app.slash_menu_open {
+                if slash_suggestions(app).is_empty() {
+                    app.slash_menu_open = false;
+                    app.slash_selected = 0;
+                } else {
+                    app.slash_selected = 0;
+                }
+            }
         }
         KeyCode::Char(character)
             if !key
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
+            let starts_typed_slash = app.input.is_empty() && character == '/';
             app.input.push(character);
+            if starts_typed_slash {
+                app.slash_execution_armed = true;
+            }
+            if app.input.starts_with('/') {
+                app.slash_menu_open = true;
+                app.slash_selected = 0;
+                if slash_suggestions(app).is_empty() {
+                    app.slash_menu_open = false;
+                }
+            } else {
+                app.slash_menu_open = false;
+                app.slash_selected = 0;
+            }
         }
         _ => {}
     }
@@ -788,7 +1611,7 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
     } else if let Some(form) = question {
         render_question_panel(frame, areas[2], form, app.locale);
     }
-    render_input(frame, areas[3], app);
+    render_input(frame, areas[3], app, composer_has_rule_row(area));
     render_footer(frame, areas[4], app, usage_status.as_ref());
     if app.usage_panel_open {
         // 仅打开用量面板时克隆完整请求账；底栏逐帧只读常量体积摘要。
@@ -812,7 +1635,7 @@ fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
         .flatten();
     let decision_visible = approval_request.is_some() || question.is_some();
     let footer_height = footer_height(area);
-    let input_height = composer_height(area);
+    let input_height = composer_height(area, app);
     // 去掉常驻顶栏：品牌只出现在空态，目录/分支/模型收进底栏。
     let header_height = 0;
     let decision_height = if approval_request.is_some() {
@@ -1359,12 +2182,37 @@ fn display_workspace(workspace: &Path) -> String {
 }
 
 /// 输入区平时是细线 + 单行编辑器；空间不足时只保留单行。
-fn composer_height(area: Rect) -> u16 {
-    if area.height >= 9 && area.width >= 30 {
-        2
-    } else {
-        u16::from(area.height >= 2)
+const MAX_INPUT_ROWS: u16 = 5;
+
+fn input_row_count(input: &str) -> u16 {
+    u16::try_from(input.split('\n').count())
+        .unwrap_or(u16::MAX)
+        .max(1)
+}
+
+fn composer_has_rule_row(area: Rect) -> bool {
+    area.height >= 9 && area.width >= 30
+}
+
+fn composer_height(area: Rect, app: &AppState) -> u16 {
+    if area.height < 2 {
+        return 0;
     }
+    let base: u16 = if composer_has_rule_row(area) { 2 } else { 1 };
+    let rows = input_row_count(&app.input).min(MAX_INPUT_ROWS);
+    let attachment_rows = u16::from(!app.attachments.is_empty());
+    let slash_rows =
+        u16::try_from(slash_suggestions(app).len().min(MAX_SLASH_MENU_ROWS)).unwrap_or(u16::MAX);
+    let desired = base
+        .saturating_add(rows.saturating_sub(1))
+        .saturating_add(attachment_rows)
+        .saturating_add(slash_rows);
+    // 至少给对话区留一行，避免多行输入把转录内容完全挤掉。
+    let max_height = area
+        .height
+        .saturating_sub(footer_height(area, activity_line_visible(app)).saturating_add(1))
+        .max(1);
+    desired.min(max_height)
 }
 
 fn text_width(text: &str) -> usize {
@@ -1397,6 +2245,7 @@ fn wrap_to_width(text: &str, width: usize) -> Vec<String> {
 
 const USER_MESSAGE_BG: Color = Color::Rgb(32, 48, 68);
 const USER_MESSAGE_FG: Color = Color::Rgb(228, 236, 246);
+const MAX_SLASH_MENU_ROWS: usize = 3;
 
 fn user_message_style() -> Style {
     Style::default().fg(USER_MESSAGE_FG).bg(USER_MESSAGE_BG)
@@ -1481,7 +2330,15 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             MessageRole::User => {
                 transcript.push(Line::from(""));
                 let inner = width.saturating_sub(2).max(1);
-                for row in wrap_to_width(&message.content, inner) {
+                let mut body = String::new();
+                if !message.attachments.is_empty() {
+                    body.push_str(&attachment_summary(&message.attachments, app.locale));
+                    if !message.content.is_empty() {
+                        body.push('\n');
+                    }
+                }
+                body.push_str(&message.content);
+                for row in wrap_to_width(&body, inner) {
                     let used = text_width(&row);
                     let pad = width.saturating_sub(used.saturating_add(1));
                     transcript.push(Line::from(Span::styled(
@@ -1517,6 +2374,15 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 transcript.push(Line::from(header));
                 let content_style = role.content_style();
                 let inner = width.saturating_sub(3).max(1);
+                if !message.attachments.is_empty() {
+                    let summary = attachment_summary(&message.attachments, app.locale);
+                    transcript.extend(wrap_to_width(&summary, inner).into_iter().map(|line| {
+                        Line::from(Span::styled(
+                            format!("   {line}"),
+                            Style::default().fg(Color::DarkGray),
+                        ))
+                    }));
+                }
                 transcript.extend(
                     wrap_to_width(&message.content, inner)
                         .into_iter()
@@ -1579,7 +2445,68 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
 }
 
-fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+fn has_assistant_response(app: &AppState) -> bool {
+    app.messages
+        .iter()
+        .any(|message| message.role == MessageRole::Assistant)
+}
+
+fn format_image_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn attachment_summary(attachments: &[ImageAttachment], locale: Locale) -> String {
+    let label = locale.text("图片", "Image");
+    attachments
+        .iter()
+        .enumerate()
+        .map(|(index, attachment)| {
+            let format = attachment
+                .media_type
+                .rsplit('/')
+                .next()
+                .unwrap_or(&attachment.media_type)
+                .to_ascii_uppercase();
+            format!(
+                "{label} {}: {} {}",
+                index + 1,
+                format,
+                format_image_size(attachment.data.len())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn truncate_to_width(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text_width(text) <= width {
+        return text.to_string();
+    }
+    let mut result = String::new();
+    let mut used = 0usize;
+    for character in text.chars() {
+        let mut buf = [0u8; 4];
+        let char_width = text_width(character.encode_utf8(&mut buf));
+        if used.saturating_add(char_width) >= width {
+            break;
+        }
+        result.push(character);
+        used = used.saturating_add(char_width);
+    }
+    result.push('…');
+    result
+}
+
+fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_row: bool) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -1588,10 +2515,14 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         BRAND_ACCENT
     };
-    let field_y = if area.height >= 2 {
+    let field_offset = u16::from(reserve_rule_row);
+    if reserve_rule_row && has_assistant_response(app) {
         let rule = "─".repeat(usize::from(area.width));
         frame.render_widget(
-            Paragraph::new(Span::styled(rule, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Span::styled(
+                rule,
+                Style::default().fg(Color::DarkGray),
+            )),
             Rect {
                 x: area.x,
                 y: area.y,
@@ -1599,10 +2530,76 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                 height: 1,
             },
         );
-        area.y.saturating_add(1)
-    } else {
-        area.y
-    };
+    }
+    let mut field_y = area.y.saturating_add(field_offset);
+    let mut field_height = area
+        .height
+        .saturating_sub(field_offset)
+        .max(1)
+        .min(area.height);
+    let suggestions = slash_suggestions(app);
+    let required_field_rows = 1 + usize::from(!app.attachments.is_empty());
+    let menu_rows = suggestions
+        .len()
+        .min(MAX_SLASH_MENU_ROWS)
+        .min(usize::from(field_height).saturating_sub(required_field_rows));
+    if menu_rows > 0 {
+        let last_start = suggestions.len().saturating_sub(menu_rows);
+        let first = app
+            .slash_selected
+            .saturating_sub(menu_rows.saturating_sub(1))
+            .min(last_start);
+        for offset in 0..menu_rows {
+            let index = first + offset;
+            let suggestion = suggestions[index];
+            let selected = index == app.slash_selected;
+            let marker = if selected { "›" } else { " " };
+            let description = app
+                .locale
+                .text(suggestion.description_zh, suggestion.description_en);
+            let text = truncate_to_width(
+                &format!(" {marker} {}  {description}", suggestion.label),
+                usize::from(area.width),
+            );
+            let style = if selected {
+                Style::default()
+                    .fg(BRAND_ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(text, style)),
+                Rect {
+                    x: area.x,
+                    y: field_y.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX)),
+                    width: area.width,
+                    height: 1,
+                },
+            );
+        }
+        let consumed = u16::try_from(menu_rows).unwrap_or(u16::MAX);
+        field_y = field_y.saturating_add(consumed);
+        field_height = field_height.saturating_sub(consumed);
+    }
+    if !app.attachments.is_empty() && field_height > 1 {
+        let summary = attachment_summary(&app.attachments, app.locale);
+        let summary = truncate_to_width(&summary, usize::from(area.width));
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                summary,
+                Style::default().fg(Color::DarkGray),
+            )),
+            Rect {
+                x: area.x,
+                y: field_y,
+                width: area.width,
+                height: 1,
+            },
+        );
+        field_y = field_y.saturating_add(1);
+        field_height = field_height.saturating_sub(1);
+    }
     let (field_x, field_width) = if area.width >= 6 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1623,41 +2620,46 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         (area.x, area.width)
     };
-    let (input_line, input_style) = if app.input.is_empty() {
-        (
-            if field_width >= 2 {
-                format!("▏{}", app.locale.text("输入消息...", "Type a message..."))
-            } else {
-                String::new()
-            },
-            Style::default().fg(Color::DarkGray),
-        )
+    let lines: Vec<&str> = app.input.split('\n').collect();
+    let visible = usize::from(field_height);
+    let start = lines.len().saturating_sub(visible);
+    let input_style = if app.input.is_empty() {
+        Style::default().fg(Color::DarkGray)
     } else {
-        let mut line = app.input.clone();
-        if field_width >= 2 {
-            line.push('▏');
+        Style::default()
+    };
+    for (offset, line) in lines[start..].iter().enumerate() {
+        let is_last = start + offset + 1 == lines.len();
+        let mut content = (*line).to_string();
+        if is_last {
+            if app.input.is_empty() {
+                if field_width >= 1 {
+                    content.push('▏');
+                }
+            } else if field_width >= 2 {
+                content.push('▏');
+            }
         }
-        (line, Style::default())
-    };
-    let scroll = if field_width == 0 {
-        0
-    } else {
-        u16::try_from(
-            Line::from(input_line.as_str())
-                .width()
-                .saturating_sub(usize::from(field_width)),
-        )
-        .unwrap_or(u16::MAX)
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(input_line, input_style)).scroll((0, scroll)),
-        Rect {
-            x: field_x,
-            y: field_y,
-            width: field_width,
-            height: 1,
-        },
-    );
+        let scroll = if is_last && field_width > 0 {
+            u16::try_from(
+                Line::from(content.as_str())
+                    .width()
+                    .saturating_sub(usize::from(field_width)),
+            )
+            .unwrap_or(u16::MAX)
+        } else {
+            0
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(content, input_style)).scroll((0, scroll)),
+            Rect {
+                x: field_x,
+                y: field_y.saturating_add(u16::try_from(offset).unwrap_or(u16::MAX)),
+                width: field_width,
+                height: 1,
+            },
+        );
+    }
 }
 
 fn compact_count(value: u64) -> String {
@@ -1672,67 +2674,136 @@ fn compact_count(value: u64) -> String {
     }
 }
 
-fn status_metric_spans_in(status: Option<&UsageStatus>, locale: Locale) -> Vec<Span<'static>> {
+fn format_context_percent(ratio: f64) -> String {
+    let percent = ratio.max(0.0) * 100.0;
+    if percent >= 10.0 {
+        format!("{percent:.0}%")
+    } else {
+        format!("{percent:.1}%")
+    }
+}
+
+fn context_bar(ratio: f64) -> (String, Color) {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let filled = ((clamped * 5.0).round() as usize).min(5);
+    let color = if ratio >= 0.9 {
+        Color::Red
+    } else if ratio >= 0.7 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    (
+        format!("{}{}", "█".repeat(filled), "░".repeat(5 - filled)),
+        color,
+    )
+}
+
+fn context_metric_spans(
+    status: Option<&UsageStatus>,
+    locale: Locale,
+    compact_exact: bool,
+) -> Vec<Span<'static>> {
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    if status.latest_input_window_ratio.is_none() && status.latest_context_window.is_none() {
+        return Vec::new();
+    }
+    let label = locale.text("上下文", "Ctx");
+    let mut spans = vec![Span::styled(
+        format!("{label} "),
+        Style::default().fg(Color::DarkGray),
+    )];
+    if let Some(ratio) = status.latest_input_window_ratio {
+        let (bar, color) = context_bar(ratio);
+        spans.push(Span::styled(
+            format_context_percent(ratio),
+            Style::default().fg(color),
+        ));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(bar, Style::default().fg(color)));
+        if !compact_exact && let Some(window) = status.latest_context_window {
+            let used = status
+                .latest_input_tokens
+                .unwrap_or_else(|| (ratio.max(0.0) * f64::from(window)).round() as u64);
+            spans.push(Span::styled(
+                format!(
+                    " {}/{}",
+                    compact_count(used),
+                    compact_count(u64::from(window))
+                ),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+    } else if let Some(window) = status.latest_context_window {
+        spans.push(Span::styled(
+            compact_count(u64::from(window)),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    spans
+}
+
+fn status_metric_spans_in(
+    status: Option<&UsageStatus>,
+    locale: Locale,
+    mode: TuiStatusMode,
+    compact_exact: bool,
+) -> Vec<Span<'static>> {
     let metric = |label: &'static str, value: String| -> Vec<Span<'static>> {
         vec![
-            Span::styled(format!("{label} "), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{label} "),
+                Style::default().fg(Color::DarkGray),
+            ),
             Span::styled(value, Style::default().fg(Color::Gray)),
         ]
     };
-    let input = status.and_then(|status| status.input_tokens);
-    let output = status.and_then(|status| status.output_tokens);
-    let cache = status.and_then(
-        |status| match (status.cache_read_tokens, status.input_tokens) {
-            (Some(read), Some(input)) if input > 0 => {
-                Some(format!("{:.1}%", read as f64 / input as f64 * 100.0))
-            }
-            (Some(read), _) => Some(compact_count(read)),
-            _ => None,
-        },
-    );
-    let reasoning = status.and_then(|status| status.reasoning_tokens);
-    let speed = status.and_then(|status| status.latest_output_tokens_per_second);
-    let context = status.and_then(|status| {
-        status
-            .latest_input_window_ratio
-            .map(|ratio| format!("{:.1}%", ratio * 100.0))
-            .or_else(|| {
-                status
-                    .latest_context_window
-                    .map(|window| compact_count(u64::from(window)))
-            })
-    });
-    let dash = || "—".to_string();
-    let mut pieces = Vec::new();
-    if let Some(context) = context {
-        pieces.push(metric(locale.text("上下文", "Ctx"), context));
+    let mut pieces: Vec<Vec<Span<'static>>> = Vec::new();
+    let context = context_metric_spans(status, locale, compact_exact);
+    if !context.is_empty() {
+        pieces.push(context);
     }
-    pieces.push(metric(
-        locale.text("输入", "In"),
-        input.map(compact_count).unwrap_or_else(dash),
-    ));
-    pieces.push(metric(
-        locale.text("输出", "Out"),
-        output.map(compact_count).unwrap_or_else(dash),
-    ));
-    pieces.push(metric(
-        locale.text("缓存", "Cache"),
-        cache.unwrap_or_else(dash),
-    ));
-    pieces.push(metric(
-        locale.text("思考", "Reason"),
-        reasoning.map(compact_count).unwrap_or_else(dash),
-    ));
-    pieces.push(metric(
-        locale.text("速率", "Speed"),
-        speed
-            .map(|rate| format!("{rate:.1} tok/s"))
-            .unwrap_or_else(dash),
-    ));
+    if mode != TuiStatusMode::Minimal {
+        let input = status.and_then(|status| status.input_tokens);
+        let output = status.and_then(|status| status.output_tokens);
+        let cache = status
+            .and_then(|status| status.latest_cache_read_ratio)
+            .map(format_context_percent);
+        let reasoning = status.and_then(|status| status.reasoning_tokens);
+        let speed = status.and_then(|status| status.latest_output_tokens_per_second);
+        if let Some(input) = input {
+            pieces.push(metric(locale.text("输入", "In"), compact_count(input)));
+        }
+        if let Some(output) = output {
+            pieces.push(metric(locale.text("输出", "Out"), compact_count(output)));
+        }
+        if let Some(cache) = cache {
+            pieces.push(metric(locale.text("缓存命中", "Cache hit"), cache));
+        }
+        if mode == TuiStatusMode::Full
+            && let Some(reasoning) = reasoning
+        {
+            pieces.push(metric(
+                locale.text("思考", "Reason"),
+                compact_count(reasoning),
+            ));
+        }
+        if let Some(speed) = speed {
+            pieces.push(metric(
+                locale.text("请求均速", "Avg"),
+                format!("{speed:.1} tok/s"),
+            ));
+        }
+    }
     let mut spans = Vec::new();
     for (index, piece) in pieces.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(Color::DarkGray),
+            ));
         }
         spans.extend(piece);
     }
@@ -1868,16 +2939,27 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
             first.push(Span::raw("  "));
         }
         first.extend(right);
-        let mut second = vec![Span::raw("  ")];
-        second.extend(status_metric_spans_in(status, app.locale));
-        if footer_hints_visible(app) {
-            second.push(Span::raw("   "));
-            second.push(Span::styled(
-                footer_hints_in(app),
-                Style::default().fg(Color::DarkGray),
-            ));
+        let metrics = if has_assistant_response(app) {
+            let compact_exact = app.status_mode != TuiStatusMode::Full || area.width < 80;
+            status_metric_spans_in(status, app.locale, app.status_mode, compact_exact)
+        } else {
+            Vec::new()
+        };
+        let hints_visible = footer_hints_visible(app);
+        let mut lines = vec![Line::from(first)];
+        if !metrics.is_empty() || hints_visible {
+            let mut second = vec![Span::raw("  ")];
+            second.extend(metrics);
+            if hints_visible {
+                second.push(Span::raw("   "));
+                second.push(Span::styled(
+                    footer_hints_in(app),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            lines.push(Line::from(second));
         }
-        vec![Line::from(first), Line::from(second)]
+        lines
     } else {
         let (dot, dot_color) = if app.exit_requested {
             ("○", Color::DarkGray)
@@ -1895,7 +2977,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
             Span::styled(
                 app.status.clone(),
                 Style::default()
-                    .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                    .fg(if app.busy {
+                        Color::Yellow
+                    } else {
+                        Color::Gray
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
@@ -1916,7 +3002,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
                 taken.push(ch);
                 width += w;
             }
-            spans.push(Span::styled(taken, Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                taken,
+                Style::default().fg(Color::DarkGray),
+            ));
         }
         vec![Line::from(spans)]
     };
@@ -2200,6 +3289,30 @@ fn totals_line(snapshot: &UsageSnapshot) -> String {
     totals_line_in(snapshot, Locale::Zh)
 }
 
+fn latest_context_line_in(snapshot: &UsageSnapshot, locale: Locale) -> Option<String> {
+    let usage = snapshot
+        .requests
+        .iter()
+        .rev()
+        .find_map(|request| request.usage.as_ref())?;
+    let window = usage.context_window?;
+    let label = locale.text("最近上下文", "Latest context");
+    if let Some(ratio) = usage.input_window_ratio {
+        let (bar, _) = context_bar(ratio);
+        let used = usage
+            .input_tokens
+            .unwrap_or_else(|| (ratio.max(0.0) * f64::from(window)).round() as u64);
+        Some(format!(
+            "{label} {} {bar} {}/{}",
+            format_context_percent(ratio),
+            compact_count(used),
+            compact_count(u64::from(window))
+        ))
+    } else {
+        Some(format!("{label} {}", compact_count(u64::from(window))))
+    }
+}
+
 fn render_usage_panel_in(
     frame: &mut Frame<'_>,
     area: ratatui::layout::Rect,
@@ -2220,6 +3333,9 @@ fn render_usage_panel_in(
             Locale::Zh => format!("累计：{}", totals_line_in(snapshot, locale)),
             Locale::En => format!("Total: {}", totals_line_in(snapshot, locale)),
         });
+        if let Some(context) = latest_context_line_in(snapshot, locale) {
+            raw_lines.push(context);
+        }
         raw_lines.push(String::new());
         for (index, request) in snapshot.requests.iter().enumerate() {
             let identity = request_identity(request)
@@ -2376,15 +3492,28 @@ impl MessageRole {
 struct UiMessage {
     role: MessageRole,
     content: String,
+    attachments: Vec<ImageAttachment>,
 }
 
 struct AppState {
     locale: Locale,
     input: String,
+    slash_menu_open: bool,
+    slash_execution_armed: bool,
+    slash_selected: usize,
+    /// 待发送图片附件草稿；随提交清空，失败时保留。
+    attachments: Vec<ImageAttachment>,
+    /// 后台剪贴板读取通道（一次只允许一个读取中任务）。
+    clipboard_rx: Option<
+        Receiver<
+            Result<crate::clipboard_image::ClipboardImage, crate::clipboard_image::ClipboardError>,
+        >,
+    >,
+    clipboard_next_index: usize,
     messages: Vec<UiMessage>,
     busy: bool,
     /// 排队镜像（收敛J）：seq 与内核注入队列对账，重复内容不再歧义。
-    queued: std::collections::VecDeque<(u64, String)>,
+    queued: std::collections::VecDeque<(u64, UserInput)>,
     next_injection_seq: u64,
     interrupt_handle: Option<InterruptFlag>,
     backend_available: bool,
@@ -2407,10 +3536,13 @@ struct AppState {
     /// 待答问题表单（ask-user-question）：审批到达时原地冻结隐藏，结算后恢复。
     pending_question: Option<QuestionForm>,
     usage_store: Option<Arc<UsageStore>>,
+    status_mode: TuiStatusMode,
     usage_panel_open: bool,
     usage_scroll: u16,
     session_info: Option<SessionInfo>,
     branch: Option<String>,
+    /// 待写入终端剪贴板的文本（OSC 52）；由事件循环统一写出，不保存到磁盘。
+    pending_clipboard: Option<String>,
 }
 
 impl Default for AppState {
@@ -2418,6 +3550,12 @@ impl Default for AppState {
         Self {
             locale: Locale::Zh,
             input: String::new(),
+            slash_menu_open: false,
+            slash_execution_armed: false,
+            slash_selected: 0,
+            attachments: Vec::new(),
+            clipboard_rx: None,
+            clipboard_next_index: 1,
             messages: Vec::new(),
             busy: false,
             queued: std::collections::VecDeque::new(),
@@ -2434,10 +3572,12 @@ impl Default for AppState {
             approval_focus: ApprovalFocus::Deny,
             pending_question: None,
             usage_store: None,
+            status_mode: TuiStatusMode::default(),
             usage_panel_open: false,
             usage_scroll: 0,
             session_info: None,
             branch: None,
+            pending_clipboard: None,
         }
     }
 }
@@ -2684,6 +3824,307 @@ fn route_key(
     handle_key(app, key, commands);
 }
 
+/// 把粘贴文本的换行统一为 \n，去掉末尾换行和终端控制字符。
+/// 控制字符（如 ESC、BEL）必须过滤，避免粘贴内容向终端注入转义序列。
+fn normalize_pasted_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push('\n');
+            }
+            '\n' => normalized.push('\n'),
+            '\t' => normalized.push(' '),
+            character if character.is_control() => {}
+            character => normalized.push(character),
+        }
+    }
+    let end = normalized.trim_end_matches('\n').len();
+    normalized.truncate(end);
+    normalized
+}
+
+/// 括号粘贴只写入输入框（或问题 Other 输入），不自动发送、不触发命令。
+fn route_paste(app: &mut AppState, text: &str) {
+    if app.exit_requested || app.usage_panel_open {
+        return;
+    }
+    app.slash_menu_open = false;
+    app.slash_execution_armed = false;
+    app.slash_selected = 0;
+    if app.pending_approval.is_some() {
+        return;
+    }
+    let normalized = normalize_pasted_text(text);
+    if normalized.is_empty() {
+        // 终端拦截了 Ctrl+V 但以空粘贴事件转交：按常见 TUI 约定触发读剪贴板。
+        if text.is_empty() && app.pending_question.is_none() {
+            app.request_clipboard_image();
+        }
+        return;
+    }
+    if app.pending_question.is_some() {
+        // 问题面板的 Other 输入只接受文本，不把路径转成图片附件。
+    } else {
+        match images_from_pasted_paths(&normalized) {
+            PastedPathOutcome::NotImages => {}
+            PastedPathOutcome::Images(images) => {
+                app.add_attachments(images);
+                return;
+            }
+            PastedPathOutcome::TooMany => {
+                app.status = app
+                    .locale
+                    .text("图片数量已达上限（10 张）。", "Image limit reached (10).")
+                    .to_string();
+                return;
+            }
+            PastedPathOutcome::TooLarge => {
+                app.status = app
+                    .locale
+                    .text(
+                        "图片过大，单张上限 5 MB、总计 20 MB。",
+                        "Image too large (5 MB each, 20 MB total).",
+                    )
+                    .to_string();
+                return;
+            }
+            PastedPathOutcome::InvalidFormat => {
+                app.status = app
+                    .locale
+                    .text("不支持的图片格式。", "Unsupported image format.")
+                    .to_string();
+                return;
+            }
+        }
+    }
+    if let Some(form) = app.pending_question.as_mut() {
+        let (option_count, multi) = {
+            let question = form.current_question();
+            (question.options.len(), question.multi_select)
+        };
+        if form.focus == QuestionFocus::Fields && form.cursor == option_count {
+            let remaining = 4000usize.saturating_sub(form.other.chars().count());
+            if remaining == 0 {
+                return;
+            }
+            if !multi {
+                form.selected.fill(false);
+            }
+            form.other.extend(normalized.chars().take(remaining));
+        }
+        return;
+    }
+    app.input.push_str(&normalized);
+}
+
+enum PastedPathOutcome {
+    NotImages,
+    Images(Vec<ImageAttachment>),
+    TooMany,
+    TooLarge,
+    InvalidFormat,
+}
+
+fn is_supported_image_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif"
+                )
+            })
+}
+
+/// 把一段路径文本切成路径列表：每行一个，或单行用空白分隔；支持单双引号和
+/// 反斜杠转义，便于终端把带空格的拖拽路径原样贴进来。
+fn split_pasted_paths(text: &str) -> Option<Vec<PathBuf>> {
+    let strip_quotes = |value: &str| -> String {
+        let trimmed = value.trim();
+        if trimmed.len() >= 2 {
+            let first = trimmed.as_bytes()[0];
+            let last = trimmed.as_bytes()[trimmed.len() - 1];
+            if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+                return trimmed[1..trimmed.len() - 1].to_string();
+            }
+        }
+        trimmed.to_string()
+    };
+    if text.contains('\n') {
+        let paths: Vec<PathBuf> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| PathBuf::from(strip_quotes(line)))
+            .collect();
+        return (!paths.is_empty()).then_some(paths);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 先按整段尝试，保留未加引号但本身含空格的真实路径。
+    let whole = PathBuf::from(strip_quotes(trimmed));
+    if is_supported_image_path(&whole) {
+        return Some(vec![whole]);
+    }
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in trimmed.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if character == '\\' => escaped = true,
+            Some(active) if character == active => quote = None,
+            Some(_) => current.push(character),
+            None if character == '\\' => escaped = true,
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if escaped || quote.is_some() {
+        return None;
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    (!tokens.is_empty()).then(|| tokens.into_iter().map(PathBuf::from).collect())
+}
+
+/// 粘贴内容是一个或多个存在的受支持图片路径时，转成附件而不是写进输入框。
+fn images_from_pasted_paths(text: &str) -> PastedPathOutcome {
+    let Some(paths) = split_pasted_paths(text) else {
+        return PastedPathOutcome::NotImages;
+    };
+    if !paths.iter().all(|path| is_supported_image_path(path)) {
+        return PastedPathOutcome::NotImages;
+    }
+    // 先按元数据核对数量和总大小，再逐个有上限地读入，避免粘贴大量路径时先吃满内存。
+    if paths.len() > dilu_core::IMAGE_MAX_COUNT {
+        return PastedPathOutcome::TooMany;
+    }
+    let mut total_bytes = 0usize;
+    for path in &paths {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return PastedPathOutcome::NotImages;
+        };
+        let Ok(size) = usize::try_from(metadata.len()) else {
+            return PastedPathOutcome::TooLarge;
+        };
+        if size > dilu_core::IMAGE_MAX_BYTES {
+            return PastedPathOutcome::TooLarge;
+        }
+        let Some(next_total) = total_bytes.checked_add(size) else {
+            return PastedPathOutcome::TooLarge;
+        };
+        if next_total > dilu_core::IMAGE_MAX_TOTAL_BYTES {
+            return PastedPathOutcome::TooLarge;
+        }
+        total_bytes = next_total;
+    }
+    let mut images = Vec::with_capacity(paths.len());
+    let mut read_total = 0usize;
+    for path in paths {
+        let Ok(file) = std::fs::File::open(&path) else {
+            return PastedPathOutcome::NotImages;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(dilu_core::IMAGE_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return PastedPathOutcome::NotImages;
+        }
+        if bytes.len() > dilu_core::IMAGE_MAX_BYTES {
+            return PastedPathOutcome::TooLarge;
+        }
+        let Some(next_total) = read_total.checked_add(bytes.len()) else {
+            return PastedPathOutcome::TooLarge;
+        };
+        if next_total > dilu_core::IMAGE_MAX_TOTAL_BYTES {
+            return PastedPathOutcome::TooLarge;
+        }
+        read_total = next_total;
+        let Some(media_type) = dilu_core::detect_image_media_type(&bytes) else {
+            return PastedPathOutcome::InvalidFormat;
+        };
+        images.push(ImageAttachment::from_bytes(
+            media_type,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            bytes,
+        ));
+    }
+    PastedPathOutcome::Images(images)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        output.push(TABLE[usize::from(first >> 2)] as char);
+        output.push(TABLE[usize::from(((first & 0x03) << 4) | (second >> 4))] as char);
+        if chunk.len() > 1 {
+            output.push(TABLE[usize::from(((second & 0x0f) << 2) | (third >> 6))] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(TABLE[usize::from(third & 0x3f)] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+/// OSC 52 复制序列：由终端把文本写入系统剪贴板，不依赖外部命令或新依赖。
+fn osc52_sequence(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+}
+
+fn flush_pending_clipboard<W: Write>(backend: &mut W, app: &mut AppState) {
+    let Some(text) = app.pending_clipboard.take() else {
+        return;
+    };
+    let sequence = osc52_sequence(&text);
+    if backend
+        .write_all(sequence.as_bytes())
+        .and_then(|_| backend.flush())
+        .is_err()
+    {
+        app.status = app
+            .locale
+            .text(
+                "复制失败：终端不支持剪贴板写入",
+                "Copy failed: terminal does not support clipboard",
+            )
+            .to_string();
+    }
+}
+
 fn route_mouse(
     app: &mut AppState,
     mouse: MouseEvent,
@@ -2811,6 +4252,7 @@ fn resolve_approval(
         app.messages.push(UiMessage {
             role: MessageRole::Approval,
             content,
+            attachments: Vec::new(),
         });
     }
     app.approval_focus = ApprovalFocus::Deny;
@@ -3154,51 +4596,199 @@ impl AppState {
             .and_then(|info| read_git_branch(&info.workspace, locale));
     }
 
-    fn set_locale(&mut self, target: Locale) {
-        if self.locale == target {
-            return;
-        }
-        self.status = translate_status(&self.status, target, self.queued.len());
-        if let Some(branch) = self.branch.as_deref() {
-            let short = branch
-                .strip_prefix("分离@")
-                .or_else(|| branch.strip_prefix("detached@"));
-            if let Some(short) = short {
-                self.branch = Some(format!("{}{short}", target.text("分离@", "detached@")));
-            }
-        }
-        self.locale = target;
-    }
-
-    fn apply_language_command(&mut self, command: LanguageCommand) {
-        let target = match command {
-            LanguageCommand::Invalid => {
+    fn copy_last_assistant(&mut self) {
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| {
+                message.role == MessageRole::Assistant && !message.content.trim().is_empty()
+            })
+            .map(|message| message.content.clone());
+        match last {
+            Some(content) => {
+                self.pending_clipboard = Some(content);
                 self.status = self
                     .locale
-                    .text("用法：/lang zh|en", "Usage: /lang zh|en")
+                    .text("已复制最后一条回复", "Copied last reply")
+                    .to_string();
+            }
+            None => {
+                self.status = self
+                    .locale
+                    .text("没有可复制的回复", "No reply to copy")
+                    .to_string();
+            }
+        }
+    }
+
+    fn image_input_supported(&self) -> bool {
+        self.session_info
+            .as_ref()
+            .is_some_and(|info| info.image_input_supported)
+    }
+
+    fn add_attachment(&mut self, attachment: ImageAttachment) {
+        self.add_attachments(vec![attachment]);
+    }
+
+    fn add_attachments(&mut self, attachments: Vec<ImageAttachment>) {
+        let mut candidate = self.attachments.clone();
+        candidate.extend(attachments);
+        if let Err(error) = dilu_core::validate_image_attachments(&candidate) {
+            let message = match error {
+                dilu_core::ImageError::TooMany => self
+                    .locale
+                    .text("图片数量已达上限（10 张）。", "Image limit reached (10)."),
+                dilu_core::ImageError::TooLarge | dilu_core::ImageError::TotalTooLarge => {
+                    self.locale.text(
+                        "图片过大，单张上限 5 MB、总计 20 MB。",
+                        "Image too large (5 MB each, 20 MB total).",
+                    )
+                }
+                _ => self
+                    .locale
+                    .text("不支持的图片格式。", "Unsupported image format."),
+            };
+            self.status = message.to_string();
+            return;
+        }
+        self.attachments = candidate;
+        self.status = match self.locale {
+            Locale::Zh => format!("已添加图片（{} 张）", self.attachments.len()),
+            Locale::En => format!("Image added ({} total)", self.attachments.len()),
+        };
+    }
+
+    fn request_clipboard_image(&mut self) {
+        if self.clipboard_rx.is_some() {
+            return;
+        }
+        self.status = self
+            .locale
+            .text("正在读取剪贴板图片...", "Reading clipboard image...")
+            .to_string();
+        self.clipboard_rx = Some(crate::clipboard_image::spawn_clipboard_reader());
+    }
+
+    fn poll_clipboard(&mut self) {
+        let Some(receiver) = self.clipboard_rx.as_ref() else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.clipboard_rx = None;
+                self.status = self
+                    .locale
+                    .text(
+                        "读取剪贴板图片失败：后台读取线程异常退出。",
+                        "Failed to read clipboard image: reader thread stopped unexpectedly.",
+                    )
                     .to_string();
                 return;
             }
-            LanguageCommand::Toggle => match self.locale {
-                Locale::Zh => Locale::En,
-                Locale::En => Locale::Zh,
-            },
-            LanguageCommand::Set(locale) => locale,
         };
-        self.input.clear();
-        self.set_locale(target);
-        if !self.busy && self.pending_approval.is_none() && self.pending_question.is_none() {
-            self.status = target.text("就绪", "Ready").to_string();
+        self.clipboard_rx = None;
+        // 读取期间界面可能进入审批、问题、用量面板或已请求退出；迟到结果不再
+        // 改动草稿，只提示用户图片被丢弃。
+        if self.exit_requested
+            || self.usage_panel_open
+            || self.pending_approval.is_some()
+            || self.pending_question.is_some()
+        {
+            self.status = self
+                .locale
+                .text(
+                    "图片已读取，但当前界面不可编辑，已丢弃。",
+                    "Image read but the current screen is not editable; discarded.",
+                )
+                .to_string();
+            return;
+        }
+        self.handle_clipboard_result(result);
+    }
+
+    fn handle_clipboard_result(
+        &mut self,
+        result: Result<
+            crate::clipboard_image::ClipboardImage,
+            crate::clipboard_image::ClipboardError,
+        >,
+    ) {
+        match result {
+            Ok(crate::clipboard_image::ClipboardImage::Image(image)) => {
+                let mut image = image;
+                let index = self.clipboard_next_index;
+                self.clipboard_next_index += 1;
+                let extension = match image.media_type.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                image.name = Some(format!("clipboard-{index}.{extension}"));
+                self.add_attachment(image);
+            }
+            Ok(crate::clipboard_image::ClipboardImage::NoImage) => {
+                self.status = self
+                    .locale
+                    .text(
+                        "剪贴板中没有图片，可粘贴图片文件路径。",
+                        "No image in clipboard; paste an image file path instead.",
+                    )
+                    .to_string();
+            }
+            Err(crate::clipboard_image::ClipboardError::Unavailable) => {
+                self.status = self
+                    .locale
+                    .text(
+                        "当前平台无法读取剪贴板图片。",
+                        "Clipboard image reading is unavailable on this platform.",
+                    )
+                    .to_string();
+            }
+            Err(crate::clipboard_image::ClipboardError::Failed(detail)) => {
+                self.status = match self.locale {
+                    Locale::Zh => format!("读取剪贴板图片失败：{detail}"),
+                    Locale::En => format!("Failed to read clipboard image: {detail}"),
+                };
+            }
         }
     }
 
     /// 不忙时直接发出；忙时入队（转 Queued 显示），回合结束后按序投递。
-    fn submit(&mut self) -> Option<String> {
-        if !self.backend_available || self.exit_requested || self.input.trim().is_empty() {
+    fn submit(&mut self) -> Option<UserInput> {
+        if !self.backend_available
+            || self.exit_requested
+            || (self.input.trim().is_empty() && self.attachments.is_empty())
+        {
             return None;
+        }
+        if !self.attachments.is_empty() {
+            if !self.image_input_supported() {
+                self.status = self
+                    .locale
+                    .text(
+                        "当前模型不支持图片输入。",
+                        "The current model does not support image input.",
+                    )
+                    .to_string();
+                return None;
+            }
+            if dilu_core::validate_image_attachments(&self.attachments).is_err() {
+                self.status = self
+                    .locale
+                    .text("图片附件无效。", "The image attachment is invalid.")
+                    .to_string();
+                return None;
+            }
         }
 
         let prompt = std::mem::take(&mut self.input);
+        let attachments = std::mem::take(&mut self.attachments);
+        let input = UserInput::new(prompt.clone(), attachments);
         if self.busy {
             // 运行中注入：同一条排队消息同步进内核队列，工具边界即注入
             // （回合结束后 finish 照常 pop——若本轮未到边界，两边队列各有一份，
@@ -3211,12 +4801,14 @@ impl AppState {
                 pending.push_back(dilu_core::agent::QueuedInjection {
                     seq,
                     prompt: prompt.clone(),
+                    attachments: input.attachments.clone(),
                 });
             }
-            self.queued.push_back((seq, prompt.clone()));
+            self.queued.push_back((seq, input.clone()));
             self.messages.push(UiMessage {
                 role: MessageRole::Queued,
                 content: prompt,
+                attachments: input.attachments,
             });
             self.status = match self.locale {
                 Locale::Zh => format!("处理中...（{} 条排队）", self.queued.len()),
@@ -3227,12 +4819,13 @@ impl AppState {
 
         self.messages.push(UiMessage {
             role: MessageRole::User,
-            content: prompt.clone(),
+            content: prompt,
+            attachments: input.attachments.clone(),
         });
         self.busy = true;
         self.ctrl_c_armed = false;
         self.status = self.locale.text("处理中...", "Working...").to_string();
-        Some(prompt)
+        Some(input)
     }
 
     /// 回合结束：展示结果；若有排队消息，取最早一条继续投递并返回它。
@@ -3241,7 +4834,7 @@ impl AppState {
         result: Result<String, BackendError>,
         session_error: bool,
         unpersisted_response: Option<String>,
-    ) -> Option<String> {
+    ) -> Option<UserInput> {
         if !self.busy {
             return None;
         }
@@ -3253,17 +4846,19 @@ impl AppState {
                 self.messages.push(UiMessage {
                     role: MessageRole::Assistant,
                     content: response,
+                    attachments: Vec::new(),
                 });
                 self.status = self.locale.text("就绪", "Ready").to_string();
             }
             Err(error) => {
-                if session_error {
+                        if session_error {
                     self.backend_available = false;
                     self.queued.clear();
                     if let Some(response) = unpersisted_response {
                         self.messages.push(UiMessage {
                             role: MessageRole::Assistant,
                             content: response,
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -3283,6 +4878,7 @@ impl AppState {
                 self.messages.push(UiMessage {
                     role: MessageRole::Error,
                     content: message.to_string(),
+                    attachments: Vec::new(),
                 });
                 self.status = message.to_string();
             }
@@ -3305,7 +4901,7 @@ impl AppState {
                     self.queued.pop_front();
                     self.remove_from_injection_queue(seq);
                     self.busy = true;
-                    self.status = self.locale.text("处理中...", "Working...").to_string();
+                                self.status = self.locale.text("处理中...", "Working...").to_string();
                     return Some(front);
                 }
                 self.queued.pop_front();
@@ -3314,7 +4910,7 @@ impl AppState {
         }
         if let Some((_, next)) = self.queued.pop_front() {
             self.busy = true;
-            self.status = self.locale.text("处理中...", "Working...").to_string();
+                self.status = self.locale.text("处理中...", "Working...").to_string();
             return Some(next);
         }
         None
@@ -3344,6 +4940,7 @@ struct TerminalSession {
     alternate_screen_enabled: bool,
     cursor_hidden: bool,
     mouse_capture_enabled: bool,
+    bracketed_paste_enabled: bool,
 }
 
 impl TerminalSession {
@@ -3353,6 +4950,7 @@ impl TerminalSession {
             alternate_screen_enabled: false,
             cursor_hidden: false,
             mouse_capture_enabled: false,
+            bracketed_paste_enabled: false,
         };
         enable_raw_mode()?;
         session.raw_mode_enabled = true;
@@ -3361,6 +4959,10 @@ impl TerminalSession {
         session.alternate_screen_enabled = true;
         stdout.execute(Hide)?;
         session.cursor_hidden = true;
+        // 开启括号粘贴：多行粘贴作为一次事件送达，不触发 Enter 直接发送。
+        if stdout.execute(EnableBracketedPaste).is_ok() {
+            session.bracketed_paste_enabled = true;
+        }
         Ok(session)
     }
 
@@ -3386,6 +4988,13 @@ impl TerminalSession {
             match stdout.execute(DisableMouseCapture) {
                 Ok(_) => self.mouse_capture_enabled = false,
                 Err(error) => first_error = Some(error),
+            }
+        }
+        if self.bracketed_paste_enabled {
+            match stdout.execute(DisableBracketedPaste) {
+                Ok(_) => self.bracketed_paste_enabled = false,
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
             }
         }
         if self.cursor_hidden {
@@ -3421,6 +5030,7 @@ impl Drop for TerminalSession {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
@@ -3430,6 +5040,7 @@ mod tests {
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
+    use dilu_core::UserInput;
     use dilu_core::user_question::UserQuestionOutcome;
 
     use super::TUI_SESSION_ERROR_TEXT as SESSION_ERROR_TEXT;
@@ -3449,7 +5060,10 @@ mod tests {
     fn submits_the_original_nonblank_prompt_once() {
         let mut app = app_with_input("  fix this  ");
 
-        assert_eq!(app.submit(), Some("  fix this  ".to_string()));
+        assert_eq!(
+            app.submit(),
+            Some(UserInput::text("  fix this  ".to_string()))
+        );
         assert_eq!(app.input, "");
         assert!(app.busy);
         assert_eq!(app.messages[0].role, MessageRole::User);
@@ -3470,7 +5084,7 @@ mod tests {
     #[test]
     fn queues_prompt_while_busy_and_delivers_after_turn_finishes() {
         let mut app = app_with_input("first");
-        assert_eq!(app.submit(), Some("first".to_string()));
+        assert_eq!(app.submit(), Some(UserInput::text("first".to_string())));
         app.input = "second".to_string();
 
         // 忙时提交不再拒绝：入队、转 Queued 显示、不并发发请求
@@ -3484,7 +5098,10 @@ mod tests {
 
         // 回合结束：排队消息按序接续投递
         let next = app.finish(Ok("done".to_string()), false, None);
-        assert_eq!(next.as_deref(), Some("second"));
+        assert_eq!(
+            next.as_ref().map(|input| input.text.as_str()),
+            Some("second")
+        );
         assert!(app.busy);
         let next = app.finish(Ok("done 2".to_string()), false, None);
         assert_eq!(next, None);
@@ -3494,16 +5111,22 @@ mod tests {
     #[test]
     fn queued_prompts_keep_submission_order() {
         let mut app = app_with_input("first");
-        assert_eq!(app.submit(), Some("first".to_string()));
+        assert_eq!(app.submit(), Some(UserInput::text("first".to_string())));
         for prompt in ["second", "third"] {
             app.input = prompt.to_string();
             app.submit();
         }
 
         let next = app.finish(Ok("a".to_string()), false, None);
-        assert_eq!(next.as_deref(), Some("second"));
+        assert_eq!(
+            next.as_ref().map(|input| input.text.as_str()),
+            Some("second")
+        );
         let next = app.finish(Ok("b".to_string()), false, None);
-        assert_eq!(next.as_deref(), Some("third"));
+        assert_eq!(
+            next.as_ref().map(|input| input.text.as_str()),
+            Some("third")
+        );
         let next = app.finish(Ok("c".to_string()), false, None);
         assert_eq!(next, None);
     }
@@ -3737,8 +5360,14 @@ mod tests {
                 model: "gpt-5".to_string(),
                 workspace: temp.path().to_path_buf(),
                 resources: super::SessionResources::default(),
+                image_input_supported: false,
             }),
             usage_store: Some(Arc::clone(&store)),
+            messages: vec![super::UiMessage {
+                role: MessageRole::Assistant,
+                content: "done".to_string(),
+                attachments: Vec::new(),
+            }],
             ..AppState::default()
         };
         app.refresh_branch();
@@ -3748,10 +5377,11 @@ mod tests {
             "gpt-5",
             "输入 200",
             "输出 100",
-            "缓存 40.0%",
+            "缓存命中 40%",
             "思考 20",
-            "速率 100.0 tok/s",
+            "请求均速 100.0 tok/s",
             "上下文 0.2%",
+            "200/128.0k",
             "ui-status-test",
         ] {
             assert!(text.contains(expected), "missing {expected:?}: {text}");
@@ -3760,10 +5390,12 @@ mod tests {
         assert!(!text.contains("usage unknown"), "{text}");
         assert!(!text.contains("Prompt"), "{text}");
 
-        // 无模型、无用量、无工作区时保持占位，不伪造数值。
+        // 无模型、无用量、无工作区时不伪造数值，也不展示占位横杠。
         let empty = render_tui_text(&AppState::default(), 140, 32);
         assert!(empty.contains("◆ 未提供"), "{empty}");
-        assert!(empty.contains("输入 —"), "{empty}");
+        assert!(!empty.contains("输入 —"), "{empty}");
+        assert!(!empty.contains('—'), "{empty}");
+        assert!(!empty.contains('─'), "{empty}");
         assert!(empty.contains("就绪"), "{empty}");
     }
 
@@ -3818,6 +5450,7 @@ mod tests {
                     lsp: Some("rust-analyzer".to_string()),
                     trace: false,
                 },
+                image_input_supported: true,
             }),
             ..AppState::default()
         };
@@ -3859,10 +5492,12 @@ mod tests {
                 super::UiMessage {
                     role: MessageRole::User,
                     content: "hello".to_string(),
+                    attachments: Vec::new(),
                 },
                 super::UiMessage {
                     role: MessageRole::Assistant,
                     content: "world".to_string(),
+                    attachments: Vec::new(),
                 },
             ],
             ..AppState::default()
@@ -3939,6 +5574,7 @@ mod tests {
             app.messages.push(super::UiMessage {
                 role,
                 content: content.to_string(),
+                attachments: Vec::new(),
             });
         }
 
@@ -3976,7 +5612,7 @@ mod tests {
                 "approval actions missing at {width}x{height}: {output:?}"
             );
             let request_position = output.find("REQUEST-7FD2").expect("approval request");
-            let prompt_position = output.find("输入消息...").expect("prompt region");
+            let prompt_position = output.find('❯').expect("prompt region");
             assert!(
                 request_position < prompt_position,
                 "approval request should appear above the composer at {width}x{height}: {output:?}"
@@ -4419,6 +6055,7 @@ mod tests {
             app.messages.push(super::UiMessage {
                 role,
                 content: content.to_string(),
+                attachments: Vec::new(),
             });
         }
 
@@ -4447,6 +6084,7 @@ mod tests {
             app.messages.push(super::UiMessage {
                 role: MessageRole::Assistant,
                 content: format!("{index:02}{}LATEST", "x".repeat(30)),
+                attachments: Vec::new(),
             });
         }
 
@@ -4475,10 +6113,12 @@ mod tests {
             super::UiMessage {
                 role: MessageRole::User,
                 content: "old request".to_string(),
+                attachments: Vec::new(),
             },
             super::UiMessage {
                 role: MessageRole::Assistant,
                 content: "latest reply".to_string(),
+                attachments: Vec::new(),
             },
         ];
 
@@ -4583,7 +6223,9 @@ mod tests {
         );
         assert_eq!(
             receiver.try_recv().ok(),
-            Some(super::BackendCommand::Prompt("hi".to_owned()))
+            Some(super::BackendCommand::Prompt(UserInput::text(
+                "hi".to_owned()
+            )))
         );
 
         super::handle_key(
@@ -4603,6 +6245,71 @@ mod tests {
         assert!(app.exit_requested);
         assert!(app.busy);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn shift_enter_inserts_newline_without_sending() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        for character in "first".chars() {
+            super::handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &commands,
+            );
+        }
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+            &commands,
+        );
+        assert_eq!(app.input, "first\n");
+        assert!(app.messages.is_empty());
+        assert!(receiver.try_recv().is_err());
+
+        for character in "second".chars() {
+            super::handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &commands,
+            );
+        }
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(super::BackendCommand::Prompt(UserInput::text(
+                "first\nsecond".to_owned()
+            )))
+        );
+    }
+
+    #[test]
+    fn multiline_input_expands_composer_and_keeps_both_lines_visible() {
+        let app = app_with_input("first line\nsecond line");
+        let output = render_tui_text(&app, 80, 24);
+        assert!(output.contains("first line"), "output: {output:?}");
+        assert!(output.contains("second line▏"), "output: {output:?}");
+    }
+
+    #[test]
+    fn compact_multiline_input_keeps_all_lines_without_reserving_rule_row() {
+        let mut app = app_with_input("first\nsecond");
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "reply".to_string(),
+            attachments: Vec::new(),
+        });
+        let output = render_tui_text(&app, 24, 8);
+        assert!(output.contains("first"), "output: {output:?}");
+        assert!(output.contains("second▏"), "output: {output:?}");
+        assert!(!output.contains('─'), "output: {output:?}");
     }
 
     #[test]
@@ -4641,7 +6348,10 @@ mod tests {
             response.unpersisted_response,
         );
         assert_eq!(app.messages[2].content, "response to first");
-        assert_eq!(next.as_deref(), Some("second"));
+        assert_eq!(
+            next.as_ref().map(|input| input.text.as_str()),
+            Some("second")
+        );
         command_sender
             .send(super::BackendCommand::Prompt(next.expect("queued prompt")))
             .expect("send queued");
@@ -4733,14 +6443,18 @@ mod tests {
         // 内核未消费注入（镜像仍在注入队列）→ finish 转正投递并从注入队列移除
         //（防同回合重复注入），busy 转正。
         let next = app.finish(Ok("answer".to_string()), false, None);
-        assert_eq!(next.as_deref(), Some("mid-turn nudge"));
+        assert_eq!(
+            next.as_ref().map(|input| input.text.as_str()),
+            Some("mid-turn nudge")
+        );
         assert!(app.busy);
         assert_eq!(queue.lock().expect("queue").len(), 0);
         assert_eq!(app.queued.len(), 0);
 
         // 内核已消费注入（镜像不在注入队列）→ 镜像丢弃，不作为新回合重发。
         app.busy = true;
-        app.queued.push_back((1, "already injected".to_owned()));
+        app.queued
+            .push_back((1, UserInput::text("already injected".to_owned())));
         let next = app.finish(Ok("answer 2".to_string()), false, None);
         assert_eq!(next, None);
         assert!(!app.busy);
@@ -4853,7 +6567,7 @@ mod tests {
         assert!(matches!(
             receiver.try_recv(),
             Ok(super::BackendCommand::EditLastUser(content))
-                if content == "edited text"
+                if content.text == "edited text"
         ));
         assert!(app.input.is_empty());
 
@@ -5165,6 +6879,7 @@ mod tests {
         app.messages.push(super::UiMessage {
             role: MessageRole::Assistant,
             content: "keep this transcript".to_string(),
+            attachments: Vec::new(),
         });
         app.usage_store = Some(Arc::clone(&store));
         let (sender, _receiver) = mpsc::channel();
@@ -5280,6 +6995,7 @@ mod tests {
         app.messages.push(super::UiMessage {
             role: MessageRole::Assistant,
             content: "keep this transcript".to_string(),
+            attachments: Vec::new(),
         });
         app.usage_store = Some(Arc::clone(&store));
         let (sender, _receiver) = mpsc::channel();
@@ -5340,10 +7056,11 @@ mod tests {
         use std::collections::HashMap;
 
         let mut variables = HashMap::new();
-        variables.insert("DILU_PROVIDER".to_owned(), "gemini".to_owned());
+        variables.insert("protocol".to_owned(), "gemini".to_owned());
         variables.insert("GEMINI_API_KEY".to_owned(), "dummy-key".to_owned());
-        variables.insert("DILU_CONTEXT_TOKEN_LIMIT".to_owned(), "64000".to_owned());
-        let config = crate::config::RuntimeConfig::from_env_map(&variables).expect("config");
+        variables.insert("context_token_limit".to_owned(), "64000".to_owned());
+        let config =
+            crate::config::RuntimeConfig::from_config_values(&variables, false).expect("config");
         assert_eq!(config.context_token_limit(), Some(64000));
 
         let metadata = dilu_core::ModelMetadata::default();
@@ -5409,6 +7126,7 @@ mod tests {
         app.messages.push(super::UiMessage {
             role: MessageRole::Assistant,
             content: "keep transcript".to_string(),
+            attachments: Vec::new(),
         });
         app.usage_panel_open = true;
         let (sender, receiver) = mpsc::channel();
@@ -6519,8 +8237,8 @@ mod tests {
         );
     }
     #[test]
-    fn locale_resolution_and_language_commands_cover_system_override_and_aliases() {
-        use super::{LanguageCommand, Locale, parse_language_command};
+    fn locale_resolution_uses_startup_override_before_system_language() {
+        use super::Locale;
 
         assert_eq!(
             Locale::resolve(Some("zh-CN"), Some("en_US.UTF-8")),
@@ -6531,78 +8249,20 @@ mod tests {
         assert_eq!(Locale::resolve(None, Some("en_GB")), Locale::En);
         assert_eq!(Locale::resolve(None, Some("C.UTF-8")), Locale::En);
         assert_eq!(Locale::resolve(Some("auto"), Some("zh_CN")), Locale::Zh);
-        assert_eq!(
-            parse_language_command("/lang"),
-            Some(LanguageCommand::Toggle)
-        );
-        assert_eq!(
-            parse_language_command("  /LANGUAGE en  "),
-            Some(LanguageCommand::Set(Locale::En))
-        );
-        assert_eq!(
-            parse_language_command("/lang zh"),
-            Some(LanguageCommand::Set(Locale::Zh))
-        );
-        assert_eq!(
-            parse_language_command("/lang xx"),
-            Some(LanguageCommand::Invalid)
-        );
-        assert_eq!(
-            parse_language_command("/language en extra"),
-            Some(LanguageCommand::Invalid)
-        );
-        assert_eq!(parse_language_command("hello"), None);
     }
 
     #[test]
-    fn lang_command_switches_copy_without_dispatching_and_preserves_normal_messages() {
+    fn normal_text_reaches_the_model_without_a_slash_command_match() {
         use crossterm::event::{KeyCode, KeyModifiers};
         use std::sync::mpsc;
 
         let (commands, receiver) = mpsc::channel();
-        let mut app = AppState::default();
-        let locale = super::Locale::resolve(Some("zh"), None);
-        app.locale = locale;
-        app.status = "就绪".to_string();
-        super::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
-            &commands,
-        );
-        app.input.push_str("lang en");
-        super::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &commands,
-        );
-        assert_eq!(app.locale, super::Locale::En);
-        assert_eq!(app.status, "Ready");
-        assert_eq!(app.input, "");
-        assert!(receiver.try_recv().is_err());
-
-        app.input = "/lang".to_string();
-        super::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &commands,
-        );
-        assert_eq!(app.locale, super::Locale::Zh);
-        assert_eq!(app.status, "就绪");
-
-        app.input = "/lang xx".to_string();
-        super::handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &commands,
-        );
-        assert_eq!(app.locale, super::Locale::Zh);
-        assert_eq!(app.status, "用法：/lang zh|en");
-        assert_eq!(app.input, "/lang xx");
-        assert!(receiver.try_recv().is_err());
-
-        app.input = "你好".to_string();
-        app.locale = super::Locale::En;
-        app.status = "Ready".to_string();
+        let mut app = AppState {
+            input: "你好".to_string(),
+            locale: super::Locale::En,
+            status: "Ready".to_string(),
+            ..AppState::default()
+        };
         super::handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -6610,10 +8270,84 @@ mod tests {
         );
         assert!(matches!(
             receiver.try_recv(),
-            Ok(super::BackendCommand::Prompt(prompt)) if prompt == "你好"
+            Ok(super::BackendCommand::Prompt(prompt)) if prompt.text == "你好"
         ));
         assert_eq!(app.status, "Working...");
     }
+
+    #[test]
+    fn slash_suggestions_filter_and_hide_unavailable_session_actions() {
+        let mut app = AppState {
+            input: "/".to_string(),
+            slash_menu_open: true,
+            session_actions: Some(super::SessionActions),
+            ..AppState::default()
+        };
+        let labels = super::slash_suggestions(&app)
+            .into_iter()
+            .map(|suggestion| suggestion.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 14);
+
+        app.input = "/btw b".to_string();
+        let labels = super::slash_suggestions(&app)
+            .into_iter()
+            .map(|suggestion| suggestion.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["/btw back"]);
+
+        app.input = "/".to_string();
+        app.busy = true;
+        let labels = super::slash_suggestions(&app)
+            .into_iter()
+            .map(|suggestion| suggestion.label)
+            .collect::<Vec<_>>();
+        assert!(labels.contains(&"/btw <question>"));
+        assert!(!labels.contains(&"/fork"));
+        assert!(!labels.contains(&"/export"));
+        assert!(!labels.contains(&"/rewind"));
+    }
+
+    #[test]
+    fn slash_menu_keyboard_completes_and_dismisses_without_losing_draft() {
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(app.slash_menu_open);
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &commands,
+        );
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.input, "/btw ");
+        assert!(!app.slash_menu_open);
+
+        for character in "what is happening?".chars() {
+            super::handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &commands,
+            );
+        }
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::AskBtw(question)) if question == "what is happening?"
+        ));
 
     #[test]
     fn english_screen_covers_header_hero_composer_footer_and_approval_copy() {
@@ -6677,7 +8411,7 @@ mod tests {
     }
 
     #[test]
-    fn english_question_and_usage_panels_and_status_translations() {
+    fn english_question_and_usage_panels_render_in_english() {
         let request = question_request(
             serde_json::json!({
                 "questions": [{
@@ -6745,24 +8479,13 @@ mod tests {
         usage.messages.push(super::UiMessage {
             role: MessageRole::Assistant,
             content: "hi".to_string(),
+            attachments: Vec::new(),
         });
         let output = render_tui_text(&usage, 80, 12);
         assert!(output.contains("hi"), "{output}");
         assert!(output.contains("Working..."), "{output}");
         assert!(!output.contains("助手"), "{output}");
         assert!(!output.contains("Assistant"), "{output}");
-        assert_eq!(
-            super::translate_status("处理中...（2 条排队）", super::Locale::En, 2),
-            "Working... (2 queued)"
-        );
-        assert_eq!(
-            super::translate_status("Ready", super::Locale::Zh, 0),
-            "就绪"
-        );
-        assert_eq!(
-            super::translate_status("Working... (2 queued)", super::Locale::Zh, 2),
-            "处理中...（2 条排队）"
-        );
     }
 
     #[test]
@@ -6845,9 +8568,458 @@ mod tests {
         app.messages.push(super::UiMessage {
             role: MessageRole::Assistant,
             content: format!("{}TAIL", "word ".repeat(80)),
+            attachments: Vec::new(),
         });
 
         let output = render_tui_text(&app, 30, 8);
         assert!(output.contains("TAIL"), "{output}");
+    }
+
+    #[test]
+    fn context_bar_tracks_thresholds_and_fills() {
+        assert_eq!(super::context_bar(0.0).0, "░░░░░");
+        assert_eq!(super::context_bar(0.21).0, "█░░░░");
+        assert_eq!(super::context_bar(0.21).1, Color::Green);
+        assert_eq!(super::context_bar(0.75).1, Color::Yellow);
+        assert_eq!(super::context_bar(0.95).1, Color::Red);
+        assert_eq!(super::context_bar(1.2).0, "█████");
+    }
+
+    #[test]
+    fn status_mode_parses_known_values_and_falls_back() {
+        assert_eq!(
+            super::TuiStatusMode::parse(Some("full")),
+            super::TuiStatusMode::Full
+        );
+        assert_eq!(
+            super::TuiStatusMode::parse(Some(" Compact ")),
+            super::TuiStatusMode::Compact
+        );
+        assert_eq!(
+            super::TuiStatusMode::parse(Some("minimal")),
+            super::TuiStatusMode::Minimal
+        );
+        assert_eq!(
+            super::TuiStatusMode::parse(Some("unknown")),
+            super::TuiStatusMode::Full
+        );
+    }
+
+    #[test]
+    fn minimal_status_hides_secondary_metrics_but_keeps_context() {
+        let mut app = app_with_input("hi");
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "p",
+            "m",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        app.usage_store = Some(store);
+        app.status_mode = super::TuiStatusMode::Minimal;
+        app.submit();
+        app.finish(Ok("done".to_string()), false, None);
+
+        let output = render_tui_text(&app, 100, 20);
+        assert!(output.contains("上下文"), "{output}");
+        assert!(!output.contains("缓存命中"), "{output}");
+        assert!(!output.contains("思考"), "{output}");
+    }
+
+    #[test]
+    fn usage_panel_shows_latest_context_with_progress_bar() {
+        let mut app = AppState::default();
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "p",
+            "m",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        app.usage_store = Some(store);
+        app.usage_panel_open = true;
+
+        let output = render_tui_text(&app, 100, 24);
+        assert!(output.contains("最近上下文"), "{output}");
+        assert!(output.contains('█') || output.contains('░'), "{output}");
+    }
+
+    #[test]
+    fn ctrl_y_queues_last_reply_without_dispatching() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        app.messages.push(super::UiMessage {
+            role: MessageRole::User,
+            content: "question".to_string(),
+            attachments: Vec::new(),
+        });
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "first answer".to_string(),
+            attachments: Vec::new(),
+        });
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "last answer".to_string(),
+            attachments: Vec::new(),
+        });
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert_eq!(app.pending_clipboard.as_deref(), Some("last answer"));
+        assert_eq!(app.status, "已复制最后一条回复");
+        assert!(receiver.try_recv().is_err());
+
+        app.pending_clipboard = None;
+        app.usage_panel_open = true;
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.pending_clipboard.is_none());
+    }
+
+    #[test]
+    fn ctrl_y_without_assistant_reply_reports_nothing_to_copy() {
+        let mut app = AppState::default();
+        app.messages.push(super::UiMessage {
+            role: MessageRole::User,
+            content: "question".to_string(),
+            attachments: Vec::new(),
+        });
+        app.copy_last_assistant();
+        assert!(app.pending_clipboard.is_none());
+        assert_eq!(app.status, "没有可复制的回复");
+    }
+
+    #[test]
+    fn bracketed_paste_normalizes_newlines_without_sending() {
+        let mut app = app_with_input("draft ");
+        super::route_paste(&mut app, "line1\r\nline2\rline3\n");
+        assert_eq!(app.input, "draft line1\nline2\nline3");
+        assert!(!app.busy);
+        assert!(app.messages.is_empty());
+
+        super::route_paste(&mut app, "\x1b[31mred\x07\tend");
+        assert_eq!(app.input, "draft line1\nline2\nline3[31mred end");
+
+        app.usage_panel_open = true;
+        super::route_paste(&mut app, "ignored");
+        assert_eq!(app.input, "draft line1\nline2\nline3[31mred end");
+        app.usage_panel_open = false;
+        app.pending_approval = Some("approval".to_string());
+        super::route_paste(&mut app, "ignored");
+        assert_eq!(app.input, "draft line1\nline2\nline3[31mred end");
+    }
+
+    #[test]
+    fn bracketed_paste_fills_focused_other_field_up_to_limit() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "Alpha"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        super::route_paste(&mut app, "ignored on option");
+        {
+            let form = app.pending_question.as_mut().unwrap();
+            assert!(form.other.is_empty());
+            form.cursor = 1;
+            form.selected = vec![true];
+        }
+        let long = "a".repeat(4100);
+        super::route_paste(&mut app, &long);
+        let form = app.pending_question.as_ref().unwrap();
+        assert_eq!(form.other.chars().count(), 4000);
+        assert!(!form.selected[0]);
+
+        // 已达上限时再次粘贴不改变已选选项。
+        app.pending_question.as_mut().unwrap().selected = vec![true];
+        super::route_paste(&mut app, "more");
+        let form = app.pending_question.as_ref().unwrap();
+        assert_eq!(form.other.chars().count(), 4000);
+        assert!(form.selected[0]);
+    }
+
+    #[test]
+    fn osc52_copy_sequence_uses_base64_and_flushes_pending_text() {
+        use super::{base64_encode, flush_pending_clipboard, osc52_sequence};
+
+        assert_eq!(base64_encode(b"a"), "YQ==");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+        assert_eq!(base64_encode("héllo".as_bytes()), "aMOpbGxv");
+        assert_eq!(osc52_sequence("hi"), "\x1b]52;c;aGk=\x07");
+
+        let mut app = AppState::default();
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "héllo".to_string(),
+            attachments: Vec::new(),
+        });
+        app.copy_last_assistant();
+        let mut output = Vec::new();
+        flush_pending_clipboard(&mut output, &mut app);
+        assert!(app.pending_clipboard.is_none());
+        assert_eq!(String::from_utf8(output).unwrap(), "\x1b]52;c;aMOpbGxv\x07");
+    }
+
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03\x04";
+
+    fn image_app(supported: bool) -> AppState {
+        AppState {
+            session_info: Some(super::SessionInfo {
+                model: "vision-model".to_string(),
+                workspace: std::path::PathBuf::from("/tmp/work"),
+                resources: super::SessionResources::default(),
+                image_input_supported: supported,
+            }),
+            ..AppState::default()
+        }
+    }
+
+    fn tiny_png_attachment() -> dilu_core::ImageAttachment {
+        dilu_core::ImageAttachment::from_bytes(
+            "image/png",
+            Some("clipboard.png".to_string()),
+            TINY_PNG.to_vec(),
+        )
+    }
+
+    fn arm_slash_input(app: &mut AppState, input: &str) {
+        app.input = input.to_owned();
+        app.slash_execution_armed = true;
+    }
+
+    #[test]
+    fn ctrl_v_is_ignored_while_approval_is_pending() {
+        use std::sync::mpsc;
+
+        let mut app = AppState {
+            pending_approval: Some("write file".to_string()),
+            ..image_app(true)
+        };
+        let before = app.status.clone();
+        let (commands, _rx) = mpsc::channel::<super::BackendCommand>();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert!(app.clipboard_rx.is_none());
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.status, before);
+    }
+
+    #[test]
+    fn clipboard_results_add_images_and_late_results_are_discarded() {
+        use std::sync::mpsc;
+
+        let mut app = image_app(true);
+        app.handle_clipboard_result(Ok(crate::clipboard_image::ClipboardImage::Image(
+            tiny_png_attachment(),
+        )));
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].name.as_deref(), Some("clipboard-1.png"));
+        assert!(app.status.contains("已添加图片（1 张）"), "{}", app.status);
+        app.handle_clipboard_result(Ok(crate::clipboard_image::ClipboardImage::Image(
+            tiny_png_attachment(),
+        )));
+        assert_eq!(app.attachments[1].name.as_deref(), Some("clipboard-2.png"));
+
+        app.handle_clipboard_result(Ok(crate::clipboard_image::ClipboardImage::NoImage));
+        assert!(app.status.contains("剪贴板中没有图片"), "{}", app.status);
+        app.handle_clipboard_result(Err(crate::clipboard_image::ClipboardError::Failed(
+            "boom".to_string(),
+        )));
+        assert!(app.status.contains("boom"), "{}", app.status);
+
+        // 读取期间弹出了审批框：结果返回时丢弃，不改动现有附件。
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(crate::clipboard_image::ClipboardImage::Image(
+            tiny_png_attachment(),
+        )))
+        .unwrap();
+        app.clipboard_rx = Some(rx);
+        app.pending_approval = Some("write file".to_string());
+        app.poll_clipboard();
+        assert!(app.clipboard_rx.is_none());
+        assert_eq!(app.attachments.len(), 2);
+        assert!(app.status.contains("已丢弃"), "{}", app.status);
+    }
+
+    #[test]
+    fn clipboard_disconnected_reader_clears_pending_state() {
+        use std::sync::mpsc;
+
+        let mut app = image_app(true);
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        app.clipboard_rx = Some(rx);
+        app.poll_clipboard();
+        assert!(app.clipboard_rx.is_none());
+        assert!(app.status.contains("失败"), "{}", app.status);
+    }
+
+    #[test]
+    fn image_only_submit_queue_and_unsupported_model_guards() {
+        let mut app = image_app(true);
+        app.add_attachment(tiny_png_attachment());
+        let submitted = app.submit().expect("image-only submit");
+        assert!(submitted.text.is_empty());
+        assert_eq!(submitted.attachments.len(), 1);
+        assert!(app.attachments.is_empty());
+        assert_eq!(app.messages.last().map(|m| m.role), Some(MessageRole::User));
+        assert_eq!(app.messages.last().map(|m| m.attachments.len()), Some(1));
+
+        // 忙碌时带图片排队，附件随排队消息保存。
+        app.add_attachment(tiny_png_attachment());
+        assert!(app.submit().is_none());
+        assert_eq!(app.queued.len(), 1);
+        assert_eq!(app.queued[0].1.attachments.len(), 1);
+        assert_eq!(
+            app.messages.last().map(|m| m.role),
+            Some(MessageRole::Queued)
+        );
+        assert_eq!(app.messages.last().map(|m| m.attachments.len()), Some(1));
+
+        let mut unsupported = image_app(false);
+        unsupported.input = "describe".to_string();
+        unsupported.add_attachment(tiny_png_attachment());
+        assert!(unsupported.submit().is_none());
+        assert_eq!(unsupported.input, "describe");
+        assert_eq!(unsupported.attachments.len(), 1);
+        assert!(
+            unsupported.status.contains("不支持图片输入"),
+            "{}",
+            unsupported.status
+        );
+    }
+
+    #[test]
+    fn backspace_removes_last_attachment_and_btw_or_edit_reject_images() {
+        use std::sync::mpsc;
+
+        let mut app = image_app(true);
+        app.add_attachment(tiny_png_attachment());
+        app.add_attachment(tiny_png_attachment());
+        let (commands, rx) = mpsc::channel::<super::BackendCommand>();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.attachments.len(), 1);
+        assert!(
+            app.status.contains("已移除图片（剩余 1 张）"),
+            "{}",
+            app.status
+        );
+
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.status.contains("旁问不支持图片"), "{}", app.status);
+        assert!(rx.try_recv().is_err());
+
+        let mut unsupported = image_app(false);
+        unsupported.input = "edit me".to_string();
+        unsupported.add_attachment(tiny_png_attachment());
+        super::handle_key(
+            &mut unsupported,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &commands,
+        );
+        assert_eq!(unsupported.input, "edit me");
+        assert_eq!(unsupported.attachments.len(), 1);
+        assert!(
+            unsupported.status.contains("不支持图片输入"),
+            "{}",
+            unsupported.status
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pasted_image_paths_become_attachments_and_bad_pastes_stay_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let one = dir.path().join("one.png");
+        let two = dir.path().join("my image.png");
+        let bad = dir.path().join("bad.png");
+        let big = dir.path().join("big.png");
+        std::fs::write(&one, TINY_PNG).unwrap();
+        std::fs::write(&two, TINY_PNG).unwrap();
+        std::fs::write(&bad, b"not an image").unwrap();
+        std::fs::write(&big, TINY_PNG).unwrap();
+        let big_file = std::fs::OpenOptions::new().write(true).open(&big).unwrap();
+        big_file
+            .set_len((dilu_core::IMAGE_MAX_BYTES + 1) as u64)
+            .unwrap();
+        drop(big_file);
+
+        let mut app = image_app(true);
+        super::route_paste(&mut app, one.to_str().unwrap());
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].name.as_deref(), Some("one.png"));
+        assert!(app.input.is_empty());
+
+        // 带引号、含空格的路径也能识别。
+        super::route_paste(&mut app, &format!("\"{}\"", two.display()));
+        assert_eq!(app.attachments.len(), 2);
+        assert_eq!(app.attachments[1].name.as_deref(), Some("my image.png"));
+
+        // 多行路径一次添加多张图片。
+        let multi = format!("{}\n{}", one.display(), two.display());
+        super::route_paste(&mut app, &multi);
+        assert_eq!(app.attachments.len(), 4);
+
+        // 普通文字仍是输入；损坏图片和超大图片给出提示且不改动已有附件。
+        super::route_paste(&mut app, "hello");
+        assert_eq!(app.input, "hello");
+        super::route_paste(&mut app, bad.to_str().unwrap());
+        assert_eq!(app.attachments.len(), 4);
+        assert!(app.status.contains("不支持的图片格式"), "{}", app.status);
+        super::route_paste(&mut app, big.to_str().unwrap());
+        assert_eq!(app.attachments.len(), 4);
+        assert!(app.status.contains("图片过大"), "{}", app.status);
+
+        let many =
+            vec![one.to_str().unwrap().to_string(); dilu_core::IMAGE_MAX_COUNT + 1].join("\n");
+        super::route_paste(&mut app, &many);
+        assert_eq!(app.attachments.len(), 4);
+        assert!(app.status.contains("数量已达上限"), "{}", app.status);
+    }
+
+    #[test]
+    fn attachment_summary_renders_in_composer_and_submitted_message() {
+        let mut app = image_app(true);
+        app.add_attachment(tiny_png_attachment());
+        let draft = render_tui_text(&app, 80, 24);
+        assert!(draft.contains("图片 1: PNG 12 B"), "{draft}");
+
+        assert!(app.submit().is_some());
+        let sent = render_tui_text(&app, 80, 24);
+        assert!(sent.contains("图片 1: PNG 12 B"), "{sent}");
+
+        let english = AppState {
+            locale: super::Locale::En,
+            attachments: vec![tiny_png_attachment()],
+            ..image_app(true)
+        };
+        let text = render_tui_text(&english, 80, 24);
+        assert!(text.contains("Image 1: PNG 12 B"), "{text}");
     }
 }

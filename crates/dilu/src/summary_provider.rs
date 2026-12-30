@@ -71,6 +71,7 @@ impl ProviderSummaryExecutor {
                 content: format!("{SUMMARY_INSTRUCTION}\n\n{source}"),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             tools: Vec::new(),
             max_output_tokens: Some(2_048),
@@ -211,6 +212,7 @@ mod tests {
                 content: "hello".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             restoration: dilu_core::compression::ContextRestoration {
                 recent_files: Vec::new(),

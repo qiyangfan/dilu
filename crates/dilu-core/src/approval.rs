@@ -354,20 +354,26 @@ fn emit_audit(
 }
 
 /// 审计落账的动作名：FromAction 按动作面映射（tools.rs 宿主缝口径）；
-/// Fixed 用于动作名不由 ToolAction 决定的缝（如 plugin_manager 缝的
-/// manage_plugins——历史账面如此，单源化必须逐字段保真）。
-#[derive(Clone, Copy)]
+/// FixedTarget 用于保留历史动作名，同时补上虚拟管理动作的脱敏目标摘要。
+#[derive(Clone)]
 pub(crate) enum ApprovalAuditName {
     FromAction,
-    Fixed(&'static str),
+    FixedTarget(&'static str, String),
 }
 
 impl ApprovalAuditName {
     /// 惰性取值：缝关闭（无拦截器）时不触碰动作面。
-    fn resolve(self, action: &ToolAction) -> (&'static str, Option<String>) {
+    fn resolve(&self, action: &ToolAction) -> (&'static str, Option<String>) {
         match self {
             Self::FromAction => crate::tools::audit_action_fields(action),
-            Self::Fixed(name) => (name, None),
+            Self::FixedTarget(name, digest) => (name, Some(digest.clone())),
+        }
+    }
+
+    fn target_digest(&self) -> Option<&str> {
+        match self {
+            Self::FromAction => None,
+            Self::FixedTarget(_, digest) => Some(digest),
         }
     }
 }
@@ -428,6 +434,10 @@ pub(crate) fn enforce_action_approval(
         ApprovalDecision::Ask(rationale) => match gateway {
             Some(gateway) => {
                 let mut request = prompt_request(action);
+                if let Some(digest) = audit_name.target_digest() {
+                    request.target_digest = Some(digest.to_owned());
+                    request.summary = summarize_request(&request.action_kind, Some(digest));
+                }
                 if policy.pass_rationale {
                     request.rationale = rationale;
                 }
@@ -459,6 +469,24 @@ pub(crate) fn enforce_action_approval(
                     .with_message("approval required but no prompt gateway available".to_owned()))
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod target_audit_tests {
+    use super::ApprovalAuditName;
+    use crate::tools::ToolAction;
+
+    #[test]
+    fn fixed_management_audit_name_keeps_the_target_digest() {
+        let target = "mcp-start:local";
+        let action = ToolAction::ManagePlugins;
+        let digest = crate::events::digest_prefix(target);
+
+        assert_eq!(
+            ApprovalAuditName::FixedTarget("manage_plugins", digest.clone()).resolve(&action),
+            ("manage_plugins", Some(digest))
+        );
     }
 }
 

@@ -13,6 +13,7 @@ fn request() -> ModelRequest {
             content: "Read the README".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }],
         tools: vec![ToolDefinition {
             name: "read_file".to_owned(),
@@ -149,6 +150,7 @@ fn live_deepseek_smoke() -> Result<(), Box<dyn std::error::Error>> {
             content: "Reply with exactly OK".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }],
         tools: Vec::new(),
         max_output_tokens: Some(16),

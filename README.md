@@ -25,21 +25,39 @@
 
 ## 本地启动
 
-运行前必须明确选择 provider，凭据通过对应环境变量提供。Gemini 和 DeepSeek 在未设置 `DILU_MODEL` 时使用各自内置模型；其他 provider 需要显式设置模型。
+运行配置放在 JSON 文件里：默认读取 macOS 的 `~/Library/Application Support/dilu/config.json`、Linux 的 `$XDG_CONFIG_HOME/dilu/config.json`（或 `~/.config/dilu/config.json`）、Windows 的 `%APPDATA%\dilu\config.json`，也可以用 `dilu --config /path/to/config.json` 指定。配置文件不存在时按空配置处理，仍必须配置 `vendor` 或 `protocol`，其余字段使用默认值；未知字段会拒绝启动。环境变量只用于提供凭据和少量放行项，普通 `DILU_*` 配置环境变量不再生效。
+
+```json
+{
+  "vendor": "gemini",
+  "model": "gemini-3.5-flash-lite"
+}
+```
 
 ```sh
-export DILU_PROVIDER=gemini
 export GEMINI_API_KEY='你的 API key'
-# 可选：export DILU_MODEL=gemini-3.5-flash-lite
 dilu
 ```
 
-支持的 `DILU_PROVIDER` 值：`anthropic`、`openai-chat`、`openai-responses`、`gemini`、`openai-compatible`、`deepseek`。本地 OpenAI 兼容端点还需要 `DILU_OPENAI_COMPATIBLE_BASE_URL`。
+- `vendor` 表示模型供应商（`anthropic`、`openai`、`gemini`、`deepseek`、`custom`），`protocol` 表示通信协议（`anthropic`、`openai_chat`、`openai_responses`、`gemini`、`openai_compatible`）。两者同时设置时协议必须属于该供应商支持的协议；只写 `vendor` 时使用默认协议，只写 `protocol` 时按协议使用官方端点（自定义地址需同时配置 `base_url`，仅允许本机回环地址）。
+- 不写 `model` 时，内置目录有默认模型的供应商会使用默认值，其他供应商必须显式配置。
+- 凭据通过环境变量提供：默认 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`；自定义端点可在配置里用 `vendor: "custom"`、`protocol: "openai_chat"`、`base_url` 和可选的 `credential_env` 指定地址和凭据变量名。
+- 其他配置项见 `docs/adr/0031-json-config-vendor-protocol.md` 与规格文档；`review` 可配置独立的审批模型，`models` 可覆盖模型能力，`mcp_servers` 配置 MCP 服务器，`tui.language` / `tui.status_mode` 控制界面语言和状态栏密度。
 
 ## 交互键位（TUI）
 
-- 界面语言：默认跟随系统语言（中文系统显示中文，其他系统显示英文），也可用 `DILU_LANG=zh` 或 `DILU_LANG=en` 指定；在输入框发送 `/lang zh`、`/lang en` 或 `/lang` 可实时切换全部界面文案，不发给模型
+- 界面语言：默认跟随系统语言（中文系统显示中文，其他系统显示英文），配置 `tui.language` 为 `zh` / `en` 或命令行 `--lang zh|en` 可指定
+- 状态栏密度：配置 `tui.status_mode` 或命令行 `--status` 设为 `full`（默认）、`compact` 或 `minimal`；`minimal` 只保留当前模型和上下文占用，`compact` 隐藏思考 token 与精确上下文用量。
 - `Enter`：提交输入 / 软退出（空闲时；回合结束收尾后退出）
+- 粘贴：启用括号粘贴，多行内容粘贴到输入框后保留换行、过滤终端控制字符且不自动发送或执行斜杠命令；审批、用量面板打开时忽略粘贴，问题面板聚焦 `Other` 时可粘贴自定义回答（最多 4000 个字符）
+- `Ctrl+V`：读取系统剪贴板图片并作为待发送附件加入输入框（Windows/WSL 同时接受 `Alt+V`）；仅在主输入框可用，审批、问题面板、用量面板打开时忽略。macOS 使用系统自带 `osascript`，Linux 依次尝试 `wl-paste`、`xclip`，Windows/WSL 使用 PowerShell；读取在后台线程执行并带超时，命令缺失或没有图片时提示改用图片文件路径
+- 图片附件：支持 PNG、JPEG、WebP、GIF；单条消息最多 10 张、单张解码后最多 5 MiB、合计最多 20 MiB，按实际字节校验格式，不信任扩展名。输入框上方显示编号附件摘要，文字为空时按 `Backspace` 删除最后一张；也可以把图片路径粘贴或拖入输入框转为附件，路径不会进入模型上下文
+- 模型必须显式声明支持图片输入（由内置模型目录登记，不使用环境变量声明）；未声明时发送会被拒绝并保留文字与附件草稿。仅图片消息允许发送；`Ctrl+B` 旁问只支持文字，带附件时拒绝
+- `Ctrl+Y`：复制最后一条助手回复到系统剪贴板（通过终端 OSC 52 序列，不调用外部命令，也不写入磁盘）；终端不支持时提示复制失败
+- 斜杠命令：输入 `/` 打开当前可用命令菜单，继续输入可筛选；方向键选择、Tab 补全、Enter 执行，Esc 关闭并保留草稿。粘贴的斜杠文本只作为输入，不会打开菜单或执行命令
+- 会话命令：`/usage` 查看用量明细；`/btw <question>` 旁问，`/btw back` 带回最近旁问；`/fork`、`/export`、`/rewind` 分别分叉、导出和回溯会话
+- MCP 管理：`/mcp list` 查看连接状态；`/mcp install <name> <json>` 保存一个停用的 stdio 服务器定义；`/mcp start <name>`、`/mcp stop <name>`、`/mcp reconnect <name>` 管理单个服务器。安装定义示例：`/mcp install local {"command":"npx","args":["-y","example-mcp-server"]}`。变更需要执行权限；敏感环境变量默认不会传给 MCP 子进程，本命令不提供凭据托管或 HTTP/OAuth 配置
+- 技能管理：`/skills list` 查看工作区技能；`/skills install <local-path>` 从本地目录安装；`/skill <name> [request]` 只为当前请求调用技能。安装需要执行权限；技能正文作为临时指令使用，不写入会话记录
 - `Ctrl+C`：空闲时立即退出；回合进行中第一次按下硬打断当前回合（排队消息保留），再按一次立即退出
 - `Esc`：待审批时先拒绝；回合进行中时也会打断；空闲且用量面板打开时关闭面板
 - `Ctrl+I`：硬打断正在进行的回合；待审批时先拒绝再打断（用户主权，不可拦截）

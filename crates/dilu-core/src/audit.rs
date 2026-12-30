@@ -120,7 +120,7 @@ impl AuditSubscriber {
         })
     }
 
-    /// 事件 → 一行审计 JSON。审计只关心四类决策/生命周期事件；
+    /// 事件 → 一行审计 JSON。审计只关心决策与资源状态生命周期事件；
     /// Pre/PostToolUse span 事件不落（审计记决策而非调用，design D5）。
     fn audit_json(&self, event: &LifecycleEvent) -> Option<Value> {
         let relevant = matches!(
@@ -129,6 +129,7 @@ impl AuditSubscriber {
                 | EventKind::BackgroundTaskStarted
                 | EventKind::BackgroundTaskExited
                 | EventKind::ProviderCompleted
+                | EventKind::PluginStateChanged
         );
         if !relevant {
             return None;

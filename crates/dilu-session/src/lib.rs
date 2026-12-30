@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const CURRENT_FORMAT_VERSION: u32 = 1;
+pub const CURRENT_FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -195,6 +195,7 @@ impl SessionStore {
         if record.format_version != CURRENT_FORMAT_VERSION {
             return Err(SessionError::UnsupportedVersion(record.format_version));
         }
+        validate_record_payload(record).map_err(|_| SessionError::InvalidRecord { line: 0 })?;
         if record.id.is_empty() {
             return Err(SessionError::EmptyField("id"));
         }
@@ -252,8 +253,9 @@ fn decode_record(line: &[u8], line_number: usize) -> Result<SessionRecord, Sessi
         .ok_or(SessionError::InvalidRecord { line: line_number })?;
     match version {
         // 版本化迁移链接缝（宪法 Article 4）：新增版本 = 新解码分支 + 保留
-        // 全部旧分支永不删（旧格式永远能读，写只写最新格式）。当前仅 v1。
-        CURRENT_FORMAT_VERSION => decode_record_v1(value, line_number),
+        // 全部旧分支永不删（旧格式永远能读，写只写最新格式）。
+        1 => decode_record_v1(value, line_number).map(migrate_record_v1_to_v2),
+        2 => decode_record_v2(value, line_number),
         other => Err(SessionError::UnsupportedVersion(other)),
     }
 }
@@ -261,6 +263,123 @@ fn decode_record(line: &[u8], line_number: usize) -> Result<SessionRecord, Sessi
 /// v1 记录解码（迁移链接缝的具名分支）：后续版本各自成函数，旧分支原样保留。
 fn decode_record_v1(value: Value, line_number: usize) -> Result<SessionRecord, SessionError> {
     serde_json::from_value(value).map_err(|_| SessionError::InvalidRecord { line: line_number })
+}
+
+fn migrate_record_v1_to_v2(mut record: SessionRecord) -> SessionRecord {
+    record.format_version = CURRENT_FORMAT_VERSION;
+    record
+}
+
+fn decode_record_v2(value: Value, line_number: usize) -> Result<SessionRecord, SessionError> {
+    let record: SessionRecord = serde_json::from_value(value)
+        .map_err(|_| SessionError::InvalidRecord { line: line_number })?;
+    validate_record_payload(&record)
+        .map_err(|_| SessionError::InvalidRecord { line: line_number })?;
+    Ok(record)
+}
+
+fn validate_record_payload(record: &SessionRecord) -> Result<(), ()> {
+    let Some(attachments) = record.payload.get("attachments") else {
+        return Ok(());
+    };
+    if attachments.is_null() {
+        return Ok(());
+    }
+    let Some(attachments) = attachments.as_array() else {
+        return Err(());
+    };
+    if attachments.len() > 10 {
+        return Err(());
+    }
+    let mut total = 0usize;
+    for item in attachments {
+        let media_type = item.get("media_type").and_then(Value::as_str).ok_or(())?;
+        if !matches!(
+            media_type,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            return Err(());
+        }
+        match item.get("name") {
+            None | Some(Value::Null) => {}
+            Some(value) => {
+                value.as_str().ok_or(())?;
+            }
+        }
+        let data = item.get("data").and_then(Value::as_str).ok_or(())?;
+        let bytes = decode_base64(data)?;
+        if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+            return Err(());
+        }
+        total = total.checked_add(bytes.len()).ok_or(())?;
+        if total > 20 * 1024 * 1024 {
+            return Err(());
+        }
+        let detected = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some("image/png")
+        } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+            Some("image/jpeg")
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some("image/gif")
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            Some("image/webp")
+        } else {
+            None
+        };
+        if detected != Some(media_type) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn decode_base64(text: &str) -> Result<Vec<u8>, ()> {
+    if !text.len().is_multiple_of(4) {
+        return Err(());
+    }
+    let value = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let a = value(chunk[0]).ok_or(())?;
+        let b = value(chunk[1]).ok_or(())?;
+        let c = if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' {
+                return Err(());
+            }
+            None
+        } else {
+            Some(value(chunk[2]).ok_or(())?)
+        };
+        let d = if chunk[3] == b'=' {
+            if !last {
+                return Err(());
+            }
+            None
+        } else {
+            Some(value(chunk[3]).ok_or(())?)
+        };
+        output.push((a << 2) | (b >> 4));
+        if let Some(c) = c {
+            output.push((b << 4) | (c >> 2));
+            if let Some(d) = d {
+                output.push((c << 6) | d);
+            }
+        } else if d.is_some() {
+            return Err(());
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

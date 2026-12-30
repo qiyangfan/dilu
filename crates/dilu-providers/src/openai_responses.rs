@@ -1,7 +1,7 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
     ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId, Role,
-    TokenUsage, ToolCall,
+    TokenUsage, ToolCall, base64_encode_image,
 };
 use serde_json::{Value, json};
 
@@ -68,10 +68,28 @@ impl Provider for OpenAiResponsesProvider {
         for message in &request.messages {
             match message.role {
                 Role::System => instructions.push(message.content.clone()),
-                Role::User => input.push(json!({
-                    "role": "user",
-                    "content": message.content,
-                })),
+                Role::User => {
+                    let content = if message.attachments.is_empty() {
+                        Value::String(message.content.clone())
+                    } else {
+                        let mut blocks = Vec::new();
+                        if !message.content.is_empty() {
+                            blocks.push(json!({"type": "input_text", "text": message.content}));
+                        }
+                        for attachment in &message.attachments {
+                            blocks.push(json!({
+                                "type": "input_image",
+                                "image_url": format!(
+                                    "data:{};base64,{}",
+                                    attachment.media_type,
+                                    base64_encode_image(&attachment.data)
+                                ),
+                            }));
+                        }
+                        Value::Array(blocks)
+                    };
+                    input.push(json!({"role": "user", "content": content}));
+                }
                 Role::Assistant => {
                     if !message.content.is_empty() {
                         input.push(json!({

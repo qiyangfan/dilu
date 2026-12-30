@@ -37,6 +37,20 @@ impl McpBridge {
     /// （会破坏 `mcp.<server>.<tool>` 两段解析），不 panic。个别工具名含 '.' 时
     /// 跳过该工具继续，不作为服务器级失败。
     pub fn for_server(config: &McpServerConfig) -> Result<Vec<Self>, ToolError> {
+        Ok(McpServerConnection::connect(config)?.bridges)
+    }
+}
+
+/// 一个活动服务器及其工具桥。即使服务器没有工具，此句柄也保留子进程连接。
+#[derive(Debug, Clone)]
+pub struct McpServerConnection {
+    server: String,
+    _connection: Arc<McpConnection>,
+    bridges: Vec<McpBridge>,
+}
+
+impl McpServerConnection {
+    pub fn connect(config: &McpServerConfig) -> Result<Self, ToolError> {
         if config.name.contains('.') {
             return Err(ToolError::new(ToolErrorKind::InvalidInput));
         }
@@ -50,7 +64,7 @@ impl McpBridge {
                 continue;
             }
             let id = intern_tool_id(&config.name, &tool.name)?;
-            bridges.push(Self {
+            bridges.push(McpBridge {
                 connection: Arc::clone(&connection),
                 descriptor: PluginDescriptor {
                     id,
@@ -65,7 +79,19 @@ impl McpBridge {
                 tool: tool.name,
             });
         }
-        Ok(bridges)
+        Ok(Self {
+            server: config.name.clone(),
+            _connection: connection,
+            bridges,
+        })
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server
+    }
+
+    pub fn bridges(&self) -> &[McpBridge] {
+        &self.bridges
     }
 }
 

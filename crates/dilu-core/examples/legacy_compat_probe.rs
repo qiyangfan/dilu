@@ -10,9 +10,9 @@ fn main() {
         std::process::exit(2);
     };
     let workspace = Path::new(&workspace_arg);
-    let compat = std::env::var("DILU_COMPAT_CLAUDE").ok();
+    let compat = (std::env::args().nth(2).as_deref() == Some("--compat-claude")).then_some("1");
     let instructions =
-        match dilu_core::instructions::collect_project_instructions(workspace, compat.as_deref()) {
+        match dilu_core::instructions::collect_project_instructions(workspace, compat) {
             Ok(text) => text,
             Err(error) => {
                 eprintln!("instructions discovery failed: {error}");

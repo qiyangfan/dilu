@@ -6,7 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dilu_core::agent::{AgentError, AgentJournal};
 use dilu_core::compression::{ContextSnapshot, SummaryOverlay, apply_summary_overlays};
-use dilu_core::{Message, Role, ToolCall};
+use dilu_core::{
+    ImageAttachment, Message, Role, ToolCall, base64_decode_image, base64_encode_image,
+    validate_image_attachments,
+};
 use dilu_session::{SessionError, SessionRecord, SessionStore};
 use serde_json::{Value, json};
 
@@ -241,14 +244,26 @@ impl SessionJournal {
     /// 编辑最近一条 user 消息（message-retract-edit D2）：撤回 + 新 user 记录
     /// （原文永存于旧分支）；空白内容拒绝（不落盘）。
     pub fn edit_last_user(&mut self, new_content: String) -> Result<(), SessionError> {
-        if new_content.trim().is_empty() {
+        self.edit_last_user_input(dilu_core::UserInput::text(new_content))
+    }
+
+    pub fn edit_last_user_input(
+        &mut self,
+        input: dilu_core::UserInput,
+    ) -> Result<(), SessionError> {
+        if input.is_empty() {
             return Err(SessionError::EmptyField("content"));
+        }
+        if !input.attachments.is_empty() {
+            validate_image_attachments(&input.attachments)
+                .map_err(|_| SessionError::InvalidRecord { line: 0 })?;
         }
         self.retract_last_user()?;
         // append_message 面向 AgentLoop 返回 AgentError；此处统一映射回 SessionError。
         self.append_message(&Message {
             role: Role::User,
-            content: new_content,
+            content: input.text,
+            attachments: input.attachments,
             tool_calls: Vec::new(),
             tool_call_id: None,
         })
@@ -329,7 +344,29 @@ impl SessionJournal {
                 .as_deref()
                 .map(|id| format!(" (tool_call_id: {id})"))
                 .unwrap_or_default();
-            lines.push(format!("[{record_id}] {role}: {}{suffix}", message.content));
+            let attachments = if message.attachments.is_empty() {
+                String::new()
+            } else {
+                let summary = message
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| {
+                        format!(
+                            "[image {}: {}, {} B]",
+                            index + 1,
+                            attachment.media_type,
+                            attachment.data.len()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(" {summary}")
+            };
+            lines.push(format!(
+                "[{record_id}] {role}: {}{suffix}{attachments}",
+                message.content
+            ));
         }
         Ok(lines.join("\n"))
     }
@@ -486,6 +523,11 @@ fn encode_message(message: &Message) -> Value {
             "provider_metadata": call.provider_metadata,
         })).collect::<Vec<_>>(),
         "tool_call_id": message.tool_call_id,
+        "attachments": message.attachments.iter().map(|attachment| json!({
+            "media_type": attachment.media_type,
+            "name": attachment.name,
+            "data": base64_encode_image(&attachment.data),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -583,9 +625,28 @@ fn decode_message(payload: &Value) -> Option<Message> {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_str()?.to_owned()),
     };
+    let attachments = match payload.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                let media_type = item.get("media_type")?.as_str()?.to_owned();
+                let name = match item.get("name") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_str()?.to_owned()),
+                };
+                let data = item.get("data")?.as_str()?;
+                let bytes = base64_decode_image(data).ok()?;
+                Some(ImageAttachment::from_bytes(media_type, name, bytes))
+            })
+            .collect::<Option<Vec<_>>>()?,
+        Some(_) => return None,
+    };
+    validate_image_attachments(&attachments).ok()?;
     Some(Message {
         role,
         content,
+        attachments,
         tool_calls,
         tool_call_id,
     })

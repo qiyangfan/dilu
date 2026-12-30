@@ -20,6 +20,91 @@ When the interface is ready, a non-empty submitted prompt SHALL be passed unchan
 - **WHEN** the user presses Enter again
 - **THEN** no second request is sent or queued, and the interface remains responsive
 
+### Requirement: TUI SHALL offer a keyboard-accessible slash command menu
+
+When the user types `/` at the beginning of the composer, the TUI SHALL show a localized list of currently available slash commands and filter it by the typed command-name prefix. The menu SHALL support arrow-key selection, Tab completion, and Escape dismissal without losing the draft.
+
+#### Scenario: Open and filter the command menu
+- **WHEN** the user types `/` and then more command-name characters
+- **THEN** the TUI shows matching commands with a short description and hides nonmatching commands
+
+#### Scenario: Select or dismiss a suggestion
+- **GIVEN** the command menu is open
+- **WHEN** the user moves with Up/Down, presses Tab, or presses Esc
+- **THEN** Up/Down changes the selected suggestion, Tab completes it in the composer, and Esc closes the menu while preserving the draft
+
+#### Scenario: Do not open the menu from pasted text
+- **WHEN** text beginning with `/` is inserted by paste
+- **THEN** the paste does not open or navigate the command menu and does not execute a command
+
+#### Scenario: Preserve an unrecognized slash input
+- **WHEN** the user types a slash command prefix with no matching suggestion and submits it
+- **THEN** the original text is submitted as an ordinary user message
+
+### Requirement: TUI SHALL expose session, MCP, and skill actions as slash commands
+
+The TUI SHALL expose `/usage`, `/btw <question>`, `/btw back`, `/fork`, `/export`, `/rewind`, `/mcp list`, `/mcp install <name> <json>`, `/mcp start <name>`, `/mcp stop <name>`, `/mcp reconnect <name>`, `/skills list`, `/skills install <local-path>`, and `/skill <name> [request]`. Existing session commands SHALL preserve their established behavior. MCP and skill management SHALL use the backend approval and failure behavior defined by their capabilities.
+
+#### Scenario: Open usage details
+- **WHEN** the user submits `/usage`
+- **THEN** the TUI opens the existing usage panel without sending a message to the model
+
+#### Scenario: Ask or bring back a btw exchange
+- **WHEN** the user submits `/btw <question>` or `/btw back`
+- **THEN** the TUI performs the same side-question or explicit bring-back action as the existing keyboard shortcut, including its busy-session behavior
+
+#### Scenario: Use session history actions
+- **GIVEN** session actions are supported and the main turn is idle
+- **WHEN** the user submits `/fork`, `/export`, or `/rewind`
+- **THEN** the TUI performs the matching existing session action without changing its established history semantics
+
+#### Scenario: Respect busy and unavailable session-action gates
+- **GIVEN** the main turn is busy or the backend does not support session actions
+- **WHEN** the user uses `/fork`, `/export`, or `/rewind`
+- **THEN** the TUI does not run an unavailable action, and the menu omits commands that the backend does not support
+
+#### Scenario: Reject a btw question with pending images
+- **GIVEN** the composer contains one or more pending image attachments
+- **WHEN** the user submits `/btw <question>`
+- **THEN** the side question is not sent and the question text and attachments remain in the composer
+
+#### Scenario: List configured MCP servers
+- **WHEN** the user submits `/mcp list`
+- **THEN** the TUI lists each configured server as connected, stopped, or unavailable without displaying its command arguments
+
+#### Scenario: Install and start an MCP server
+- **GIVEN** the user is allowed to manage plugins and submits a valid stdio server definition
+- **WHEN** the user submits `/mcp install <name> <json>` and then `/mcp start <name>`
+- **THEN** the definition is persisted disabled first, then only that server is started and listed as connected
+
+#### Scenario: Stop or reconnect one MCP server
+- **GIVEN** multiple MCP servers are configured
+- **WHEN** the user stops or reconnects one named server
+- **THEN** only the named server changes process state and all other server processes remain connected
+
+#### Scenario: List and install a local skill
+- **WHEN** the user submits `/skills list` or `/skills install <local-path>`
+- **THEN** the TUI lists current skill names or installs a validated local skill into the workspace after management approval
+
+#### Scenario: Invoke one skill for one request
+- **WHEN** the user submits `/skill <name> [request]`
+- **THEN** the skill body is applied only to that model request, normal tool approvals remain active, and the body is not persisted into session history
+
+#### Scenario: Skill invocation carries pending images
+- **GIVEN** the composer contains pending image attachments and the selected model supports image input
+- **WHEN** the user submits `/skill <name> [request]`
+- **THEN** the request includes the text and pending images in attachment order, the draft clears only after the request is accepted, and an unsupported model or invalid attachment leaves the text and attachments in the composer
+
+#### Scenario: Slash actions preserve pending images
+- **GIVEN** the composer contains pending image attachments
+- **WHEN** the user submits a slash action other than `/btw <question>` or a skill invocation
+- **THEN** the action runs without sending or clearing the attachments, and the attachments stay in the composer
+
+#### Scenario: Reject management when approval is denied
+- **GIVEN** the active permission tier or user decision denies plugin management
+- **WHEN** the user attempts MCP configuration/process changes or skill installation
+- **THEN** no configuration, process, or skill files are changed and the TUI reports the denial
+
 ### Requirement: The TUI SHALL display responses and failures
 
 The interface SHALL display backend responses in transcript order and return to the ready state after each response or failure.
@@ -190,6 +275,92 @@ While approval is pending, `y` SHALL approve and `n` or `Esc` SHALL decline. An 
 - **GIVEN** the usage detail panel is open and a turn is busy
 - **WHEN** the TUI renders its panel and footer hints
 - **THEN** it identifies `Esc` as interrupt and `Ctrl+O` as the way to close the panel
+
+### Requirement: TUI SHALL attach clipboard images on paste shortcut
+The TUI SHALL read an image from the system clipboard when the user presses `Ctrl+V` (and `Alt+V` on Windows/WSL) while the main composer is editable. The read SHALL run without blocking the interface, SHALL NOT send a message, and SHALL show a localized status while reading and a localized error when the clipboard has no supported image or cannot be read. The shortcut SHALL be ignored while an approval is pending, the usage panel is open, or the question panel is not focused on `Other`.
+
+#### Scenario: Paste a clipboard image into the composer
+- **GIVEN** the TUI is idle with the main composer focused and the system clipboard contains a supported image
+- **WHEN** the user presses `Ctrl+V`
+- **THEN** the image is added to the pending attachments in order, the composer text is unchanged, and no message is sent
+
+#### Scenario: Clipboard contains no image
+- **GIVEN** the main composer is editable and the system clipboard contains only text or no image data
+- **WHEN** the user presses `Ctrl+V`
+- **THEN** the TUI shows a localized error suggesting an image file path, and the composer text and existing attachments remain unchanged
+
+#### Scenario: Clipboard paste is ignored while a modal surface is active
+- **GIVEN** an approval is pending, the usage panel is open, or the question panel is not focused on `Other`
+- **WHEN** the user presses `Ctrl+V`
+- **THEN** the clipboard is not read and the composer remains unchanged
+
+#### Scenario: Late clipboard result is discarded when the composer is unavailable
+- **GIVEN** a clipboard read is in progress and an approval or usage panel becomes active before it finishes
+- **WHEN** the read result arrives
+- **THEN** the result is discarded without changing the composer and a localized notice is shown
+
+### Requirement: TUI SHALL display and remove pending image attachments
+The composer SHALL show pending image attachments above the input as numbered entries with media type and size, without exposing base64 data. Pressing `Backspace` in an empty composer SHALL remove the last pending attachment. Submitted or queued messages SHALL clear pending attachments, and the transcript SHALL render each user message's attachment count and summary.
+
+#### Scenario: Render pending attachments above the composer
+- **GIVEN** the composer has two pending images
+- **WHEN** the TUI renders
+- **THEN** both images appear as numbered entries with media type and size, and no base64 text is rendered
+
+#### Scenario: Remove the last pending attachment with Backspace
+- **GIVEN** the composer text is empty and at least one image is pending
+- **WHEN** the user presses `Backspace`
+- **THEN** the last pending attachment is removed and earlier attachments and transcript are unchanged
+
+#### Scenario: Clear pending attachments after submission
+- **GIVEN** the composer contains text and pending images
+- **WHEN** the user submits the message
+- **THEN** the message is sent or queued with all pending images and the composer's pending attachments are cleared
+
+### Requirement: TUI SHALL show localized image input messages
+All image input status and error messages in the TUI SHALL be available in both Chinese and English and follow the active interface language, including clipboard failures, limit violations, unsupported model capability, and pending attachment summaries.
+
+#### Scenario: Image error messages follow the active language
+- **GIVEN** the interface language is Chinese or English
+- **WHEN** an image paste, limit check, or capability check fails
+- **THEN** the displayed message is non-empty in the active language and does not contain raw base64 or clipboard command output
+
+### Requirement: TUI SHALL support bracketed paste
+The TUI SHALL enable bracketed paste and restore it on exit. Pasted text SHALL normalize line endings to `\n`, strip terminal control characters, and insert into the focused input without sending or executing slash commands. If the whole paste is one or more existing supported image paths, it SHALL attach those images instead. Paste SHALL be ignored while an approval is pending, the usage panel is open, or the question panel is not focused on `Other`.
+
+#### Scenario: Paste multiline text into the composer
+- **GIVEN** the TUI is idle with no modal panel open and the composer contains a draft
+- **WHEN** the terminal delivers a bracketed paste containing `\r\n` line endings
+- **THEN** the normalized text is appended to the composer, line endings become `\n`, no message is sent, and slash commands inside the pasted text are not executed
+
+#### Scenario: Ignore paste while a modal surface is active
+- **GIVEN** an approval is pending or the usage panel is open
+- **WHEN** the terminal delivers a paste event
+- **THEN** the composer remains unchanged
+
+#### Scenario: Paste into the question Other field
+- **GIVEN** the question panel is visible and focus is on the `Other` field
+- **WHEN** the user pastes text longer than the remaining 4000-character allowance
+- **THEN** only the characters within the limit are inserted and single-select options are cleared
+
+#### Scenario: Paste existing image file paths as attachments
+- **GIVEN** the main composer is editable and the whole pasted text is one or more existing supported image file paths
+- **WHEN** the terminal delivers a bracketed paste containing those paths
+- **THEN** the images are added as pending attachments in order, no path text is inserted into the composer, and no message is sent
+
+### Requirement: TUI SHALL copy the last assistant reply through terminal OSC 52
+
+The TUI SHALL copy the last non-empty assistant reply through the terminal OSC 52 sequence without invoking external commands or persisting copied text. Copy actions SHALL leave the transcript unchanged and report a localized status message on success, missing content, or write failure.
+
+#### Scenario: Copy the last assistant reply with Ctrl+Y
+- **GIVEN** the transcript contains at least one non-empty assistant reply
+- **WHEN** the user presses `Ctrl+Y`
+- **THEN** the last assistant reply is queued for OSC 52 clipboard output, the status confirms the copy, and no backend command is dispatched
+
+#### Scenario: Report copy failure or missing content
+- **GIVEN** there is no assistant reply to copy or the terminal rejects the OSC 52 write
+- **WHEN** the user triggers a copy action
+- **THEN** the TUI leaves the transcript unchanged and reports a localized status message without exiting
 
 ### Requirement: TUI SHALL present conversation, input, status, and usage with distinct visual regions
 The TUI SHALL present conversation, input, status, and usage with a restrained, content-first hierarchy that keeps current input, actionable status, and latest conversation visible in narrow terminals.
@@ -441,31 +612,40 @@ TUI SHALL 在两种等待模式下都标记请求中的推荐选项，且 SHALL 
 - **WHEN** TUI 退出循环
 - **THEN** 问题面板关闭，鼠标捕获恢复，终端状态恢复，且工具等待不会悬挂
 
-### Requirement: TUI SHALL localize interface text and allow live language switching
+### Requirement: TUI SHALL select the localized interface language at startup
 
-TUI SHALL 支持中文和英文两种界面语言：默认跟随系统语言，`DILU_LANG` 显式指定 `zh`、`en`（含 `zh-CN` / `en-US` 等子区域写法）时优先使用指定值，未知或空值回落到系统语言，系统语言既不是中文也不是英文时默认英文。界面中的状态、错误、帮助提示、用量面板、审批面板、问题面板和角色标签 SHALL 使用当前界面语言；后端返回的原始文本保持原样。输入框整行提交 `/lang zh`、`/lang en` 或 `/lang`（也支持 `/language`）SHALL 立即切换后续渲染文案，不把命令作为对话消息发给后端，不中断当前回合或改变输入草稿之外的会话状态；切换后状态文案与按文案计算的点击区域 SHALL 使用新语言。
+The TUI SHALL support Chinese and English interface text. It SHALL follow the system language by default and prefer a valid configured `tui.language` or command-line `--lang` value. An invalid explicit value SHALL reject startup. Unknown system languages SHALL use English. Interface-owned text SHALL use the selected language while raw backend text remains unchanged. Language SHALL NOT be changed by slash command during a running session.
 
 #### Scenario: Follow system language by default
-- **GIVEN** 未设置或未显式指定 `DILU_LANG`
-- **WHEN** TUI 启动时系统语言为中文或非中文
-- **THEN** 界面文案分别以中文或英文渲染，未知系统语言默认英文
+- **GIVEN** no explicit `tui.language` or `--lang` value is provided
+- **WHEN** the TUI starts with a Chinese or non-Chinese system language
+- **THEN** interface text uses Chinese or English respectively, with unknown system languages using English
 
 #### Scenario: Explicit language preference overrides system language
-- **GIVEN** 系统语言为非中文且 `DILU_LANG=zh-CN`
-- **WHEN** TUI 启动或渲染界面
-- **THEN** 界面文案使用中文；反之系统语言为中文且 `DILU_LANG=en-US` 时使用英文
+- **GIVEN** the system language is not Chinese and `tui.language` or `--lang` is set to Chinese
+- **WHEN** the TUI starts
+- **THEN** interface text uses Chinese; an explicit English value overrides a Chinese system language
 
-#### Scenario: Switch language without sending a prompt
-- **GIVEN** TUI 当前为中文且输入框内容为 `/lang en`
-- **WHEN** 用户按 Enter
-- **THEN** 界面立即切换为英文并清空这条命令，后端收不到该文本，当前回合和普通输入草稿不受影响
+#### Scenario: Reject unknown language option
+- **GIVEN** the command line contains `--lang xx`
+- **WHEN** the TUI starts
+- **THEN** startup is rejected with a localized usage error and no prompt is submitted
 
-#### Scenario: Render localized controls and hit regions
-- **GIVEN** 当前界面语言为英文
-- **WHEN** 审批或问题面板渲染并接收鼠标点击
-- **THEN** 按钮文案及其点击区域按英文标签宽度计算，切换语言后重新按新语言渲染与命中
+### Requirement: TUI SHALL configure status bar density at startup
 
-#### Scenario: Reject unknown language command argument
-- **GIVEN** 输入框内容为 `/lang xx`
-- **WHEN** 用户按 Enter
-- **THEN** 界面保持当前语言，显示用法提示，不发送该命令且保留输入内容
+The TUI SHALL support status bar density modes `full`, `compact`, and `minimal`, selected by `tui.status_mode` or command-line `--status`, defaulting to `full` when unset. An invalid explicit value SHALL reject startup. `minimal` SHALL show only the current model and context usage; `compact` SHALL hide thinking token counts and exact context usage; `full` SHALL show all status information.
+
+#### Scenario: Default density is full
+- **GIVEN** neither `tui.status_mode` nor `--status` is provided
+- **WHEN** the TUI starts
+- **THEN** the status bar renders in `full` density
+
+#### Scenario: Explicit density overrides the default
+- **GIVEN** `tui.status_mode` or `--status` is set to `compact` or `minimal`
+- **WHEN** the TUI starts
+- **THEN** the status bar renders in the selected density without changing the configured interface language
+
+#### Scenario: Reject unknown density option
+- **GIVEN** `tui.status_mode` or `--status` contains an unknown value
+- **WHEN** the TUI starts
+- **THEN** startup is rejected with a localized usage error and no prompt is submitted

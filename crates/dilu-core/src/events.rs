@@ -8,8 +8,7 @@
 
 use serde_json::{Value, json};
 
-/// 生命周期事件类型。审计域四个（audit-event-stream）：授权决策 / 后台任务
-/// 生命周期 / provider 回合完成；插件启停 / PreCompact 留后续 change。
+/// 生命周期事件类型。包括授权决策、后台任务、provider 回合和插件状态变化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     SessionStart,
@@ -23,6 +22,8 @@ pub enum EventKind {
     BackgroundTaskExited,
     /// provider 单回合完成（模型 / 耗时 / 输出规模摘要）。
     ProviderCompleted,
+    /// 插件能力启停完成（不记录 MCP 命令、参数或技能正文）。
+    PluginStateChanged,
 }
 
 impl EventKind {
@@ -38,6 +39,7 @@ impl EventKind {
             "background_task_started" => Self::BackgroundTaskStarted,
             "background_task_exited" => Self::BackgroundTaskExited,
             "provider_completed" => Self::ProviderCompleted,
+            "plugin_state_changed" => Self::PluginStateChanged,
             _ => return None,
         })
     }
@@ -51,6 +53,7 @@ impl EventKind {
             EventKind::BackgroundTaskStarted => "background_task_started",
             EventKind::BackgroundTaskExited => "background_task_exited",
             EventKind::ProviderCompleted => "provider_completed",
+            EventKind::PluginStateChanged => "plugin_state_changed",
         }
     }
 }
@@ -87,6 +90,8 @@ pub enum EventPayload {
         output_tokens: Option<u64>,
         usage_summary: Option<Box<crate::usage::UsageSummary>>,
     },
+    /// 插件状态变化；id 是注册标识，不包含配置或执行参数。
+    PluginState { plugin_id: String, enabled: bool },
 }
 
 impl EventPayload {
@@ -115,6 +120,10 @@ impl EventPayload {
                 if let Some(usage) = usage_summary {
                     object.insert("usage_summary".to_owned(), json!(usage));
                 }
+            }
+            EventPayload::PluginState { plugin_id, enabled } => {
+                object.insert("plugin_id".to_owned(), json!(plugin_id));
+                object.insert("enabled".to_owned(), json!(enabled));
             }
         }
         object
@@ -259,6 +268,22 @@ impl LifecycleEvent {
             }
         }
         value
+    }
+
+    pub fn plugin_state_changed(plugin_id: &str, enabled: bool) -> Self {
+        Self {
+            kind: EventKind::PluginStateChanged,
+            tool_name: None,
+            tool_input_digest: None,
+            duration_ms: None,
+            attempt: 1,
+            decision: None,
+            decision_source: None,
+            detail: Some(EventPayload::PluginState {
+                plugin_id: plugin_id.to_owned(),
+                enabled,
+            }),
+        }
     }
 }
 

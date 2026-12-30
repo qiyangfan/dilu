@@ -360,6 +360,13 @@ pub struct UsageStatus {
     pub reasoning_tokens: Option<u64>,
     /// 最近一次带耗时的已上报请求的整次请求平均输出速率。
     pub latest_output_tokens_per_second: Option<f64>,
+    /// 最近一次请求的输入/输出、缓存命中与耗时；仅描述最近一次，缺失为 None。
+    pub latest_input_tokens: Option<u64>,
+    pub latest_output_tokens: Option<u64>,
+    pub latest_cache_read_ratio: Option<f64>,
+    pub latest_request_duration_ms: Option<u64>,
+    /// 最近一次请求的可靠 USD 费用（微美元）；未知或非 USD 保持 None。
+    pub latest_usd_cost_microusd: Option<u64>,
     /// 最近一次请求可用的上下文窗口与输入占比；缺失保持 None。
     pub latest_context_window: Option<u32>,
     pub latest_input_window_ratio: Option<f64>,
@@ -399,15 +406,29 @@ impl UsageStoreInner {
             add(&mut self.cache_write_acc, usage.cache_write_tokens);
             add(&mut self.cache_write_1h_acc, usage.cache_write_1h_tokens);
             add(&mut self.reasoning_acc, usage.reasoning_tokens);
-            if usage.request_average_output_tokens_per_second.is_some() {
-                self.status.latest_output_tokens_per_second =
-                    usage.request_average_output_tokens_per_second;
-            }
+            // “最近一次”口径：每次都整体覆盖，避免上一条请求的速率/占比残留。
+            self.status.latest_output_tokens_per_second =
+                usage.request_average_output_tokens_per_second;
+            self.status.latest_input_tokens = usage.input_tokens;
+            self.status.latest_output_tokens = usage.output_tokens;
+            self.status.latest_cache_read_ratio = usage.cache_read_ratio;
+            self.status.latest_request_duration_ms = usage.request_duration_ms;
+            self.status.latest_usd_cost_microusd = usage
+                .cost_summary
+                .as_ref()
+                .filter(|cost| cost.currency == "USD")
+                .map(|cost| cost.amount_microusd);
             self.status.latest_context_window = usage.context_window;
             self.status.latest_input_window_ratio = usage.input_window_ratio;
         } else {
             self.status.unknown_requests += 1;
             self.snapshot.unknown_requests += 1;
+            self.status.latest_output_tokens_per_second = None;
+            self.status.latest_input_tokens = None;
+            self.status.latest_output_tokens = None;
+            self.status.latest_cache_read_ratio = None;
+            self.status.latest_request_duration_ms = None;
+            self.status.latest_usd_cost_microusd = None;
             self.status.latest_context_window = None;
             self.status.latest_input_window_ratio = None;
         }
@@ -747,5 +768,39 @@ mod tests {
         );
         assert_eq!(snapshot.requests[1].model.as_deref(), Some("claude"));
         assert!(!store.snapshot().requests[0].usage.is_some());
+    }
+
+    #[test]
+    fn status_tracks_latest_request_fields_and_clears_on_unknown() {
+        let store = UsageStore::new();
+        let mut first =
+            UsageSummary::from_token_usage(&usage(100, 40), &metadata(), 2_000).unwrap();
+        first.cache_read_tokens = Some(80);
+        first.cache_read_ratio = Some(0.8);
+        first.cost_summary = Some(cost_estimate(123));
+        store.record_provider_completed(Some(first));
+        let status = store.status();
+        assert_eq!(status.latest_input_tokens, Some(100));
+        assert_eq!(status.latest_output_tokens, Some(40));
+        assert_eq!(status.latest_cache_read_ratio, Some(0.8));
+        assert_eq!(status.latest_request_duration_ms, Some(2_000));
+        assert_eq!(status.latest_usd_cost_microusd, Some(123));
+        assert_eq!(status.latest_output_tokens_per_second, Some(20.0));
+        assert_eq!(status.latest_context_window, Some(200_000));
+        assert_eq!(status.latest_input_window_ratio, Some(0.0005));
+
+        store.record_provider_completed(None);
+        let status = store.status();
+        assert_eq!(status.latest_input_tokens, None);
+        assert_eq!(status.latest_output_tokens, None);
+        assert_eq!(status.latest_cache_read_ratio, None);
+        assert_eq!(status.latest_request_duration_ms, None);
+        assert_eq!(status.latest_usd_cost_microusd, None);
+        assert_eq!(status.latest_output_tokens_per_second, None);
+        assert_eq!(status.latest_context_window, None);
+        assert_eq!(status.latest_input_window_ratio, None);
+        // 会话累计仍保留；只有“最近一次”被清空。
+        assert_eq!(status.input_tokens, Some(100));
+        assert_eq!(status.output_tokens, Some(40));
     }
 }

@@ -1,6 +1,8 @@
 mod support;
 
-use dilu_core::{Message, ModelRequest, Provider, Role, TokenUsage, ToolCall, ToolDefinition};
+use dilu_core::{
+    ImageAttachment, Message, ModelRequest, Provider, Role, TokenUsage, ToolCall, ToolDefinition,
+};
 use serde_json::{Value, json};
 
 use dilu_providers::OpenAiResponsesProvider;
@@ -21,12 +23,14 @@ fn responses_preserves_text_tools_usage_and_function_history()
                 content: "Be concise".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::User,
                 content: "Read the Cargo file".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::Assistant,
@@ -38,12 +42,14 @@ fn responses_preserves_text_tools_usage_and_function_history()
                     provider_metadata: None,
                 }],
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::Tool,
                 content: "[package]".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some("call-old".to_owned()),
+                attachments: Vec::new(),
             },
         ],
         tools: vec![ToolDefinition {
@@ -230,5 +236,46 @@ fn responses_usage_ignores_native_total_and_keeps_missing_cache_write_unknown()
         dilu_core::usage::UsageRecord::from_token_usage(&usage).total_tokens(),
         Some(140)
     );
+    Ok(())
+}
+
+#[test]
+fn responses_serializes_text_then_input_images() -> Result<(), Box<dyn std::error::Error>> {
+    let (endpoint, worker) = support::serve_once(
+        "200 OK",
+        r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}"#,
+    )?;
+    let provider = OpenAiResponsesProvider::with_endpoint(&endpoint, "test-key")?;
+    let request = ModelRequest {
+        model: "gpt-test".to_owned(),
+        messages: vec![Message {
+            role: Role::User,
+            content: "look".to_owned(),
+            attachments: vec![
+                ImageAttachment::from_bytes(
+                    "image/png",
+                    None,
+                    vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+                ),
+                ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 1]),
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        tools: Vec::new(),
+        max_output_tokens: Some(64),
+        temperature: None,
+    };
+    provider.complete(&request)?;
+    let raw = worker.join().map_err(|_| "mock server panicked")??;
+    let body: Value = serde_json::from_str(raw.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+    let content = &body["input"][0]["content"];
+    assert_eq!(content[0], json!({"type":"input_text","text":"look"}));
+    assert_eq!(content[1]["type"], "input_image");
+    assert_eq!(
+        content[1]["image_url"],
+        "data:image/png;base64,iVBORw0KGgoBAgM="
+    );
+    assert_eq!(content[2]["image_url"], "data:image/jpeg;base64,/9j/AQ==");
     Ok(())
 }

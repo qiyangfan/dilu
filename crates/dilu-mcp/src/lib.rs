@@ -27,7 +27,7 @@ const CALL_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 const CALL_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 mod bridge;
-pub use bridge::McpBridge;
+pub use bridge::{McpBridge, McpServerConnection};
 
 /// 与一个 MCP 服务器的活动连接。
 ///

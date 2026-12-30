@@ -1,6 +1,8 @@
 mod support;
 
-use dilu_core::{Message, ModelRequest, Provider, ProviderId, Role, TokenUsage, ToolDefinition};
+use dilu_core::{
+    ImageAttachment, Message, ModelRequest, Provider, ProviderId, Role, TokenUsage, ToolDefinition,
+};
 use serde_json::{Value, json};
 
 use dilu_providers::{OpenAiChatProvider, OpenAiCompatibleProvider};
@@ -13,6 +15,7 @@ fn request() -> ModelRequest {
             content: "Read the README".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }],
         tools: vec![ToolDefinition {
             name: "read_file".to_owned(),
@@ -144,6 +147,7 @@ fn chat_tool_message_without_call_id_fails_locally() -> Result<(), Box<dyn std::
             content: "orphan result".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }],
         tools: Vec::new(),
         max_output_tokens: None,
@@ -171,12 +175,14 @@ fn chat_skips_empty_assistant_messages() -> Result<(), Box<dyn std::error::Error
                 content: "first".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             Message {
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ],
         tools: Vec::new(),
@@ -242,6 +248,51 @@ fn chat_usage_preserves_zero_cache_and_rejects_invalid_usage()
             return Err("invalid usage must fail".into());
         };
         assert_eq!(error.kind, dilu_core::ProviderErrorKind::InvalidResponse);
+    }
+    Ok(())
+}
+
+fn image_request() -> ModelRequest {
+    let mut request = request();
+    request.messages[0].content = "look".to_owned();
+    request.messages[0].attachments = vec![
+        ImageAttachment::from_bytes(
+            "image/png",
+            None,
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+        ),
+        ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 1]),
+    ];
+    request
+}
+
+#[test]
+fn chat_serializes_text_then_image_urls_including_compatible_path()
+-> Result<(), Box<dyn std::error::Error>> {
+    for compatible in [false, true] {
+        let (endpoint, worker) =
+            support::serve_once("200 OK", r#"{"choices":[{"message":{"content":"ok"}}]}"#)?;
+        if compatible {
+            let provider = OpenAiCompatibleProvider::new(&endpoint, None)?;
+            provider.complete(&image_request())?;
+        } else {
+            let provider = OpenAiChatProvider::with_endpoint(&endpoint, "test-key")?;
+            provider.complete(&image_request())?;
+        }
+        let raw = worker.join().map_err(|_| "mock server panicked")??;
+        let body: Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).ok_or("missing body")?)?;
+        let content = &body["messages"][0]["content"];
+        assert_eq!(content[0], json!({"type":"text","text":"look"}));
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgoBAgM="
+        );
+        assert_eq!(
+            content[2]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/AQ=="
+        );
     }
     Ok(())
 }

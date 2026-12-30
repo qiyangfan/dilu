@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use dilu_core::agent::{AgentError, AgentJournal};
 use dilu_core::compression::{SummaryOverlay, ToolResultOffloader, apply_summary_overlays};
+use dilu_core::events::EventKind;
+use dilu_core::hooks::{HookSpec, HookSubscriber, HooksConfig};
 use dilu_core::memory::{MemoryIndexTool, MemoryWriteTool};
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginRegistry};
 use dilu_core::tools::{
@@ -60,7 +62,9 @@ fn test_backend(
     overrides: RuntimeBackendOverrides,
 ) -> Result<RuntimeBackend, Box<dyn std::error::Error>> {
     Ok(RuntimeBackend {
+        config: RuntimeConfig::tool_docs()?,
         registry: Arc::new(registry),
+        mcp_connections: Vec::new(),
         authorizer: Arc::new(ApplicationAuthorizer::new(tier)),
         workspace: workspace.to_owned(),
         journal: SessionJournal::open(session_path, "provider.mock", "mock-model")?,
@@ -94,6 +98,8 @@ fn test_backend(
         usage_store: Arc::new(dilu_core::usage::UsageStore::new()),
         summary_event_slot: Arc::new(Mutex::new(None)),
     }
+        image_input_supported: true,
+        model_metadata_override: None,
     .apply_overrides(overrides))
 }
 
@@ -105,6 +111,7 @@ struct RuntimeBackendOverrides {
     memory_index: Option<String>,
     approval: Option<std::sync::Arc<ApprovalGate>>,
     trace: Option<Arc<dilu_core::trace::TraceSubscriber>>,
+    hook_subscriber: Option<HookSubscriber>,
     audit: Option<Arc<dilu_core::audit::AuditSubscriber>>,
 }
 
@@ -124,6 +131,9 @@ impl RuntimeBackend {
             self.approval = overrides.approval;
         }
         if overrides.trace.is_some() {
+        if overrides.hook_subscriber.is_some() {
+            self.hook_subscriber = overrides.hook_subscriber;
+        }
             self.trace = overrides.trace;
         }
         if overrides.audit.is_some() {
@@ -134,6 +144,42 @@ impl RuntimeBackend {
 }
 
 struct MockProvider(AtomicUsize);
+#[cfg(unix)]
+#[test]
+fn plugin_state_management_event_reaches_configured_hooks() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = TempDirectory::new()?;
+    let marker = directory.0.join("hook-ran");
+    let hook = HookSubscriber::new(
+        HooksConfig {
+            hooks: vec![HookSpec {
+                on: EventKind::PluginStateChanged,
+                match_prefix: None,
+                command: vec![
+                    "/usr/bin/touch".to_owned(),
+                    marker.to_string_lossy().into_owned(),
+                ],
+            }],
+        },
+        PermissionTier::CommandExecution,
+    );
+    let backend = test_backend(
+        &directory.0,
+        &directory.0.join("session.jsonl"),
+        PluginRegistry::default(),
+        PermissionTier::CommandExecution,
+        RuntimeBackendOverrides {
+            hook_subscriber: Some(hook),
+            ..RuntimeBackendOverrides::default()
+        },
+    )?;
+
+    backend.emit_plugin_state("mcp.local", true);
+
+    assert!(marker.is_file());
+    Ok(())
+}
+
 
 impl NativePlugin for MockProvider {
     fn descriptor(&self) -> PluginDescriptor {
@@ -191,12 +237,14 @@ fn session_messages() -> Vec<Message> {
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
+            attachments: Vec::new(),
         Message {
             role: Role::User,
             content: "inspect this workspace".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
+            attachments: Vec::new(),
         Message {
             role: Role::Assistant,
             content: String::new(),
@@ -208,18 +256,21 @@ fn session_messages() -> Vec<Message> {
             }],
             tool_call_id: None,
         },
+            attachments: Vec::new(),
         Message {
             role: Role::Tool,
             content: "{\"content\":\"source\"}".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call-1".to_owned()),
         },
+            attachments: Vec::new(),
         Message {
             role: Role::Assistant,
             content: "The file contains source.".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
+            attachments: Vec::new(),
     ]
 }
 
@@ -250,6 +301,7 @@ fn session_messages_survive_reopen_and_existing_bytes_are_preserved()
         tool_calls: Vec::new(),
         tool_call_id: None,
     };
+        attachments: Vec::new(),
     reopened
         .append_message(&follow_up)
         .map_err(|_| std::io::Error::other("session append failed"))?;
@@ -460,9 +512,9 @@ fn new_session_paths_are_fresh_and_private() -> Result<(), Box<dyn std::error::E
 fn summary_fallback_warning_reaches_runtime_startup() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
         (
-            "DILU_SESSION_FILE".to_owned(),
+            "session_file".to_owned(),
             directory
                 .0
                 .join("session.jsonl")
@@ -470,8 +522,8 @@ fn summary_fallback_warning_reaches_runtime_startup() -> Result<(), Box<dyn std:
                 .into_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map_opt(&variables, true)?;
-    let (_backend, warnings) = RuntimeBackend::new_with_mcp(&config, &directory.0, None)?;
+    let config = RuntimeConfig::from_config_values(&variables, true)?;
+    let (_backend, warnings) = RuntimeBackend::new_with_mcp(&config, &directory.0)?;
     assert!(
         warnings
             .iter()
@@ -608,28 +660,28 @@ fn sandbox_flag_defaults_off_and_on_wires_launcher() -> Result<(), Box<dyn std::
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("sandbox-session.jsonl");
     let base = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
         ),
         (
-            "DILU_SESSION_FILE".to_owned(),
+            "session_file".to_owned(),
             session_path.to_string_lossy().into_owned(),
         ),
     ]);
-    let off = RuntimeConfig::from_env_map(&base)?;
+    let off = RuntimeConfig::from_config_values(&base, false)?;
     assert!(!off.sandbox_enabled());
 
     let mut on_vars = base.clone();
-    on_vars.insert("DILU_SANDBOX".to_owned(), "on".to_owned());
-    let on = RuntimeConfig::from_env_map(&on_vars)?;
+    on_vars.insert("sandbox".to_owned(), "on".to_owned());
+    let on = RuntimeConfig::from_config_values(&on_vars, false)?;
     assert!(on.sandbox_enabled());
 
     // 非法值视同关（默认关的严格口径）。
     let mut junk_vars = base.clone();
-    junk_vars.insert("DILU_SANDBOX".to_owned(), "   ".to_owned());
-    let junk = RuntimeConfig::from_env_map(&junk_vars)?;
+    junk_vars.insert("sandbox".to_owned(), "   ".to_owned());
+    let junk = RuntimeConfig::from_config_values(&junk_vars, false)?;
     assert!(!junk.sandbox_enabled());
 
     // on 时真实构建 backend（macOS/Linux 拿到 launcher；Windows 降级 None）。
@@ -646,17 +698,17 @@ fn runtime_backend_interrupt_flag_does_not_leak_across_turns()
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("interrupt-session.jsonl");
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
         ),
         (
-            "DILU_SESSION_FILE".to_owned(),
+            "session_file".to_owned(),
             session_path.to_string_lossy().into_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = RuntimeConfig::from_config_values(&variables, false)?;
     let backend = RuntimeBackend::new(&config, &directory.0)?;
 
     // 回合开始前无句柄；标志本身触发语义可用（不泄漏的机制由 respond 清空保证）。
@@ -674,17 +726,17 @@ fn runtime_backend_starts_with_configured_provider_without_storing_credentials()
     let directory = TempDirectory::new()?;
     let session_path = directory.0.join("selected.jsonl");
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
         ),
         (
-            "DILU_SESSION_FILE".to_owned(),
+            "session_file".to_owned(),
             session_path.to_string_lossy().into_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = RuntimeConfig::from_config_values(&variables, false)?;
     let backend = RuntimeBackend::new(&config, &directory.0)?;
 
     assert!(backend.registry.provider("provider.gemini").is_some());
@@ -698,10 +750,10 @@ fn startup_errors_are_clear_without_echoing_provider_credentials()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "openai-compatible".to_owned()),
-        ("DILU_MODEL".to_owned(), "test-model".to_owned()),
+        ("protocol".to_owned(), "openai-compatible".to_owned()),
+        ("model".to_owned(), "test-model".to_owned()),
         (
-            "DILU_OPENAI_COMPATIBLE_BASE_URL".to_owned(),
+            "base_url".to_owned(),
             "https://provider.example/v1".to_owned(),
         ),
         (
@@ -709,7 +761,7 @@ fn startup_errors_are_clear_without_echoing_provider_credentials()
             "startup-secret-value".to_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = RuntimeConfig::from_config_values(&variables, false)?;
     let error = RuntimeBackend::new(&config, &directory.0)
         .err()
         .ok_or_else(|| std::io::Error::other("remote endpoint was accepted"))?;
@@ -785,12 +837,14 @@ fn compression_end_to_end_offloads_overlays_and_keeps_originals_readable()
     journal.append_message(&tool_message)?;
 
     // 第二层：追加覆盖层后模型视图换入摘要，原始记录仍按原顺序可读。
+        attachments: Vec::new(),
     let snapshot = journal.load_context()?;
     let overlay = SummaryOverlay::new(
         snapshot.message_ids[1].clone(),
         snapshot.message_ids[3].clone(),
         "write exchange summarized",
     )?;
+        attachments: Vec::new(),
     journal.append_summary_overlay(&overlay)?;
     let raw_before = journal.load_messages()?;
     let after = journal.load_context()?;
@@ -802,6 +856,7 @@ fn compression_end_to_end_offloads_overlays_and_keeps_originals_readable()
         !view
             .iter()
             .any(|message| message.content == "inspect this workspace")
+        attachments: Vec::new(),
     );
     assert_eq!(journal.load_messages()?, raw_before);
 
@@ -868,13 +923,13 @@ fn runtime_backend_attaches_code_mode_registry_in_production_build()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = RuntimeConfig::from_config_values(&variables, false)?;
     assert!(config.code_mode_enabled());
     let backend = RuntimeBackend::new(&config, &directory.0)?;
     let code_mode = backend
@@ -1094,6 +1149,7 @@ fn backend_fork_and_export_round_trip_through_runtime() -> Result<(), Box<dyn st
                 id: "provider.mock",
                 permissions: &[],
             }
+        attachments: Vec::new(),
         }
         fn capability(&self) -> PluginCapability<'_> {
             PluginCapability::Provider(self)
@@ -1197,12 +1253,14 @@ fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn st
         tool_calls: Vec::new(),
         tool_call_id: None,
     };
+        attachments: Vec::new(),
     journal.append_message(&follow_up)?;
     let view = journal.load_messages()?;
     assert_eq!(view.len(), 2);
     assert_eq!(view[0].content, "first question");
     assert_eq!(view[1].content, "second take");
     journal.mark_branch()?;
+        attachments: Vec::new(),
 
     // 重开落标记分支；导出纯读且带记录 ID。
     drop(journal);
@@ -1217,6 +1275,7 @@ fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn st
     assert!(text.contains("second take"));
     assert!(!text.contains("first answer"));
     assert_eq!(std::fs::read(&session_path)?, bytes_before_export);
+        attachments: Vec::new(),
     Ok(())
 }
 
@@ -1637,18 +1696,21 @@ fn context_control_tools_compress_and_replay_overlays_across_restarts()
     registry.register(StubSummaryExecutor)?;
     registry.register(ContextCompressTool)?;
     registry.register(ContextStatusTool)?;
+        attachments: Vec::new(),
     let mut backend = test_backend(
         directory.0.as_path(),
         &session_path,
         registry,
         PermissionTier::ReadOnly,
         RuntimeBackendOverrides::default(),
+        attachments: Vec::new(),
     )?;
 
     // 第一回合：模型请求压缩上一轮区间，工具通过控制句柄改视图，overlay 对账进会话。
     let first = backend
         .respond("compress the earlier exchange".to_owned())
         .map_err(|_| std::io::Error::other("context e2e first turn failed"))?;
+        attachments: Vec::new(),
     assert_eq!(first, "Compressed.");
 
     drop(backend);
@@ -1881,6 +1943,7 @@ fn backend_injects_queued_prompt_at_tool_boundary() -> Result<(), Box<dyn std::e
     );
     let injected = captured[1]
         .messages
+            attachments: Vec::new(),
         .iter()
         .rev()
         .find(|message| message.role == Role::User)
@@ -1941,6 +2004,7 @@ fn rewind_drops_last_exchange_from_view_but_not_file() -> Result<(), Box<dyn std
     journal.rewind_to(&ids[3])?;
     let view = journal.load_messages()?;
     assert_eq!(view.len(), 2);
+            attachments: Vec::new(),
     assert_eq!(view[0].role, Role::System);
     assert_eq!(view[1].role, Role::User);
     assert_eq!(view[1].content, "first question");
@@ -1989,6 +2053,7 @@ fn rewind_marks_branch_and_reopen_lands_on_it() -> Result<(), Box<dyn std::error
 #[test]
 fn rewind_without_earlier_user_message_fails_without_appending()
 -> Result<(), Box<dyn std::error::Error>> {
+        attachments: Vec::new(),
     let directory = TempDirectory::new()?;
     let path = directory.0.join("rewind-short.jsonl");
     let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
@@ -2018,6 +2083,7 @@ fn rewind_to_non_user_record_is_rejected() -> Result<(), Box<dyn std::error::Err
     let (mut journal, ids) = rewind_fixture(&path)?;
     let bytes_before = std::fs::read(&path)?;
 
+        attachments: Vec::new(),
     // ids[2] 是 assistant 记录。
     assert!(journal.rewind_to(&ids[2]).is_err());
     assert_eq!(std::fs::read(&path)?, bytes_before);
@@ -2104,6 +2170,96 @@ fn retract_single_user_and_blank_edit_are_rejected() -> Result<(), Box<dyn std::
 }
 
 /// D5-4：busy 打断前置——interrupt handle 存在时包装方法先 trigger。
+/// 图片输入：编辑、回溯、分叉保留附件；导出摘要不泄露原始 base64 或文件名。
+#[test]
+fn image_attachments_survive_rewind_edit_fork_and_export_summary()
+-> Result<(), Box<dyn std::error::Error>> {
+    use dilu_core::{ImageAttachment, UserInput};
+    let directory = TempDirectory::new()?;
+    let path = directory.0.join("image-session.jsonl");
+    let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+    let png = ImageAttachment::from_bytes(
+        "image/png",
+        Some("secret.png".to_owned()),
+        vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+    );
+    let jpeg = ImageAttachment::from_bytes("image/jpeg", None, vec![0xff, 0xd8, 0xff, 1]);
+    for message in [
+        Message {
+            role: Role::System,
+            content: "system prompt".to_owned(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::User,
+            content: "first question".to_owned(),
+            attachments: vec![png.clone()],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: "first answer".to_owned(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::User,
+            content: "second question".to_owned(),
+            attachments: vec![jpeg.clone()],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: "second answer".to_owned(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    ] {
+        journal.append_message(&message)?;
+    }
+    let ids = journal.load_context()?.message_ids;
+    let exported = journal.export_text()?;
+    assert!(exported.contains("[image 1: image/png,"));
+    assert!(!exported.contains("secret.png"));
+    assert!(!exported.contains("iVBORw0KGgo"));
+    let bytes_before = std::fs::read(&path)?;
+
+    journal.edit_last_user_input(UserInput::new(
+        "second question, corrected",
+        vec![png.clone()],
+    ))?;
+    let edited = journal.load_messages()?;
+    assert_eq!(
+        edited.last().map(|m| m.attachments.as_slice()),
+        Some(&[png.clone()][..])
+    );
+    assert!(std::fs::read(&path)?.starts_with(&bytes_before));
+
+    journal.fork_from(&ids[3])?;
+    let rewound = journal.load_messages()?;
+    assert_eq!(
+        rewound.last().map(|m| m.content.as_str()),
+        Some("second question")
+    );
+    assert_eq!(
+        rewound.last().map(|m| m.attachments.as_slice()),
+        Some(&[jpeg][..])
+    );
+
+    journal.fork_from(&ids[1])?;
+    let forked = journal.load_messages()?;
+    assert_eq!(forked[1].content, "first question");
+    assert_eq!(forked[1].attachments, vec![png]);
+    assert!(!journal.store.read_path(&ids[3])?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn retract_and_edit_trigger_interrupt_before_action() -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = btw_fixture(vec![
@@ -2115,6 +2271,7 @@ fn retract_and_edit_trigger_interrupt_before_action() -> Result<(), Box<dyn std:
         *slot = Some(handle.clone());
     }
     fixture
+        attachments: Vec::new(),
         .backend
         .respond("first question".to_owned())
         .map_err(|_| std::io::Error::other("turn failed"))?;

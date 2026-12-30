@@ -2,10 +2,10 @@
 //!
 //! 只读发现面：扫描 workspace 单层技能目录，解析 frontmatter 的
 //! `name`/`description`，生成每技能一行的索引文本。索引常驻上下文，
-//! 正文由模型经既有只读工具按需获取（design D0）。非测试代码无写路径。
+//! 正文由模型经既有只读工具按需获取（design D0）；显式安装入口会复制用户指定的本地技能目录。
 
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 /// 单个技能的索引条目。
 pub struct SkillEntry {
@@ -18,6 +18,11 @@ pub struct SkillEntry {
 /// 索引行描述截断上限：索引是常驻上下文，超长描述只留头部。
 const DESCRIPTION_LIMIT: usize = 160;
 const FRONTMATTER_LIMIT_BYTES: usize = 16 * 1024;
+const SKILL_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const SKILL_MAX_FILES: usize = 128;
+const SKILL_MAX_ENTRIES: usize = 512;
+const SKILL_MAX_DEPTH: usize = 8;
+static NEXT_INSTALL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 扫描 `<workspace>/.agents/skills/*/SKILL.md` 生成索引文本。
 /// 返回空字符串表示无技能或全部无效；损坏条目跳过并尾注（design D3）。
@@ -96,6 +101,299 @@ pub fn collect_skill_index_with_names(workspace: &Path) -> std::io::Result<Skill
         index.push_str(&format!("\n（跳过 {invalid_count} 个无效技能条目）\n"));
     }
     Ok(SkillIndex { text: index, names })
+}
+
+/// 读取已安装技能正文；路径和文件仍按只读索引的符号链接规则验证。
+pub fn read_skill_body(workspace: &Path, name: &str) -> std::io::Result<Option<String>> {
+    // 只把 name 与 frontmatter 比较，不将它拼进路径；查找面沿用发现面接受的名称。
+    if name.is_empty() || name.len() > FRONTMATTER_LIMIT_BYTES {
+        return Ok(None);
+    }
+    let skills_dir = workspace.join(".agents").join("skills");
+    if is_symlink(&workspace.join(".agents")) || is_symlink(&skills_dir) {
+        return Ok(None);
+    }
+    let entries = match std::fs::read_dir(&skills_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut matched = None;
+    for entry in entries {
+        let entry = entry?;
+        let directory = entry.path();
+        if is_symlink(&directory) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = directory.join("SKILL.md");
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => metadata,
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if parse_frontmatter(&path).is_none_or(|(found, _)| found != name) {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "duplicate installed skill name",
+            ));
+        }
+        if metadata.len() > SKILL_MAX_TOTAL_BYTES as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "skill body exceeds the size limit",
+            ));
+        }
+        let text = std::fs::read_to_string(&path)?;
+        let body = skill_body(&text).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid skill frontmatter")
+        })?;
+        matched = Some(body.to_owned());
+    }
+    Ok(matched)
+}
+
+/// 将用户指定的本地技能目录或 SKILL.md 安全复制到 workspace 的技能目录。
+/// 目标必须不存在；复制在同一目录内暂存并通过 rename 一次提交。
+pub fn install_local_skill(workspace: &Path, source: &Path) -> std::io::Result<String> {
+    let source = if source.file_name().is_some_and(|name| name == "SKILL.md") {
+        source.parent().ok_or_else(invalid_skill_source)?
+    } else {
+        source
+    };
+    if has_symlink_component(source)? {
+        return Err(invalid_skill_source());
+    }
+    let source = source.canonicalize()?;
+    if !source.is_dir() {
+        return Err(invalid_skill_source());
+    }
+    let skill_file = source.join("SKILL.md");
+    let metadata = std::fs::symlink_metadata(&skill_file)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid_skill_source());
+    }
+    if metadata.len() > SKILL_MAX_TOTAL_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "skill body exceeds the size limit",
+        ));
+    }
+    let skill_text = std::fs::read_to_string(&skill_file)?;
+    let (name, _) = parse_frontmatter(&skill_file).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid skill frontmatter")
+    })?;
+    if !valid_skill_name(&name) || skill_body(&skill_text).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid skill name or frontmatter",
+        ));
+    }
+
+    let workspace = workspace.canonicalize()?;
+    let agents_dir = workspace.join(".agents");
+    let skills_dir = agents_dir.join("skills");
+    ensure_real_directory(&agents_dir)?;
+    ensure_real_directory(&skills_dir)?;
+    let destination = skills_dir.join(&name);
+    if std::fs::symlink_metadata(&destination).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "skill destination already exists",
+        ));
+    }
+    let temporary = skills_dir.join(format!(
+        ".dilu-install-{}-{}",
+        std::process::id(),
+        NEXT_INSTALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&temporary)?;
+    let mut entry_count = 0;
+    let mut file_count = 0;
+    let mut total_bytes = 0;
+    let copy_result = copy_skill_tree(
+        &source,
+        &temporary,
+        0,
+        &mut entry_count,
+        &mut file_count,
+        &mut total_bytes,
+    );
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temporary, &destination) {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    Ok(name)
+}
+
+fn invalid_skill_source() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "invalid local skill source",
+    )
+}
+
+fn valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn skill_body(text: &str) -> Option<&str> {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut offset = text.lines().next()?.len();
+    if text.as_bytes().get(offset) == Some(&b'\n') {
+        offset += 1;
+    }
+    while offset <= FRONTMATTER_LIMIT_BYTES {
+        let rest = text.get(offset..)?;
+        let line_end = rest.find('\n').map_or(rest.len(), |index| index + 1);
+        let line = rest.get(..line_end)?;
+        offset = offset.saturating_add(line.len());
+        if line.trim() == "---" {
+            return text.get(offset..);
+        }
+        if line_end == rest.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(invalid_skill_source())
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_symlink_component(path: &Path) -> std::io::Result<bool> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => current.push(component.as_os_str()),
+            Component::Normal(_) => {
+                current.push(component.as_os_str());
+                if is_symlink(&current) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn is_version_control_metadata(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".git" | ".hg" | ".svn" | ".bzr" | "_darcs" | ".pijul" | "CVS")
+    )
+}
+
+fn copy_skill_tree(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    entry_count: &mut usize,
+    file_count: &mut usize,
+    total_bytes: &mut usize,
+) -> std::io::Result<()> {
+    if depth > SKILL_MAX_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "skill directory exceeds the depth limit",
+        ));
+    }
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(source)? {
+        *entry_count = entry_count.saturating_add(1);
+        if *entry_count > SKILL_MAX_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "skill has too many files and directories",
+            ));
+        }
+        entries.push(entry?);
+    }
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let file_name = entry.file_name();
+        if is_version_control_metadata(&file_name) {
+            continue;
+        }
+        let source_path = entry.path();
+        let destination_path = destination.join(file_name);
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(invalid_skill_source());
+        }
+        if file_type.is_dir() {
+            std::fs::create_dir(&destination_path)?;
+            copy_skill_tree(
+                &source_path,
+                &destination_path,
+                depth.saturating_add(1),
+                entry_count,
+                file_count,
+                total_bytes,
+            )?;
+        } else if file_type.is_file() {
+            *file_count = file_count.saturating_add(1);
+            if *file_count > SKILL_MAX_FILES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "skill has too many files",
+                ));
+            }
+            let mut input = std::fs::File::open(&source_path)?;
+            let remaining = SKILL_MAX_TOTAL_BYTES.saturating_sub(*total_bytes);
+            let mut bytes = Vec::new();
+            Read::by_ref(&mut input)
+                .take(u64::try_from(remaining.saturating_add(1)).unwrap_or(u64::MAX))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > remaining {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "skill exceeds the total size limit",
+                ));
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination_path)?;
+            output.write_all(&bytes)?;
+            output.sync_all()?;
+        } else {
+            return Err(invalid_skill_source());
+        }
+    }
+    Ok(())
 }
 
 /// 路径为符号链接时返回 true（不存在返回 false）。
@@ -316,9 +614,35 @@ mod tests {
         )?;
 
         let index = collect_skill_index_with_names(&root)?;
+        assert_eq!(
+            read_skill_body(&root, "team:review")?.as_deref(),
+            Some("\nbody")
+        );
         fs::remove_dir_all(&root).ok();
         assert_eq!(index.names, vec!["team:review"]);
         assert!(index.text.contains("- team:review: Reviews changes"));
+        Ok(())
+    }
+
+    #[test]
+    fn install_skips_version_control_metadata() -> std::io::Result<()> {
+        let root = temp_workspace()?.canonicalize()?;
+        let source = root.join("source");
+        fs::create_dir_all(source.join(".git"))?;
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: review\ndescription: Review changes\n---\nBody",
+        )?;
+        fs::write(
+            source.join(".git").join("config"),
+            "local repository metadata",
+        )?;
+
+        let name = install_local_skill(&root, &source)?;
+        let installed = root.join(".agents").join("skills").join(name);
+        assert!(!installed.join(".git").exists());
+
+        fs::remove_dir_all(&root).ok();
         Ok(())
     }
 }

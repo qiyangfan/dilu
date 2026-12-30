@@ -1,0 +1,3 @@
+schema: spec-driven
+created: 2026-12-30
+goal: 按官方竞品命令能力筛选可复用项，为 Dilu 增加可发现、可键盘选择并与现有行为一致的 slash commands

@@ -1,7 +1,7 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
     ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-    ProviderId, Role, TokenUsage, ToolCall,
+    ProviderId, Role, TokenUsage, ToolCall, base64_encode_image,
 };
 use serde_json::{Value, json};
 
@@ -77,10 +77,28 @@ impl Provider for AnthropicProvider {
             }
             match message.role {
                 Role::System => system.push(message.content.clone()),
-                Role::User => messages.push(json!({
-                    "role": "user",
-                    "content": message.content,
-                })),
+                Role::User => {
+                    let content = if message.attachments.is_empty() {
+                        Value::String(message.content.clone())
+                    } else {
+                        let mut blocks = Vec::new();
+                        if !message.content.is_empty() {
+                            blocks.push(json!({"type": "text", "text": message.content}));
+                        }
+                        for attachment in &message.attachments {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": attachment.media_type,
+                                    "data": base64_encode_image(&attachment.data),
+                                },
+                            }));
+                        }
+                        Value::Array(blocks)
+                    };
+                    messages.push(json!({"role": "user", "content": content}));
+                }
                 Role::Assistant => {
                     let mut content = Vec::new();
                     if !message.content.is_empty() {

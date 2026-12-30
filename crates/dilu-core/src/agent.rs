@@ -15,7 +15,7 @@ use crate::tools::file::FileTouchPrior;
 use crate::tools::{
     BackgroundTaskTable, ContextControl, OverlayUpdate, ToolAuthorizer, ToolContext,
 };
-use crate::{Message, ModelRequest, ProviderError, Role, ToolCall};
+use crate::{ImageAttachment, Message, ModelRequest, ProviderError, Role, ToolCall, UserInput};
 
 const SYSTEM_PROMPT: &str = "You are a coding agent working in the selected workspace. Use the available tools to inspect and change files. Follow tool permissions. Do not claim an action succeeded unless its tool result confirms it.";
 const BUDGET_EXHAUSTED_MESSAGE: &str =
@@ -48,6 +48,7 @@ impl TurnStop {
 pub struct QueuedInjection {
     pub seq: u64,
     pub prompt: String,
+    pub attachments: Vec<ImageAttachment>,
 }
 
 /// 硬打断标志：TUI/后端持有句柄触发，agent 循环在自然边界轮询。
@@ -173,6 +174,8 @@ pub struct AgentLoop {
     sandbox: Option<Arc<dyn crate::tools::SandboxSpawn>>,
     project_instructions: Option<String>,
     skill_index: Option<String>,
+    /// 单次调用的技能正文；只插入 provider 请求视图，不写入 journal。
+    ephemeral_system_instruction: Option<String>,
     memory_index: Option<String>,
     /// 工具次数上限（观测用；不再作为独立硬停止条件，1.4 起按任务预算熔断）。
     /// None 用默认。保留字段只为统计与旧测试兼容。
@@ -186,6 +189,8 @@ pub struct AgentLoop {
     event_bus: Arc<crate::events::EventBus>,
     /// 运行中注入队列：TUI/后端 push，respond 在工具边界 drain（ADR-0017 时机插入）。
     pending_injections: Option<Arc<Mutex<std::collections::VecDeque<QueuedInjection>>>>,
+    /// 配置层对当前模型的元数据覆盖（None = 只用 provider 目录）。
+    model_metadata_override: Option<crate::ModelMetadataOverride>,
     /// Provider 可见工具面（code-mode 渐进披露；默认全量）。
     visible_tools: VisibleTools,
     /// 审批拦截器（approval-engine）：Some 时执行类动作经其收紧；None = 缝关闭。
@@ -230,12 +235,14 @@ impl AgentLoop {
             sandbox: None,
             project_instructions: None,
             skill_index: None,
+            ephemeral_system_instruction: None,
             memory_index: None,
             tool_call_limit: None,
             task_budget: None,
             delegation_depth: 0,
             event_bus: Arc::new(crate::events::EventBus::new()),
             pending_injections: None,
+            model_metadata_override: None,
             visible_tools: VisibleTools::All,
             tool_allowlist: None,
             approval_interceptor: None,
@@ -401,6 +408,18 @@ impl AgentLoop {
         self
     }
 
+    /// 为当前 AgentLoop 的每次模型请求附加临时 system 指令，不写入会话记录。
+    pub fn with_ephemeral_system_instruction(mut self, instruction: String) -> Self {
+        self.ephemeral_system_instruction = Some(instruction);
+        self
+    }
+
+    /// 通过 plugin_manager 共用的 ManagePlugins 审批缝授权 TUI 管理动作。
+    /// target 只以摘要进入审批缓存和审计记录。
+    pub fn authorize_plugin_management(&self, target: &str) -> Result<(), String> {
+        crate::virtual_tools::authorize_plugin_management(self.virtual_deps(), target)
+    }
+
     /// 显式注入记忆索引文本（`.dilu/memory/MEMORY.md`，见 memory 模块）。
     /// 传 `None`（默认）不产生记忆段；文本随首个 system 消息永久入库，
     /// 会话中写记忆不回灌（memory-files D3）。
@@ -513,11 +532,60 @@ impl AgentLoop {
         self
     }
 
+    /// 配置层模型元数据覆盖（模型能力只由模型元数据决定，配置是唯一覆盖来源）。
+    pub fn with_model_metadata_override(
+        mut self,
+        metadata_override: Option<crate::ModelMetadataOverride>,
+    ) -> Self {
+        self.model_metadata_override = metadata_override;
+        self
+    }
+
+    fn effective_model_metadata(&self, provider: &dyn crate::Provider) -> crate::ModelMetadata {
+        let mut metadata = provider.metadata(&self.model);
+        if let Some(metadata_override) = &self.model_metadata_override {
+            metadata_override.apply_to(&mut metadata);
+        }
+        metadata
+    }
+
     pub fn respond(
         &self,
         prompt: String,
         journal: &mut dyn AgentJournal,
     ) -> Result<String, AgentError> {
+        self.respond_with_input(UserInput::text(prompt), journal)
+    }
+
+    pub fn respond_with_input(
+        &self,
+        input: UserInput,
+        journal: &mut dyn AgentJournal,
+    ) -> Result<String, AgentError> {
+        let UserInput {
+            text: prompt,
+            attachments,
+        } = input;
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err(AgentError::Provider);
+        }
+        if !attachments.is_empty() {
+            crate::validate_image_attachments(&attachments).map_err(|_| AgentError::Provider)?;
+            let provider = self
+                .registry
+                .provider(&self.provider_id)
+                .ok_or(AgentError::Provider)?;
+            let supported = self
+                .effective_model_metadata(provider)
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| {
+                    capabilities.contains(&crate::ModelCapability::ImageInput)
+                });
+            if !supported {
+                return Err(AgentError::Provider);
+            }
+        }
         if let Ok(mut response) = self.unpersisted_response.lock() {
             *response = None;
         }
@@ -544,6 +612,7 @@ impl AgentLoop {
             let system = Message {
                 role: Role::System,
                 content,
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             };
@@ -553,6 +622,7 @@ impl AgentLoop {
         let user = Message {
             role: Role::User,
             content: prompt,
+            attachments,
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
@@ -593,14 +663,19 @@ impl AgentLoop {
                 && !pending.is_empty()
             {
                 // drain 组装只用 prompt；seq 是 UI 对账标识，不进 journal。
-                let joined = pending
-                    .drain(..)
-                    .map(|injection| format!("[queued] {}", injection.prompt))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let mut joined = String::new();
+                let mut attachments = Vec::new();
+                for injection in pending.drain(..) {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(&format!("[queued] {}", injection.prompt));
+                    attachments.extend(injection.attachments);
+                }
                 journal.append_message(&Message {
                     role: Role::User,
                     content: joined,
+                    attachments,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 })?;
@@ -620,13 +695,29 @@ impl AgentLoop {
             .map_err(|_| AgentError::Session)?;
             let source_messages = snapshot.messages;
             let snapshot_overlays = snapshot.overlays.clone();
-            let view = self.compress_view_if_over_limit(
+            let mut view = self.compress_view_if_over_limit(
                 projection,
                 &snapshot.message_ids,
                 &source_messages,
                 &snapshot_overlays,
                 journal,
             )?;
+            if let Some(instruction) = self.ephemeral_system_instruction.as_ref() {
+                let position = usize::from(
+                    view.first()
+                        .is_some_and(|message| message.role == Role::System),
+                );
+                view.insert(
+                    position,
+                    Message {
+                        role: Role::System,
+                        content: instruction.clone(),
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    },
+                );
+            }
             let provider = self
                 .registry
                 .provider(&self.provider_id)
@@ -635,6 +726,20 @@ impl AgentLoop {
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()
                 .map(|duration| duration.as_secs());
+            let has_images = view.iter().any(|message| !message.attachments.is_empty());
+            if has_images {
+                for message in &view {
+                    crate::validate_image_attachments(&message.attachments)
+                        .map_err(|_| AgentError::Provider)?;
+                }
+                let metadata = self.effective_model_metadata(provider);
+                let supported = metadata.capabilities.as_ref().is_some_and(|capabilities| {
+                    capabilities.contains(&crate::ModelCapability::ImageInput)
+                });
+                if !supported {
+                    return Err(AgentError::Provider);
+                }
+            }
             let started = std::time::Instant::now();
             let response = provider
                 .complete(&ModelRequest {
@@ -649,7 +754,7 @@ impl AgentLoop {
             // 直接转 AgentError::Provider，此处只观测成功返回的回合）。
             let duration_ms = started.elapsed().as_millis() as u64;
             let usage_summary = response.usage.as_ref().and_then(|usage| {
-                let metadata = provider.metadata(&self.model);
+                let metadata = self.effective_model_metadata(provider);
                 let evaluation_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()
@@ -682,6 +787,7 @@ impl AgentLoop {
                 content: response.text,
                 tool_calls: response.tool_calls,
                 tool_call_id: None,
+                attachments: Vec::new(),
             };
             if let Err(error) = journal.append_message(&assistant) {
                 if assistant.tool_calls.is_empty() {
@@ -726,6 +832,7 @@ impl AgentLoop {
                     content: json!({"error": INTERRUPTED_TOOL_ERROR}).to_string(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call.id.clone()),
+                    attachments: Vec::new(),
                 }
             } else if self.budget_exhausted() {
                 // 任务预算在回合中途耗尽：跳过剩余工具调用（不执行），
@@ -736,6 +843,7 @@ impl AgentLoop {
                     content: json!({"error": BUDGET_EXHAUSTED_TOOL_ERROR}).to_string(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(call.id.clone()),
+                    attachments: Vec::new(),
                 }
             } else {
                 // PreToolUse 生命周期点：hook deny 即拦截（扩展只收紧的唯一通道）。
@@ -765,6 +873,7 @@ impl AgentLoop {
                         .to_string(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id.clone()),
+                        attachments: Vec::new(),
                     }
                 } else {
                     let started = std::time::Instant::now();
@@ -832,6 +941,7 @@ impl AgentLoop {
             content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         };
         if let Err(error) = journal.append_message(&notice) {
             self.preserve_unpersisted_response(&notice.content);
@@ -998,10 +1108,19 @@ impl AgentLoop {
             })
             .cloned()
             .collect();
+        // 摘要输入不带旧图片字节：折叠只影响模型视图，原始记录与附件保持不动。
+        let summary_messages = source_messages[source_start_index..=source_end_index]
+            .iter()
+            .cloned()
+            .map(|mut message| {
+                message.attachments.clear();
+                message
+            })
+            .collect();
         let outcome = fallback.summarize(SummaryInput {
             source_start_id: source_start_id.clone(),
             source_end_id: source_end_id.clone(),
-            messages: source_messages[source_start_index..=source_end_index].to_vec(),
+            messages: summary_messages,
             restoration: ContextRestoration::default(),
             prior_overlays,
         });
@@ -1684,6 +1803,7 @@ mod tests {
             QueuedInjection {
                 seq: 1,
                 prompt: "focus on file A".to_owned(),
+                attachments: Vec::new(),
             },
         ])));
         let agent = AgentLoop::new(
@@ -1742,10 +1862,12 @@ mod tests {
             QueuedInjection {
                 seq: 1,
                 prompt: "second thought A".to_owned(),
+                attachments: Vec::new(),
             },
             QueuedInjection {
                 seq: 2,
                 prompt: "second thought B".to_owned(),
+                attachments: Vec::new(),
             },
         ])));
         let agent = AgentLoop::new(
@@ -1785,6 +1907,258 @@ mod tests {
         Ok(())
     }
 
+    struct ImageMockProvider {
+        responses: Mutex<VecDeque<ModelResponse>>,
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+    }
+
+    impl NativePlugin for ImageMockProvider {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "provider.image",
+                permissions: &[],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::Provider(self)
+        }
+    }
+
+    impl Provider for ImageMockProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAiChat
+        }
+
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
+            self.requests
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .push(request.clone());
+            self.responses
+                .lock()
+                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, None))?
+                .pop_front()
+                .ok_or_else(|| ProviderError::new(ProviderErrorKind::InvalidResponse, None))
+        }
+
+        fn metadata(&self, _: &str) -> ModelMetadata {
+            let mut capabilities = std::collections::BTreeSet::new();
+            capabilities.insert(crate::ModelCapability::ImageInput);
+            ModelMetadata {
+                capabilities: Some(capabilities),
+                ..ModelMetadata::default()
+            }
+        }
+    }
+
+    fn png_attachment() -> crate::ImageAttachment {
+        crate::ImageAttachment::from_bytes(
+            "image/png",
+            Some("shot.png".to_string()),
+            b"\x89PNG\r\n\x1a\nrest".to_vec(),
+        )
+    }
+
+    fn image_fixture(
+        responses: Vec<ModelResponse>,
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+    ) -> Arc<PluginRegistry> {
+        let provider = ImageMockProvider {
+            responses: Mutex::new(VecDeque::from(responses)),
+            requests,
+        };
+        let mut registry = PluginRegistry::default();
+        registry.register(provider).expect("registry ok");
+        Arc::new(registry)
+    }
+
+    #[test]
+    fn respond_with_input_sends_images_and_allows_image_only_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = image_fixture(
+            vec![ModelResponse {
+                text: "ok".to_string(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            requests.clone(),
+        );
+        let agent = AgentLoop::new(
+            "provider.image",
+            "vision-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        );
+        let mut journal = MemoryJournal::default();
+        let attachment = png_attachment();
+        let answer = agent.respond_with_input(
+            crate::UserInput::new("", vec![attachment.clone()]),
+            &mut journal,
+        )?;
+        assert_eq!(answer, "ok");
+        let user = journal
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("user message");
+        assert_eq!(user.content, "");
+        assert_eq!(user.attachments, vec![attachment.clone()]);
+        let captured = requests.lock().map_err(|_| std::io::Error::other("lock"))?;
+        assert_eq!(captured.len(), 1);
+        let sent = captured[0]
+            .messages
+            .iter()
+            .find(|message| message.role == Role::User)
+            .expect("sent user");
+        assert_eq!(sent.attachments, vec![attachment]);
+        Ok(())
+    }
+
+    #[test]
+    fn respond_with_input_rejects_empty_and_invalid_before_journaling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = image_fixture(
+            vec![ModelResponse {
+                text: "ok".to_string(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            requests.clone(),
+        );
+        let agent = AgentLoop::new(
+            "provider.image",
+            "vision-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        );
+        let mut journal = MemoryJournal::default();
+        assert!(
+            agent
+                .respond_with_input(crate::UserInput::text("   "), &mut journal)
+                .is_err()
+        );
+        let invalid = crate::ImageAttachment::from_bytes("image/png", None, b"not image".to_vec());
+        assert!(
+            agent
+                .respond_with_input(crate::UserInput::new("x", vec![invalid]), &mut journal)
+                .is_err()
+        );
+        assert!(journal.messages.is_empty());
+        assert!(
+            requests
+                .lock()
+                .map_err(|_| std::io::Error::other("lock"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn respond_with_input_rejects_images_without_capability_before_journaling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (registry, _) = injection_agent_fixture(requests.clone());
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        );
+        let mut journal = MemoryJournal::default();
+        assert!(
+            agent
+                .respond_with_input(
+                    crate::UserInput::new("look", vec![png_attachment()]),
+                    &mut journal
+                )
+                .is_err()
+        );
+        assert!(journal.messages.is_empty());
+        assert!(
+            requests
+                .lock()
+                .map_err(|_| std::io::Error::other("lock"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_injections_merge_attachments_in_order_at_tool_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = image_fixture(
+            vec![
+                ModelResponse {
+                    text: String::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".to_string(),
+                        name: "probe_tool".to_string(),
+                        arguments: json!({"value": "seen"}),
+                        provider_metadata: None,
+                    }],
+                    usage: None,
+                },
+                ModelResponse {
+                    text: "done".to_string(),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                },
+            ],
+            requests.clone(),
+        );
+        let mut registry = registry;
+        Arc::get_mut(&mut registry)
+            .expect("unique registry")
+            .register(ProbeTool(Arc::new(AtomicUsize::new(0))))?;
+        let first = png_attachment();
+        let second = crate::ImageAttachment::from_bytes("image/gif", None, b"GIF89a".to_vec());
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            QueuedInjection {
+                seq: 1,
+                prompt: "first".to_string(),
+                attachments: vec![first.clone()],
+            },
+            QueuedInjection {
+                seq: 2,
+                prompt: "second".to_string(),
+                attachments: vec![second.clone()],
+            },
+        ])));
+        let agent = AgentLoop::new(
+            "provider.image",
+            "vision-model",
+            registry,
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_pending_injection(queue);
+        let mut journal = MemoryJournal::default();
+        let answer = agent.respond_with_input(
+            crate::UserInput::new("start", vec![first.clone()]),
+            &mut journal,
+        )?;
+        assert_eq!(answer, "done");
+        let injected = journal
+            .messages
+            .iter()
+            .find(|message| message.content.contains("[queued] first"))
+            .expect("injected record");
+        assert_eq!(injected.content, "[queued] first\n[queued] second");
+        assert_eq!(injected.attachments, vec![first, second]);
+        Ok(())
+    }
+
     #[test]
     fn interrupted_turn_leaves_queued_prompts_queued() -> Result<(), Box<dyn std::error::Error>> {
         let workspace = TempWorkspace::new()?;
@@ -1794,6 +2168,7 @@ mod tests {
             QueuedInjection {
                 seq: 1,
                 prompt: "too late".to_owned(),
+                attachments: Vec::new(),
             },
         ])));
         let flag = crate::agent::InterruptFlag::new();
@@ -1858,6 +2233,7 @@ mod tests {
             QueuedInjection {
                 seq: 1,
                 prompt: "mid-turn nudge".to_owned(),
+                attachments: Vec::new(),
             },
         ])));
         let agent = AgentLoop::new(
@@ -2186,12 +2562,14 @@ mod tests {
             content: "x".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Assistant,
             content: "y".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
 
         let answer = agent.respond("continue".to_owned(), &mut journal)?;
@@ -2212,6 +2590,105 @@ mod tests {
         assert_eq!(raw[0].content, "x".repeat(64));
         assert_eq!(raw[3].content, "answered after compression");
         assert_eq!(journal.load_context()?.overlays.len(), 1);
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct AttachmentRecordingExecutor {
+        seen_attachments: Arc<AtomicUsize>,
+    }
+
+    impl NativePlugin for AttachmentRecordingExecutor {
+        fn descriptor(&self) -> PluginDescriptor {
+            PluginDescriptor {
+                id: "summary.attachments",
+                permissions: &[],
+            }
+        }
+
+        fn capability(&self) -> PluginCapability<'_> {
+            PluginCapability::SummaryExecutor(self)
+        }
+    }
+
+    impl SummaryExecutor for AttachmentRecordingExecutor {
+        fn shared_handle(&self) -> Arc<dyn SummaryExecutor> {
+            Arc::new(self.clone())
+        }
+
+        fn summarize(&self, input: &SummaryInput) -> Result<String, SummaryError> {
+            let count: usize = input
+                .messages
+                .iter()
+                .map(|message| message.attachments.len())
+                .sum();
+            self.seen_attachments.fetch_add(count, Ordering::Relaxed);
+            Ok(format!("summarized {} messages", input.messages.len()))
+        }
+    }
+
+    #[test]
+    fn compression_omits_old_image_attachments_but_keeps_stored_records()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let workspace = TempWorkspace::new()?;
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let registry = registry_with(
+            vec![ModelResponse {
+                text: "answered after compression".to_owned(),
+                tool_calls: Vec::new(),
+                usage: None,
+            }],
+            tool_calls,
+            requests.clone(),
+        )?;
+        let mut registry =
+            Arc::try_unwrap(registry).map_err(|_| std::io::Error::other("registry shared"))?;
+        let seen_attachments = Arc::new(AtomicUsize::new(0));
+        registry.register(AttachmentRecordingExecutor {
+            seen_attachments: Arc::clone(&seen_attachments),
+        })?;
+        let agent = AgentLoop::new(
+            "provider.test",
+            "test-model",
+            Arc::new(registry),
+            &workspace.0,
+            Arc::new(AllowAll),
+        )
+        .with_context_token_limit(1)
+        .with_fold_gate_config(crate::compression::FoldGateConfig {
+            effective_window_ratio: 1.0,
+            min_fold_tokens: 1,
+            protect_recent_turns: 0,
+        });
+        let image = crate::ImageAttachment::from_bytes(
+            "image/png",
+            Some("keep.png".to_owned()),
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 7],
+        );
+        let mut journal = MemoryJournal::default();
+        journal.append_message(&Message {
+            role: Role::User,
+            content: "x".repeat(64),
+            attachments: vec![image.clone()],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+        journal.append_message(&Message {
+            role: Role::Assistant,
+            content: "y".repeat(64),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })?;
+
+        let answer = agent.respond("continue".to_owned(), &mut journal)?;
+
+        assert_eq!(answer, "answered after compression");
+        assert_eq!(seen_attachments.load(Ordering::Relaxed), 0);
+        let raw = journal.load_messages()?;
+        assert_eq!(raw[0].attachments, vec![image]);
+        assert_eq!(raw.len(), 4);
         Ok(())
     }
 
@@ -2260,6 +2737,7 @@ mod tests {
             content: "x".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Assistant,
@@ -2279,18 +2757,21 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Tool,
             content: "r1".repeat(32),
             tool_calls: Vec::new(),
             tool_call_id: Some("c1".to_owned()),
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::User,
             content: "y".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         // 原始记录含悬空 c2（无结果，模拟历史工具结果落账失败）：悬空在
         // 基线内，压缩透传该缺口，不得因此报错。
@@ -2371,24 +2852,28 @@ mod tests {
             content: "sys".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::User,
             content: "x".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Assistant,
             content: "y".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::User,
             content: "old question".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_summary_overlay(&super::SummaryOverlay::new(
             "message-1",
@@ -2531,12 +3016,14 @@ mod tests {
             content: "x".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Assistant,
             content: "y".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
 
         for round in 1..=4 {
@@ -2626,12 +3113,14 @@ mod tests {
             content: "x".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         journal.append_message(&Message {
             role: Role::Assistant,
             content: "y".repeat(64),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
 
         let answer = agent.respond("continue".to_owned(), &mut journal)?;
@@ -2700,12 +3189,14 @@ mod tests {
                     content: "first topic".to_owned(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 Message {
                     role: Role::Assistant,
                     content: "long forgotten answer".to_owned(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
             ],
             overlay: super::SummaryOverlay::new("message-0", "message-1", "summary of both")?,
@@ -4109,6 +4600,7 @@ mod tests {
                 content: "x".repeat(2_000),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             })?;
         }
 
@@ -4278,6 +4770,7 @@ mod tests {
             content: "anchor task".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         })?;
         for turn in 0..3 {
             journal.append_message(&Message {
@@ -4285,12 +4778,14 @@ mod tests {
                 content: "x".repeat(2_000),
                 tool_calls: vec![tool_call(&format!("t{turn}"), "read_file")],
                 tool_call_id: None,
+                attachments: Vec::new(),
             })?;
             journal.append_message(&Message {
                 role: Role::Tool,
                 content: "x".repeat(2_000),
                 tool_calls: Vec::new(),
                 tool_call_id: Some(format!("t{turn}")),
+                attachments: Vec::new(),
             })?;
         }
 
@@ -4351,6 +4846,7 @@ mod tests {
                 content: "x".repeat(64),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             })?;
         }
 

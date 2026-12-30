@@ -5,7 +5,9 @@
 //! 缓存兜底、凭据可否缺省）以配置表达，新增 provider 沿现有字段接入，
 //! 不再复制解析代码。
 
-use dilu_core::{ModelRequest, ModelResponse, ProviderError, Role, TokenUsage, ToolCall};
+use dilu_core::{
+    ModelRequest, ModelResponse, ProviderError, Role, TokenUsage, ToolCall, base64_encode_image,
+};
 use serde_json::{Value, json};
 
 use crate::http::ProviderHttpClient;
@@ -129,7 +131,28 @@ fn serialize_messages(request: &ModelRequest) -> Result<Vec<Value>, ProviderErro
                 Role::Assistant => "assistant",
                 Role::Tool => "tool",
             };
-            let mut value = json!({"role": role, "content": message.content});
+            let content = if message.role == Role::User && !message.attachments.is_empty() {
+                let mut blocks = Vec::new();
+                if !message.content.is_empty() {
+                    blocks.push(json!({"type": "text", "text": message.content}));
+                }
+                for attachment in &message.attachments {
+                    blocks.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!(
+                                "data:{};base64,{}",
+                                attachment.media_type,
+                                base64_encode_image(&attachment.data)
+                            ),
+                        },
+                    }));
+                }
+                Value::Array(blocks)
+            } else {
+                Value::String(message.content.clone())
+            };
+            let mut value = json!({"role": role, "content": content});
             if let Some(tool_call_id) = &message.tool_call_id {
                 value["tool_call_id"] = Value::String(tool_call_id.clone());
             }

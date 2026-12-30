@@ -40,6 +40,7 @@
       2026-12-29 tui-shortcuts-and-layout 归档：Ctrl+C 两段式退出、Esc/Ctrl+I 打断、
       Ctrl+D 空输入退出、待审批打断先拒绝、用量面板 Esc 关闭，两行底栏与界面重绘）
       （2026-12-29 tui-ux-refresh 归档：角色与状态语义样式、内容优先布局、紧凑终端优先保留审批区与输入）
+      （2026-12-30 slash-command-discovery 归档：命令提示与会话动作、MCP 单服务器管理、技能安装与单次调用；语言和状态栏密度由启动配置选择）
 - [x] 用量观测与费用估算：TUI 底栏与 `Ctrl+O` 明细、JSONL/trace/审计用量摘要、
       上下文窗口口径与请求平均速率、provider 回报或本地估算费用（2026-12-29：
       usage-observability 与 usage-cost-estimation 归档；token 只取 provider 回报，

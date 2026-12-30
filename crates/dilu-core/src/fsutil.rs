@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// 原子替换：临时文件独占创建（16 次重试）→ 写入 + fsync → rename 就位。
 /// 任何失败都清理临时文件且不动现有目标；`preserve_permissions` 为 true 时
 /// 目标已存在则继承其权限位（更新语义），新建文件回落 umask。
-pub(crate) fn atomic_replace(
+pub fn atomic_replace(
     target: &Path,
     content: &[u8],
     preserve_permissions: bool,

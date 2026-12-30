@@ -1,3 +1,4 @@
+use serde_json::Value;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
@@ -22,13 +23,13 @@ use dilu_core::tools::{
     WebSearchTool, WriteFileTool,
 };
 use dilu_core::user_question::{UserQuestionPolicy, UserQuestionWaitMode};
-use dilu_core::{Provider, ProviderError, ProviderId};
+use dilu_core::{ModelCapability, Provider, ProviderError, ProviderId};
 use dilu_mcp::{McpBridge, McpServerConfig};
 use dilu_providers::{
     AnthropicProvider, DeepSeekProvider, GeminiProvider, GeminiWebSearchProvider,
     OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiResponsesProvider,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
@@ -41,7 +42,7 @@ const QUESTION_DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub enum ConfigError {
     MissingProvider,
     UnknownProvider,
-    MissingCredential(&'static str),
+    MissingCredential(String),
     MissingModel,
     MissingCompatibleEndpoint,
     InvalidPermissionTier,
@@ -54,50 +55,62 @@ pub enum ConfigError {
     InvalidSummaryExecutor,
     InvalidCompressionGateConfig,
     InvalidGuardTierConfig,
+    UnsupportedBaseUrl,
+    InvalidConfig(&'static str),
+    InvalidModelOverrides,
+    ConfigFile(String),
 }
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingProvider => formatter.write_str("DILU_PROVIDER is required; choose a supported provider"),
-            Self::UnknownProvider => formatter.write_str("unsupported provider"),
+            Self::MissingProvider => formatter.write_str("provider vendor or protocol is required"),
+            Self::UnknownProvider => formatter.write_str("unsupported provider vendor or protocol"),
             Self::MissingCredential(variable) => {
                 write!(
                     formatter,
                     "required credential variable is missing: {variable}"
                 )
             }
-            Self::MissingModel => formatter.write_str("DILU_MODEL is required for this provider"),
+            Self::MissingModel => formatter.write_str("model is required for this provider"),
             Self::MissingCompatibleEndpoint => {
-                formatter.write_str("DILU_OPENAI_COMPATIBLE_BASE_URL is required")
+                formatter.write_str("base_url is required for the custom OpenAI-compatible provider")
             }
             Self::InvalidPermissionTier => formatter.write_str(
-                "DILU_PERMISSION_TIER must be read-only, workspace-write, or command-execution",
+                "permission_tier must be read-only, workspace-write, or command-execution",
             ),
             Self::InvalidContextTokenLimit => {
-                formatter.write_str("DILU_CONTEXT_TOKEN_LIMIT must be a positive integer")
+                formatter.write_str("context_token_limit must be a positive integer")
             }
             Self::InvalidMcpServers => formatter
-                .write_str("DILU_MCP_SERVERS must be a JSON array of {name, command, args?}"),
+                .write_str("mcp_servers must be a JSON array of {name, command, args?, enabled?, timeout_secs?}"),
             Self::InvalidApprovalMode => {
-                formatter.write_str("DILU_APPROVAL_MODE must be off, ai_review, or always_ask")
+                formatter.write_str("approval.mode must be off, ai_review, or always_ask")
             }
             Self::InvalidApprovalTimeout => formatter
-                .write_str("DILU_APPROVAL_TIMEOUT_SECS must be a positive integer up to 3600"),
+                .write_str("approval.timeout_secs must be a positive integer up to 3600"),
             Self::InvalidQuestionWaitMode => formatter.write_str(
-                "DILU_USER_QUESTION_WAIT_MODE must be wait_forever or recommended_after_timeout",
+                "user_question.wait_mode must be wait_forever or recommended_after_timeout",
             ),
             Self::InvalidQuestionTimeout => formatter
-                .write_str("DILU_USER_QUESTION_TIMEOUT_SECS must be a positive integer up to 3600"),
+                .write_str("user_question.timeout_secs must be a positive integer up to 3600"),
             Self::InvalidSummaryExecutor => {
-                formatter.write_str("DILU_SUMMARY_EXECUTOR must be provider or local")
+                formatter.write_str("summary_executor must be provider or local")
             }
             Self::InvalidCompressionGateConfig => formatter.write_str(
-                "DILU_COMPRESSION_* must be: ratio in (0, 1], min fold tokens and protect turns positive integers",
+                "compression settings must be: ratio in (0, 1], min_fold_tokens and protect_recent_turns positive integers",
             ),
             Self::InvalidGuardTierConfig => formatter.write_str(
-                "DILU_GUARD_*_RATIO must be: trigger and target ratios in (0, 1) with target < trigger",
+                "guard ratios must be in (0, 1) with target_ratio < trigger_ratio",
             ),
+            Self::UnsupportedBaseUrl => {
+                formatter.write_str("base_url is not supported for this provider protocol")
+            }
+            Self::InvalidConfig(message) => write!(formatter, "invalid config: {message}"),
+            Self::InvalidModelOverrides => formatter.write_str(
+                "models must map \"provider/model\" to {image_input?, context_window?}",
+            ),
+            Self::ConfigFile(message) => write!(formatter, "config file error: {message}"),
         }
     }
 }
@@ -147,6 +160,7 @@ impl From<PluginRegistryError> for RegistryBuildError {
     }
 }
 
+#[derive(Clone)]
 pub struct RuntimeConfig {
     provider_id: ProviderId,
     model: String,
@@ -158,17 +172,40 @@ pub struct RuntimeConfig {
     lsp_server: Option<String>,
     sandbox_enabled: bool,
     egress_allow: String,
-    api_key: Option<String>,
-    compatible_endpoint: Option<String>,
+    provider_target: ProviderTarget,
+    review_target: Option<ProviderTarget>,
     gemini_search_api_key: Option<String>,
     shell_environment: Vec<(OsString, OsString)>,
     mcp_servers: Vec<McpServerConfig>,
+    mcp_server_enabled: HashMap<String, bool>,
     approval_mode: ApprovalMode,
     approval_timeout_secs: u64,
     question_policy: UserQuestionPolicy,
     review_provider: Option<ProviderId>,
     review_model: Option<String>,
     summary_executor: SummaryExecutorChoice,
+    compat_claude: bool,
+    subagent_prompts_dir: Option<PathBuf>,
+    tui_language: Option<String>,
+    tui_status_mode: Option<String>,
+    model_overrides: Vec<(ProviderId, String, dilu_core::ModelMetadataOverride)>,
+    /// 显式或默认 JSON 配置路径；None 表示从环境构造或默认文件不存在。
+    config_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+struct ProviderTarget {
+    id: ProviderId,
+    api_key: Option<String>,
+    endpoint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedProvider {
+    id: ProviderId,
+    endpoint: Option<String>,
+    credential_env: String,
+    credential_optional: bool,
 }
 
 /// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
@@ -189,154 +226,118 @@ pub enum ApprovalMode {
 }
 
 impl RuntimeConfig {
-    pub fn from_env_map(variables: &HashMap<String, String>) -> Result<Self, ConfigError> {
-        Self::from_env_map_opt(variables, false)
-    }
-
-    /// `optional_credentials = true`：缺 provider key 不报错（置 None）。
-    /// 供 tool-docs 门禁用——provider 不产出工具定义，门禁不应要求凭据；
-    /// 真对话路径（false）保持缺 key 即错的契约（TUI 侧不变）。
-    pub fn from_env_map_opt(
-        variables: &HashMap<String, String>,
+    /// 从配置值与运行环境映射构造运行时配置。配置值来自 JSON 文件，
+    /// 环境映射只用于凭据和 shell 白名单；不再读取任何 `DILU_*` 环境变量。
+    pub fn from_config_values(
+        values: &HashMap<String, String>,
         optional_credentials: bool,
     ) -> Result<Self, ConfigError> {
-        let provider_name =
-            non_empty(variables, "DILU_PROVIDER").ok_or(ConfigError::MissingProvider)?;
-        let provider_id = ProviderSpec::by_name(provider_name)
-            .ok_or(ConfigError::UnknownProvider)?
-            .id;
-        let model = match non_empty(variables, "DILU_MODEL") {
+        let resolved = resolve_provider(values, "")?;
+        let api_key = match non_empty(values, &resolved.credential_env) {
+            Some(value) => Some(value.to_owned()),
+            None if optional_credentials || resolved.credential_optional => None,
+            None => return Err(ConfigError::MissingCredential(resolved.credential_env)),
+        };
+        let model = match non_empty(values, "model") {
             Some(model) => model.to_owned(),
-            None if provider_id == ProviderId::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
-            None if provider_id == ProviderId::DeepSeek => DEFAULT_DEEPSEEK_MODEL.to_owned(),
+            None if resolved.id == ProviderId::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
+            None if resolved.id == ProviderId::DeepSeek => DEFAULT_DEEPSEEK_MODEL.to_owned(),
             None => return Err(ConfigError::MissingModel),
         };
-        let permission_tier = match non_empty(variables, "DILU_PERMISSION_TIER") {
+        let permission_tier = match non_empty(values, "permission_tier") {
             None | Some("read-only") => PermissionTier::ReadOnly,
             Some("workspace-write") => PermissionTier::WorkspaceWrite,
             Some("command-execution") => PermissionTier::CommandExecution,
             Some(_) => return Err(ConfigError::InvalidPermissionTier),
         };
-        let session_file = variables
-            .get("DILU_SESSION_FILE")
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from);
-        let context_token_limit = match variables.get("DILU_CONTEXT_TOKEN_LIMIT") {
-            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u32>() {
+        let session_file = non_empty(values, "session_file").map(PathBuf::from);
+        let context_token_limit = match non_empty(values, "context_token_limit") {
+            Some(raw) => match raw.parse::<u32>() {
                 Ok(limit) if limit > 0 => Some(limit),
                 _ => return Err(ConfigError::InvalidContextTokenLimit),
             },
-            _ => None,
+            None => None,
         };
-        let context_tools_enabled =
-            !matches!(non_empty(variables, "DILU_CONTEXT_TOOLS"), Some("off"));
-        // code mode 默认开启；DILU_CODE_MODE=off 显式关闭（design D6）。
-        let code_mode_enabled = !matches!(non_empty(variables, "DILU_CODE_MODE"), Some("off"));
-        let credential = |name: &'static str| -> Result<Option<String>, ConfigError> {
-            match non_empty(variables, name) {
-                Some(value) => Ok(Some(value.to_owned())),
-                None if optional_credentials => Ok(None),
-                None => Err(ConfigError::MissingCredential(name)),
-            }
-        };
-        let (api_key, compatible_endpoint) = if provider_id == ProviderId::OpenAiCompatible {
-            // compatible 特例：endpoint 必填校验先于凭据读取（fail closed 顺序不变），
-            // key 允许缺省（部分兼容网关免鉴权）。
-            let endpoint = non_empty(variables, "DILU_OPENAI_COMPATIBLE_BASE_URL")
-                .ok_or(ConfigError::MissingCompatibleEndpoint)?;
-            (
-                non_empty(variables, "OPENAI_API_KEY").map(str::to_owned),
-                Some(endpoint.to_owned()),
-            )
-        } else {
-            let spec = ProviderSpec::by_id(provider_id).ok_or(ConfigError::UnknownProvider)?;
-            let env = spec.credential_env.ok_or(ConfigError::UnknownProvider)?;
-            (credential(env)?, None)
-        };
-        // LSP 语义缝（opt-in）：仅设 DILU_LSP_SERVER 才启用；缺省即关（spec 默认关）。
-        let lsp_server = non_empty(variables, "DILU_LSP_SERVER").map(str::to_owned);
-        // os-sandbox（opt-in）：仅 DILU_SANDBOX=on 才启用；缺省即关（spec 默认关，
-        // Windows 降级告警见 runtime 接线）。
-        let sandbox_enabled = matches!(
-            variables.get("DILU_SANDBOX").map(|v| v.trim()),
-            Some("on") | Some("1") | Some("true")
-        );
-        // egress-proxy：显式放行清单；不读 HTTP(S)_PROXY 等环境变量（spec）。
-        let egress_allow = variables
-            .get("DILU_EGRESS_ALLOW")
-            .map(|v| v.trim().to_owned())
+        let context_tools_enabled = parse_bool_opt(values, "context_tools", true)?;
+        let code_mode_enabled = parse_bool_opt(values, "code_mode", true)?;
+        let lsp_server = non_empty(values, "lsp_server").map(str::to_owned);
+        let sandbox_enabled = parse_bool_opt(values, "sandbox", false)?;
+        let egress_allow = non_empty(values, "egress_allow")
+            .map(str::to_owned)
             .unwrap_or_default();
-        let shell_environment = approved_shell_environment(variables);
-        let mcp_servers = match variables.get("DILU_MCP_SERVERS") {
-            Some(raw) if !raw.trim().is_empty() => parse_mcp_servers(raw)?,
-            _ => Vec::new(),
+        let shell_environment = approved_shell_environment(values);
+        let (mcp_servers, mcp_server_enabled) = match non_empty(values, "mcp_servers") {
+            Some(raw) => parse_mcp_servers(raw)?,
+            None => (Vec::new(), HashMap::new()),
         };
-        // 审批模式（approval-engine）：默认 off = 不拦截，行为与历史版本一致。
-        let approval_mode = match non_empty(variables, "DILU_APPROVAL_MODE") {
+        let approval_mode = match non_empty(values, "approval_mode") {
             None | Some("off") => ApprovalMode::Off,
             Some("ai_review") => ApprovalMode::AiReview,
             Some("always_ask") => ApprovalMode::AlwaysAsk,
             Some(_) => return Err(ConfigError::InvalidApprovalMode),
         };
-        // 摘要执行器（summary-executor-pluggable D3）：默认 provider。
-        let summary_executor = match non_empty(variables, "DILU_SUMMARY_EXECUTOR") {
+        let summary_executor = match non_empty(values, "summary_executor") {
             None | Some("provider") => SummaryExecutorChoice::Provider,
             Some("local") => SummaryExecutorChoice::Local,
             Some(_) => return Err(ConfigError::InvalidSummaryExecutor),
         };
-        // 经济闸门参数（auto-compression-economics D7）：缺省 0.6/50000/2；
-        // 任一非法拒绝启动（fail closed，不静默回落缺省）。
-        let compression_gate = parse_compression_gate(variables)?;
-        // 守护层参数（context-guard-tier D1）：缺省 0.9/0.8；非法拒绝启动。
-        let guard_tier = parse_guard_tier(variables)?;
+        let compression_gate = parse_compression_gate(values)?;
+        let guard_tier = parse_guard_tier(values)?;
         let context_policy = ContextPolicy::new(context_token_limit, compression_gate, guard_tier);
-        // 询问超时：默认 120 秒，上限 3600（design D2）。
-        let approval_timeout_secs = match variables.get("DILU_APPROVAL_TIMEOUT_SECS") {
-            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+        let approval_timeout_secs = match non_empty(values, "approval_timeout_secs") {
+            Some(raw) => match raw.parse::<u64>() {
                 Ok(secs) if (1..=3600).contains(&secs) => secs,
                 _ => return Err(ConfigError::InvalidApprovalTimeout),
             },
-            _ => APPROVAL_DEFAULT_TIMEOUT_SECS,
+            None => APPROVAL_DEFAULT_TIMEOUT_SECS,
         };
-        // 出现即校验（含空串/纯空白）：这两个变量属于交互提问的安全边界，
-        // 非法值必须启动失败，不静默回落默认等待策略（user-questions spec）。
-        let question_mode = match variables.get("DILU_USER_QUESTION_WAIT_MODE") {
-            None => UserQuestionWaitMode::WaitForever,
-            Some(raw) => match raw.trim() {
-                "wait_forever" => UserQuestionWaitMode::WaitForever,
-                "recommended_after_timeout" => UserQuestionWaitMode::RecommendedAfterTimeout,
-                _ => return Err(ConfigError::InvalidQuestionWaitMode),
-            },
+        let question_mode = match values.get("user_question_wait_mode").map(String::as_str) {
+            None | Some("wait_forever") => UserQuestionWaitMode::WaitForever,
+            Some("recommended_after_timeout") => UserQuestionWaitMode::RecommendedAfterTimeout,
+            Some(_) => return Err(ConfigError::InvalidQuestionWaitMode),
         };
-        let question_timeout_secs = match variables.get("DILU_USER_QUESTION_TIMEOUT_SECS") {
-            None => QUESTION_DEFAULT_TIMEOUT_SECS,
-            Some(raw) => match raw.trim().parse::<u64>() {
-                Ok(secs) if (1..=3600).contains(&secs) => secs,
-                _ => return Err(ConfigError::InvalidQuestionTimeout),
-            },
-        };
+        let question_timeout_secs =
+            match values.get("user_question_timeout_secs").map(String::as_str) {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(secs) if (1..=3600).contains(&secs) => secs,
+                    _ => return Err(ConfigError::InvalidQuestionTimeout),
+                },
+                None => QUESTION_DEFAULT_TIMEOUT_SECS,
+            };
         let question_policy = UserQuestionPolicy {
             mode: question_mode,
             timeout_secs: question_timeout_secs,
         };
-        // 裁判模型缝（design D4）：缺省跟随主 provider/model；
-        // 未配的 provider 名报错（fail closed，防静默回落主 provider）。
-        let review_provider = match non_empty(variables, "DILU_REVIEW_PROVIDER") {
-            None => None,
-            Some(name) => Some(
-                ProviderSpec::by_name(name)
-                    .ok_or(ConfigError::UnknownProvider)?
-                    .id,
-            ),
+        let review_model = non_empty(values, "review_model").map(str::to_owned);
+        let has_review_target = non_empty(values, "review_vendor").is_some()
+            || non_empty(values, "review_protocol").is_some()
+            || non_empty(values, "review_base_url").is_some();
+        let (review_provider, review_target) = if has_review_target {
+            let resolved_review = resolve_provider(values, "review_")?;
+            let review_key = non_empty(values, &resolved_review.credential_env).map(str::to_owned);
+            (
+                Some(resolved_review.id),
+                Some(ProviderTarget {
+                    id: resolved_review.id,
+                    api_key: review_key,
+                    endpoint: resolved_review.endpoint,
+                }),
+            )
+        } else {
+            (None, None)
         };
-        let review_model = non_empty(variables, "DILU_REVIEW_MODEL").map(str::to_owned);
-        let gemini_search_api_key = if provider_id == ProviderId::Gemini {
+        let gemini_search_api_key = if resolved.id == ProviderId::Gemini {
             None
         } else {
-            non_empty(variables, "GEMINI_API_KEY").map(str::to_owned)
+            non_empty(values, "GEMINI_API_KEY").map(str::to_owned)
         };
+        let compat_claude = parse_bool_opt(values, "compat_claude", false)?;
+        let subagent_prompts_dir = non_empty(values, "subagent_prompts_dir").map(PathBuf::from);
+        let tui_language = parse_tui_language(non_empty(values, "tui_language"))?;
+        let tui_status_mode = parse_tui_status_mode(non_empty(values, "tui_status_mode"))?;
+        let model_overrides = parse_model_overrides(non_empty(values, "models").unwrap_or(""))?;
         Ok(Self {
-            provider_id,
+            provider_id: resolved.id,
             model,
             permission_tier,
             session_file,
@@ -346,18 +347,69 @@ impl RuntimeConfig {
             lsp_server,
             sandbox_enabled,
             egress_allow,
-            api_key,
-            compatible_endpoint,
+            provider_target: ProviderTarget {
+                id: resolved.id,
+                api_key,
+                endpoint: resolved.endpoint,
+            },
+            review_target,
             gemini_search_api_key,
             shell_environment,
             mcp_servers,
+            mcp_server_enabled,
             approval_mode,
             approval_timeout_secs,
             question_policy,
             review_provider,
             review_model,
             summary_executor,
+            compat_claude,
+            subagent_prompts_dir,
+            tui_language,
+            tui_status_mode,
+            model_overrides,
+            config_path: None,
         })
+    }
+
+    pub fn load_from_path(
+        path: &Path,
+        environment: &HashMap<String, String>,
+        optional_credentials: bool,
+    ) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| ConfigError::ConfigFile(format!("{}: {error}", path.display())))?;
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|error| ConfigError::ConfigFile(format!("{}: {error}", path.display())))?;
+        let values = flatten_file_config(&json)?;
+        let merged = merge_environment_for_config(values, environment);
+        let mut config = Self::from_config_values(&merged, optional_credentials)?;
+        config.config_path = Some(path.to_path_buf());
+        Ok(config)
+    }
+
+    pub fn load_default(
+        environment: &HashMap<String, String>,
+        optional_credentials: bool,
+    ) -> Result<Self, ConfigError> {
+        let path = default_config_path(environment).ok_or_else(|| {
+            ConfigError::ConfigFile("cannot determine the user config directory".to_owned())
+        })?;
+        if !path.exists() {
+            let merged = merge_environment_for_config(HashMap::new(), environment);
+            let mut config = Self::from_config_values(&merged, optional_credentials)?;
+            config.config_path = Some(path);
+            return Ok(config);
+        }
+        Self::load_from_path(&path, environment, optional_credentials)
+    }
+
+    /// tool-docs 门禁使用的无凭据默认配置，不依赖用户配置文件或环境变量。
+    pub fn tool_docs() -> Result<Self, ConfigError> {
+        let mut values = HashMap::new();
+        values.insert("vendor".to_owned(), "gemini".to_owned());
+        values.insert("model".to_owned(), DEFAULT_GEMINI_MODEL.to_owned());
+        Self::from_config_values(&values, true)
     }
 
     pub fn provider_id(&self) -> ProviderId {
@@ -372,6 +424,33 @@ impl RuntimeConfig {
         &self.model
     }
 
+    pub fn compat_claude(&self) -> bool {
+        self.compat_claude
+    }
+
+    pub fn subagent_prompts_dir(&self) -> Option<&Path> {
+        self.subagent_prompts_dir.as_deref()
+    }
+
+    pub fn tui_language(&self) -> Option<&str> {
+        self.tui_language.as_deref()
+    }
+
+    pub fn tui_status_mode(&self) -> Option<&str> {
+        self.tui_status_mode.as_deref()
+    }
+
+    pub fn model_metadata_override(
+        &self,
+        provider_id: ProviderId,
+        model: &str,
+    ) -> Option<dilu_core::ModelMetadataOverride> {
+        self.model_overrides
+            .iter()
+            .find(|(id, name, _)| *id == provider_id && name == model)
+            .map(|(_, _, metadata_override)| metadata_override.clone())
+    }
+
     pub fn permission_tier(&self) -> PermissionTier {
         self.permission_tier
     }
@@ -380,7 +459,7 @@ impl RuntimeConfig {
         self.context_tools_enabled
     }
 
-    /// code mode 沙箱入口开关（缺省 on；DILU_CODE_MODE=off 关）。
+    /// code mode 沙箱入口开关（缺省 on；配置 `code_mode: false` 关）。
     pub fn code_mode_enabled(&self) -> bool {
         self.code_mode_enabled
     }
@@ -389,12 +468,16 @@ impl RuntimeConfig {
         &self.mcp_servers
     }
 
+    pub fn mcp_server_enabled(&self, name: &str) -> bool {
+        self.mcp_server_enabled.get(name).copied().unwrap_or(true)
+    }
+
     pub fn session_file(&self) -> Option<&Path> {
         self.session_file.as_deref()
     }
 
     /// 覆盖会话文件路径（headless-runner 4.2）：`--session-file` 优先于
-    /// DILU_SESSION_FILE，由 CLI 在 from_env_map 之后调用；None 恢复默认规则。
+    /// 配置文件里的 `session_file`，由 CLI 在加载配置后调用；None 恢复默认规则。
     pub fn with_session_file(mut self, path: Option<PathBuf>) -> Self {
         self.session_file = path;
         self
@@ -413,7 +496,7 @@ impl RuntimeConfig {
         self.lsp_server.as_deref()
     }
 
-    /// os-sandbox 开关（opt-in，DILU_SANDBOX=on）：缺省关。
+    /// os-sandbox 开关（opt-in，配置 `sandbox: true`）：缺省关。
     pub fn sandbox_enabled(&self) -> bool {
         self.sandbox_enabled
     }
@@ -424,33 +507,35 @@ impl RuntimeConfig {
     }
 
     pub fn build_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
-        self.build_provider_for(self.provider_id)
+        build_provider_instance(&self.provider_target)
     }
 
-    /// 按 provider 构建实例（主对话与裁判共用；review provider 复用同名
-    /// 环境变量凭据——与主 provider 同源，design D4）。
-    fn build_provider_for(
-        &self,
-        provider_id: ProviderId,
-    ) -> Result<Arc<dyn Provider>, ProviderError> {
-        // 注册表穷尽性由 tests::provider_registry_covers_all_ids 断言保证；
-        // find 落空仅发生在测试失约时，fail closed 而非静默。
-        let spec = ProviderSpec::by_id(provider_id).ok_or_else(|| {
-            ProviderError::new(dilu_core::ProviderErrorKind::UnsupportedCapability, None)
-        })?;
-        (spec.build)(self)
+    fn build_review_provider(&self) -> Result<Arc<dyn Provider>, ProviderError> {
+        match &self.review_target {
+            Some(target) => build_provider_instance(target),
+            None => self.build_provider(),
+        }
     }
 
     /// MCP 是增强面：连接失败不报错，降级为逐服务器警告（mcp-client D6）。
     pub fn connect_mcp_servers(&self) -> McpConnectOutcome {
+        self.connect_mcp_servers_with_connections().outcome
+    }
+
+    pub(crate) fn connect_mcp_servers_with_connections(&self) -> McpRuntimeConnectionSet {
         let mut tools = Vec::new();
         let mut servers = Vec::new();
+        let mut connections = Vec::new();
         let mut failures = Vec::new();
         for config in &self.mcp_servers {
-            match McpBridge::for_server(config) {
-                Ok(bridges) => {
+            if !self.mcp_server_enabled(&config.name) {
+                continue;
+            }
+            match dilu_mcp::McpServerConnection::connect(config) {
+                Ok(connection) => {
                     servers.push(config.name.clone());
-                    tools.extend(bridges);
+                    tools.extend(connection.bridges().iter().cloned());
+                    connections.push(connection);
                 }
                 Err(error) => failures.push(McpConnectFailure {
                     server: config.name.clone(),
@@ -458,11 +543,132 @@ impl RuntimeConfig {
                 }),
             }
         }
-        McpConnectOutcome {
-            tools,
-            servers,
-            failures,
+        McpRuntimeConnectionSet {
+            outcome: McpConnectOutcome {
+                tools,
+                servers,
+                failures,
+            },
+            connections,
         }
+    }
+
+    pub fn install_mcp_server(&mut self, server: McpServerConfig) -> Result<(), ConfigError> {
+        let staged = self.staged_with_mcp_server(server)?;
+        self.replace_mcp_servers(&staged)
+    }
+
+    pub fn staged_with_mcp_server_json(
+        &self,
+        name: &str,
+        definition: &str,
+    ) -> Result<Self, ConfigError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Definition {
+            command: String,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default = "default_mcp_timeout_secs")]
+            timeout_secs: u64,
+        }
+        let definition: Definition =
+            serde_json::from_str(definition).map_err(|_| ConfigError::InvalidMcpServers)?;
+        self.staged_with_mcp_server(
+            McpServerConfig::new(name, definition.command, definition.args)
+                .with_timeout_secs(definition.timeout_secs),
+        )
+    }
+
+    fn staged_with_mcp_server(&self, server: McpServerConfig) -> Result<Self, ConfigError> {
+        if server.name.trim().is_empty()
+            || server.name.contains('.')
+            || server.command.trim().is_empty()
+            || self.mcp_servers.iter().any(|item| item.name == server.name)
+        {
+            return Err(ConfigError::InvalidMcpServers);
+        }
+        let mut staged = self.clone();
+        staged.mcp_server_enabled.insert(server.name.clone(), false);
+        staged.mcp_servers.push(server);
+        Ok(staged)
+    }
+
+    pub fn staged_with_mcp_server_enabled(
+        &self,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Self, ConfigError> {
+        let mut staged = self.clone();
+        let server_exists = staged.mcp_servers.iter().any(|server| server.name == name);
+        if !server_exists {
+            return Err(ConfigError::InvalidMcpServers);
+        }
+        staged.mcp_server_enabled.insert(name.to_owned(), enabled);
+        Ok(staged)
+    }
+
+    pub fn persist_mcp_servers_from(&mut self, staged: &RuntimeConfig) -> Result<(), ConfigError> {
+        self.replace_mcp_servers(staged)
+    }
+
+    pub fn set_mcp_server_enabled(&mut self, name: &str, enabled: bool) -> Result<(), ConfigError> {
+        let staged = self.staged_with_mcp_server_enabled(name, enabled)?;
+        self.persist_mcp_servers_from(&staged)
+    }
+
+    fn replace_mcp_servers(&mut self, staged: &RuntimeConfig) -> Result<(), ConfigError> {
+        let path = self.config_path.as_ref().ok_or_else(|| {
+            ConfigError::ConfigFile("no persistent config path is available".to_owned())
+        })?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| ConfigError::ConfigFile(error.to_string()))?;
+        }
+        let metadata = std::fs::symlink_metadata(path);
+        if let Ok(metadata) = &metadata
+            && (metadata.file_type().is_symlink() || !metadata.is_file())
+        {
+            return Err(ConfigError::ConfigFile(
+                "MCP config target must be a regular file".to_owned(),
+            ));
+        }
+        let entries = staged
+            .mcp_servers
+            .iter()
+            .map(|server| {
+                serde_json::json!({
+                    "name": server.name,
+                    "command": server.command,
+                    "args": server.args,
+                    "timeout_secs": server.timeout_secs,
+                    "enabled": staged.mcp_server_enabled(&server.name),
+                })
+            })
+            .collect::<Vec<_>>();
+        let content = match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                let value: Value = serde_json::from_str(&raw)
+                    .map_err(|error| ConfigError::ConfigFile(error.to_string()))?;
+                if !value.is_object() {
+                    return Err(ConfigError::ConfigFile(
+                        "config root must be a JSON object".to_owned(),
+                    ));
+                }
+                replace_top_level_json_field(&raw, "mcp_servers", &Value::Array(entries))?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::to_string_pretty(&serde_json::json!({"mcp_servers": entries}))
+                    .map_err(|error| ConfigError::ConfigFile(error.to_string()))?
+            }
+            Err(error) => return Err(ConfigError::ConfigFile(error.to_string())),
+        };
+        dilu_core::fsutil::atomic_replace(path, content.as_bytes(), true, ".dilu-mcp")
+            .map_err(|error| ConfigError::ConfigFile(error.to_string()))?;
+        self.mcp_servers.clone_from(&staged.mcp_servers);
+        self.mcp_server_enabled
+            .clone_from(&staged.mcp_server_enabled);
+        Ok(())
     }
 
     /// 在 `build_registry` 结果上叠加 MCP 桥，并保留 provider 降级警告。
@@ -611,7 +817,10 @@ impl RuntimeConfig {
         registry.register(WebSearchTool::new(search_provider))?;
 
         // 委托工具：runner 的注册表在构建完成后由调用方 attach（design D5）。
-        let runner = Arc::new(SubagentRunner::new(workspace.to_path_buf()));
+        let runner = Arc::new(
+            SubagentRunner::new(workspace.to_path_buf())
+                .with_prompt_dir(self.subagent_prompts_dir.clone()),
+        );
         registry.register(DelegateTool::new(
             runner,
             self.provider_plugin_id(),
@@ -623,6 +832,23 @@ impl RuntimeConfig {
     /// 摘要执行器选择访问器（评审 P2-3，与 approval_mode 同型）。
     pub fn summary_executor(&self) -> SummaryExecutorChoice {
         self.summary_executor
+    }
+
+    /// 当前模型是否明确声明支持图片输入；能力只来自模型目录元数据。
+    pub fn image_input_supported(&self) -> bool {
+        self.build_provider()
+            .map(|provider| {
+                let mut metadata = provider.metadata(&self.model);
+                if let Some(metadata_override) =
+                    self.model_metadata_override(self.provider_id, &self.model)
+                {
+                    metadata_override.apply_to(&mut metadata);
+                }
+                metadata
+                    .capabilities
+                    .is_some_and(|capabilities| capabilities.contains(&ModelCapability::ImageInput))
+            })
+            .unwrap_or(false)
     }
 
     /// 经济闸门参数（auto-compression-economics D7）。
@@ -680,7 +906,7 @@ impl RuntimeConfig {
                     .review_model
                     .clone()
                     .unwrap_or_else(|| self.model.clone());
-                match self.build_provider_for(provider_id) {
+                match self.build_review_provider() {
                     Ok(provider) => Box::new(ReviewingInterceptor::new(Box::new(AiReviewer::new(
                         ProviderReviewTransport { provider, model },
                     )))),
@@ -719,14 +945,10 @@ impl RuntimeConfig {
 
     fn gemini_search_api_key(&self) -> Option<&str> {
         if self.provider_id == ProviderId::Gemini {
-            self.api_key.as_deref()
+            self.provider_target.api_key.as_deref()
         } else {
             self.gemini_search_api_key.as_deref()
         }
-    }
-
-    fn api_key(&self) -> Option<&str> {
-        self.api_key.as_deref()
     }
 }
 
@@ -776,6 +998,7 @@ impl ReviewTransport for ProviderReviewTransport {
                 content: prompt.to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             None,
         )
@@ -783,27 +1006,279 @@ impl ReviewTransport for ProviderReviewTransport {
     }
 }
 
-/// `DILU_MCP_SERVERS` 条目：JSON 对象 name/command/args（args 可省略）。
-#[derive(Debug, Deserialize)]
+/// 只替换 JSON 对象的一层字段值，保留其他字节与原有缩进/空白。
+fn replace_top_level_json_field(
+    content: &str,
+    field: &str,
+    value: &Value,
+) -> Result<String, ConfigError> {
+    let bytes = content.as_bytes();
+    let open = skip_json_whitespace(bytes, 0);
+    if bytes.get(open) != Some(&b'{') {
+        return Err(json_update_error());
+    }
+
+    let mut cursor = skip_json_whitespace(bytes, open + 1);
+    let mut first_key_start = None;
+    let mut target_range = None;
+    let close = if bytes.get(cursor) == Some(&b'}') {
+        cursor
+    } else {
+        loop {
+            let key_start = cursor;
+            let key_end = scan_json_string(bytes, key_start).ok_or_else(json_update_error)?;
+            if first_key_start.is_none() {
+                first_key_start = Some(key_start);
+            }
+            let key: String = serde_json::from_slice(&bytes[key_start..key_end])
+                .map_err(|_| json_update_error())?;
+            cursor = skip_json_whitespace(bytes, key_end);
+            if bytes.get(cursor) != Some(&b':') {
+                return Err(json_update_error());
+            }
+            let value_start = skip_json_whitespace(bytes, cursor + 1);
+            let value_end = scan_json_value(bytes, value_start).ok_or_else(json_update_error)?;
+            if key == field
+                && target_range
+                    .replace((key_start, value_start, value_end))
+                    .is_some()
+            {
+                return Err(ConfigError::ConfigFile(format!(
+                    "config contains duplicate top-level {field} fields"
+                )));
+            }
+            cursor = skip_json_whitespace(bytes, value_end);
+            match bytes.get(cursor) {
+                Some(b',') => cursor = skip_json_whitespace(bytes, cursor + 1),
+                Some(b'}') => break cursor,
+                _ => return Err(json_update_error()),
+            }
+        }
+    };
+
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if let Some((key_start, value_start, value_end)) = target_range {
+        let indent = json_member_indent(content, key_start);
+        let pretty = indent.is_some() || bytes[value_start..value_end].contains(&b'\n');
+        let serialized = format_json_value(value, pretty, indent.unwrap_or_default(), newline)?;
+        let mut updated = String::with_capacity(content.len() + serialized.len());
+        updated.push_str(&content[..value_start]);
+        updated.push_str(&serialized);
+        updated.push_str(&content[value_end..]);
+        return Ok(updated);
+    }
+
+    let first_indent = first_key_start
+        .and_then(|index| json_member_indent(content, index))
+        .map(str::to_owned);
+    let closing_indent = json_member_indent(content, close).map(str::to_owned);
+    let pretty = first_indent.is_some() || closing_indent.is_some();
+    let indent = first_indent.clone().or_else(|| {
+        closing_indent
+            .as_ref()
+            .map(|indent| format!("{indent}{}", infer_indent_step(content)))
+    });
+    let indent = indent.as_deref().unwrap_or_default();
+    let serialized = format_json_value(value, pretty, indent, newline)?;
+    let property = format!("\"{field}\": {serialized}");
+
+    let mut updated = String::with_capacity(content.len() + property.len() + indent.len() + 8);
+    if first_key_start.is_none() && pretty {
+        updated.push_str(&content[..open + 1]);
+        updated.push_str(newline);
+        updated.push_str(indent);
+        updated.push_str(&property);
+        updated.push_str(newline);
+        updated.push_str(closing_indent.as_deref().unwrap_or_default());
+        updated.push_str(&content[close..]);
+        return Ok(updated);
+    }
+
+    let insertion = trim_json_whitespace_before(bytes, close);
+    updated.push_str(&content[..insertion]);
+    if first_key_start.is_some() {
+        if pretty {
+            updated.push(',');
+            updated.push_str(newline);
+            updated.push_str(indent);
+        } else {
+            updated.push_str(", ");
+        }
+    }
+    updated.push_str(&property);
+    updated.push_str(&content[insertion..]);
+    Ok(updated)
+}
+
+fn json_update_error() -> ConfigError {
+    ConfigError::ConfigFile("could not safely update the MCP config field".to_owned())
+}
+
+fn skip_json_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while matches!(bytes.get(index), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        index += 1;
+    }
+    index
+}
+
+fn trim_json_whitespace_before(bytes: &[u8], mut index: usize) -> usize {
+    while index > 0 && matches!(bytes[index - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        index -= 1;
+    }
+    index
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    while let Some(byte) = bytes.get(index) {
+        match byte {
+            b'\\' => index = index.checked_add(2)?,
+            b'"' => return Some(index + 1),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start)? {
+        b'"' => scan_json_string(bytes, start),
+        opening @ (b'{' | b'[') => {
+            let mut closers = vec![if *opening == b'{' { b'}' } else { b']' }];
+            let mut index = start + 1;
+            let mut in_string = false;
+            let mut escaped = false;
+            while let Some(byte) = bytes.get(index) {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else {
+                        match byte {
+                            b'\\' => escaped = true,
+                            b'"' => in_string = false,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    match byte {
+                        b'"' => in_string = true,
+                        b'{' => closers.push(b'}'),
+                        b'[' => closers.push(b']'),
+                        b'}' | b']' if closers.pop() == Some(*byte) => {
+                            if closers.is_empty() {
+                                return Some(index + 1);
+                            }
+                        }
+                        b'}' | b']' => return None,
+                        _ => {}
+                    }
+                }
+                index += 1;
+            }
+            None
+        }
+        _ => {
+            let mut index = start;
+            while let Some(byte) = bytes.get(index) {
+                if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                    break;
+                }
+                index += 1;
+            }
+            (index > start).then_some(index)
+        }
+    }
+}
+
+fn json_member_indent(content: &str, member_start: usize) -> Option<&str> {
+    let line_start = content[..member_start]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    let indent = &content[line_start..member_start];
+    (!indent.is_empty() || line_start > 0)
+        .then_some(indent)
+        .filter(|indent| indent.bytes().all(|byte| matches!(byte, b' ' | b'\t')))
+}
+
+fn infer_indent_step(content: &str) -> &'static str {
+    if content.contains('\t') { "\t" } else { "  " }
+}
+
+fn format_json_value(
+    value: &Value,
+    pretty: bool,
+    indent: &str,
+    newline: &str,
+) -> Result<String, ConfigError> {
+    let serialized = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+    .map_err(|error| ConfigError::ConfigFile(error.to_string()))?;
+    if !pretty || !serialized.contains('\n') {
+        return Ok(serialized);
+    }
+    let mut lines = serialized.split('\n');
+    let mut formatted = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        formatted.push_str(newline);
+        formatted.push_str(indent);
+        formatted.push_str(line);
+    }
+    Ok(formatted)
+}
+
+/// 配置 `mcp_servers` 条目：JSON 对象 name/command/args（args 可省略）。
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct McpServerEntry {
     name: String,
     command: String,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default = "default_mcp_enabled")]
+    enabled: bool,
+    #[serde(default = "default_mcp_timeout_secs")]
+    timeout_secs: u64,
 }
 
-fn parse_mcp_servers(raw: &str) -> Result<Vec<McpServerConfig>, ConfigError> {
+fn default_mcp_enabled() -> bool {
+    true
+}
+
+fn default_mcp_timeout_secs() -> u64 {
+    30
+}
+
+fn parse_mcp_servers(
+    raw: &str,
+) -> Result<(Vec<McpServerConfig>, HashMap<String, bool>), ConfigError> {
     let entries: Vec<McpServerEntry> =
         serde_json::from_str(raw).map_err(|_| ConfigError::InvalidMcpServers)?;
     let mut servers = Vec::with_capacity(entries.len());
+    let mut enabled = HashMap::with_capacity(entries.len());
     for entry in entries {
         // 名字含 '.' 会破坏 mcp.<server>.<tool> 两段解析，配置期直接拒。
         if entry.name.is_empty() || entry.name.contains('.') {
             return Err(ConfigError::InvalidMcpServers);
         }
-        servers.push(McpServerConfig::new(entry.name, entry.command, entry.args));
+        if enabled.insert(entry.name.clone(), entry.enabled).is_some() {
+            return Err(ConfigError::InvalidMcpServers);
+        }
+        servers.push(
+            McpServerConfig::new(entry.name, entry.command, entry.args)
+                .with_timeout_secs(entry.timeout_secs),
+        );
     }
-    Ok(servers)
+    Ok((servers, enabled))
 }
 
 /// `connect_mcp_servers` 结果：成功注册的桥 + 逐服务器失败（警告用）。
@@ -815,19 +1290,20 @@ pub struct McpConnectOutcome {
     pub failures: Vec<McpConnectFailure>,
 }
 
-/// Provider 静态注册表项（B4 单源）：新增 provider 只改这一行表。
-/// 五元组 = 配置名 / ID / 凭据环境变量 / 插件注册名 / 构造函数，与
-/// 改造前五处 match 逐项等价（穷尽断言见 tests::provider_registry_covers_all_ids）。
+pub(crate) struct McpRuntimeConnectionSet {
+    pub outcome: McpConnectOutcome,
+    pub connections: Vec<dilu_mcp::McpServerConnection>,
+}
+
+/// Provider 协议适配器静态注册表项（B4 单源）：新增协议只改这一行表。
 struct ProviderSpec {
-    /// `DILU_PROVIDER` / `DILU_REVIEW_PROVIDER` 的配置名。
+    /// 协议适配器配置名（兼容旧 `protocol` 值）。
     name: &'static str,
     id: ProviderId,
-    /// 凭据环境变量；compatible 特例不适用（key 可缺省，见 from_env_map_opt）。
+    /// 默认凭据环境变量；compatible 允许缺省。
     credential_env: Option<&'static str>,
     /// 插件注册名（provider_plugin_id）。
     plugin_id: &'static str,
-    /// 构造函数：读 config 的凭据/endpoint 字段组装实例。
-    build: fn(&RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError>,
 }
 
 impl ProviderSpec {
@@ -845,7 +1321,6 @@ const ANTHROPIC_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::Anthropic,
     credential_env: Some("ANTHROPIC_API_KEY"),
     plugin_id: "provider.anthropic",
-    build: build_anthropic,
 };
 
 const OPENAI_CHAT_SPEC: ProviderSpec = ProviderSpec {
@@ -853,7 +1328,6 @@ const OPENAI_CHAT_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::OpenAiChat,
     credential_env: Some("OPENAI_API_KEY"),
     plugin_id: "provider.openai_chat",
-    build: build_openai_chat,
 };
 
 const OPENAI_RESPONSES_SPEC: ProviderSpec = ProviderSpec {
@@ -861,7 +1335,6 @@ const OPENAI_RESPONSES_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::OpenAiResponses,
     credential_env: Some("OPENAI_API_KEY"),
     plugin_id: "provider.openai_responses",
-    build: build_openai_responses,
 };
 
 const GEMINI_SPEC: ProviderSpec = ProviderSpec {
@@ -869,7 +1342,6 @@ const GEMINI_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::Gemini,
     credential_env: Some("GEMINI_API_KEY"),
     plugin_id: "provider.gemini",
-    build: build_gemini,
 };
 
 const OPENAI_COMPATIBLE_SPEC: ProviderSpec = ProviderSpec {
@@ -877,7 +1349,6 @@ const OPENAI_COMPATIBLE_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::OpenAiCompatible,
     credential_env: Some("OPENAI_API_KEY"),
     plugin_id: "provider.openai_compatible",
-    build: build_openai_compatible,
 };
 
 const DEEPSEEK_SPEC: ProviderSpec = ProviderSpec {
@@ -885,7 +1356,6 @@ const DEEPSEEK_SPEC: ProviderSpec = ProviderSpec {
     id: ProviderId::DeepSeek,
     credential_env: Some("DEEPSEEK_API_KEY"),
     plugin_id: "provider.deepseek",
-    build: build_deepseek,
 };
 
 /// 表序即历史 match 序（unknown 名错误面与遍历顺序无关，保持可读对齐）。
@@ -898,41 +1368,456 @@ const PROVIDERS: &[ProviderSpec] = &[
     DEEPSEEK_SPEC,
 ];
 
-fn build_anthropic(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(AnthropicProvider::new(required_key(
-        config.api_key(),
-    )?)?))
+fn resolve_provider(
+    values: &HashMap<String, String>,
+    prefix: &str,
+) -> Result<ResolvedProvider, ConfigError> {
+    let vendor_key = format!("{prefix}vendor");
+    let protocol_key = format!("{prefix}protocol");
+    let base_url_key = format!("{prefix}base_url");
+    let credential_key = format!("{prefix}credential_env");
+    let vendor = non_empty(values, &vendor_key).map(|value| value.to_ascii_lowercase());
+    let protocol = non_empty(values, &protocol_key).map(|value| value.to_ascii_lowercase());
+    let base_url = non_empty(values, &base_url_key).map(str::to_owned);
+    if vendor.is_none() && protocol.is_none() {
+        return Err(ConfigError::MissingProvider);
+    }
+    let id = match (vendor.as_deref(), protocol.as_deref()) {
+        (
+            Some("anthropic"),
+            None | Some("anthropic" | "anthropic-messages" | "anthropic_messages"),
+        ) => ProviderId::Anthropic,
+        (Some("openai"), None | Some("openai-chat" | "openai_chat")) => ProviderId::OpenAiChat,
+        (Some("openai"), Some("openai-responses" | "openai_responses")) => {
+            ProviderId::OpenAiResponses
+        }
+        (Some("gemini" | "google"), None | Some("gemini")) => ProviderId::Gemini,
+        (Some("deepseek"), None | Some("openai-chat" | "openai_chat" | "deepseek")) => {
+            ProviderId::DeepSeek
+        }
+        (
+            Some("custom" | "openai-compatible" | "openai_compatible"),
+            None | Some("openai-chat" | "openai_chat" | "openai-compatible" | "openai_compatible"),
+        ) => ProviderId::OpenAiCompatible,
+        (Some(_), _) => return Err(ConfigError::UnknownProvider),
+        (None, Some("anthropic" | "anthropic-messages" | "anthropic_messages")) => {
+            ProviderId::Anthropic
+        }
+        (None, Some("openai-chat" | "openai_chat")) => ProviderId::OpenAiChat,
+        (None, Some("openai-responses" | "openai_responses")) => ProviderId::OpenAiResponses,
+        (None, Some("gemini")) => ProviderId::Gemini,
+        (None, Some("deepseek")) => ProviderId::DeepSeek,
+        (None, Some("openai-compatible" | "openai_compatible")) => ProviderId::OpenAiCompatible,
+        (None, Some(_)) => return Err(ConfigError::UnknownProvider),
+        (None, None) => return Err(ConfigError::MissingProvider),
+    };
+    let endpoint = match id {
+        ProviderId::OpenAiChat | ProviderId::DeepSeek => base_url.as_deref().map(|base| {
+            let trimmed = base.trim_end_matches('/');
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed}/chat/completions")
+            }
+        }),
+        ProviderId::Gemini
+        | ProviderId::OpenAiCompatible
+        | ProviderId::Anthropic
+        | ProviderId::OpenAiResponses => base_url,
+    };
+    if id == ProviderId::OpenAiCompatible && endpoint.is_none() {
+        return Err(ConfigError::MissingCompatibleEndpoint);
+    }
+    let spec = ProviderSpec::by_id(id).ok_or(ConfigError::UnknownProvider)?;
+    let credential_env = non_empty(values, &credential_key)
+        .map(str::to_owned)
+        .or_else(|| spec.credential_env.map(str::to_owned))
+        .unwrap_or_else(|| "OPENAI_API_KEY".to_owned());
+    Ok(ResolvedProvider {
+        id,
+        endpoint,
+        credential_env,
+        credential_optional: id == ProviderId::OpenAiCompatible,
+    })
 }
 
-fn build_openai_chat(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(OpenAiChatProvider::new(required_key(
-        config.api_key(),
-    )?)?))
+fn build_provider_instance(target: &ProviderTarget) -> Result<Arc<dyn Provider>, ProviderError> {
+    match target.id {
+        ProviderId::Anthropic => {
+            let key = required_key(target.api_key.as_deref())?;
+            match target.endpoint.as_deref() {
+                Some(endpoint) => Ok(Arc::new(AnthropicProvider::with_endpoint(endpoint, key)?)),
+                None => Ok(Arc::new(AnthropicProvider::new(key)?)),
+            }
+        }
+        ProviderId::OpenAiChat => {
+            let key = required_key(target.api_key.as_deref())?;
+            match target.endpoint.as_deref() {
+                Some(endpoint) => Ok(Arc::new(OpenAiChatProvider::with_endpoint(endpoint, key)?)),
+                None => Ok(Arc::new(OpenAiChatProvider::new(key)?)),
+            }
+        }
+        ProviderId::OpenAiResponses => {
+            let key = required_key(target.api_key.as_deref())?;
+            match target.endpoint.as_deref() {
+                Some(endpoint) => Ok(Arc::new(OpenAiResponsesProvider::with_endpoint(
+                    endpoint, key,
+                )?)),
+                None => Ok(Arc::new(OpenAiResponsesProvider::new(key)?)),
+            }
+        }
+        ProviderId::Gemini => {
+            let key = required_key(target.api_key.as_deref())?;
+            match target.endpoint.as_deref() {
+                Some(base_url) => Ok(Arc::new(GeminiProvider::with_base_url(base_url, key)?)),
+                None => Ok(Arc::new(GeminiProvider::new(key)?)),
+            }
+        }
+        ProviderId::OpenAiCompatible => Ok(Arc::new(OpenAiCompatibleProvider::new(
+            target.endpoint.as_deref().unwrap_or_default(),
+            target.api_key.as_deref(),
+        )?)),
+        ProviderId::DeepSeek => {
+            let key = required_key(target.api_key.as_deref())?;
+            match target.endpoint.as_deref() {
+                Some(endpoint) => Ok(Arc::new(DeepSeekProvider::with_endpoint(endpoint, key)?)),
+                None => Ok(Arc::new(DeepSeekProvider::new(key)?)),
+            }
+        }
+    }
 }
 
-fn build_openai_responses(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(OpenAiResponsesProvider::new(required_key(
-        config.api_key(),
-    )?)?))
+fn parse_bool_opt(
+    values: &HashMap<String, String>,
+    key: &str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    match non_empty(values, key)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => Ok(default),
+        Some("true" | "on" | "1") => Ok(true),
+        Some("false" | "off" | "0") => Ok(false),
+        Some(_) => Err(ConfigError::InvalidConfig(match key {
+            "context_tools" => "context_tools must be a boolean",
+            "code_mode" => "code_mode must be a boolean",
+            "sandbox" => "sandbox must be a boolean",
+            "compat_claude" => "compat_claude must be a boolean",
+            _ => "invalid boolean setting",
+        })),
+    }
 }
 
-fn build_gemini(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(GeminiProvider::new(required_key(
-        config.api_key(),
-    )?)?))
+fn parse_tui_language(raw: Option<&str>) -> Result<Option<String>, ConfigError> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") => Ok(None),
+        Some("zh" | "en") => Ok(raw.map(|value| value.to_ascii_lowercase())),
+        Some(_) => Err(ConfigError::InvalidConfig(
+            "tui.language must be auto, zh, or en",
+        )),
+    }
 }
 
-fn build_openai_compatible(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(OpenAiCompatibleProvider::new(
-        config.compatible_endpoint.as_deref().unwrap_or_default(),
-        config.api_key.as_deref(),
-    )?))
+fn parse_tui_status_mode(raw: Option<&str>) -> Result<Option<String>, ConfigError> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None => Ok(None),
+        Some(value @ ("full" | "compact" | "minimal")) => Ok(Some(value.to_owned())),
+        Some(_) => Err(ConfigError::InvalidConfig(
+            "tui.status_mode must be full, compact, or minimal",
+        )),
+    }
 }
 
-fn build_deepseek(config: &RuntimeConfig) -> Result<Arc<dyn Provider>, ProviderError> {
-    Ok(Arc::new(DeepSeekProvider::new(required_key(
-        config.api_key(),
-    )?)?))
+fn override_provider_id(name: &str) -> Option<ProviderId> {
+    let normalized = name.to_ascii_lowercase();
+    if let Some(spec) = ProviderSpec::by_name(&normalized) {
+        return Some(spec.id);
+    }
+    match normalized.as_str() {
+        "anthropic-messages" => Some(ProviderId::Anthropic),
+        "openai" => Some(ProviderId::OpenAiChat),
+        "google" => Some(ProviderId::Gemini),
+        "custom" => Some(ProviderId::OpenAiCompatible),
+        _ => None,
+    }
+}
+
+fn parse_model_overrides(
+    raw: &str,
+) -> Result<Vec<(ProviderId, String, dilu_core::ModelMetadataOverride)>, ConfigError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(raw).map_err(|_| ConfigError::InvalidModelOverrides)?;
+    let object = value
+        .as_object()
+        .ok_or(ConfigError::InvalidModelOverrides)?;
+    let mut overrides = Vec::with_capacity(object.len());
+    for (key, entry) in object {
+        let (provider_name, model) = key
+            .split_once('/')
+            .ok_or(ConfigError::InvalidModelOverrides)?;
+        if model.trim().is_empty() {
+            return Err(ConfigError::InvalidModelOverrides);
+        }
+        let provider_id =
+            override_provider_id(provider_name).ok_or(ConfigError::InvalidModelOverrides)?;
+        let fields = entry
+            .as_object()
+            .ok_or(ConfigError::InvalidModelOverrides)?;
+        let mut metadata_override = dilu_core::ModelMetadataOverride::default();
+        for (field, value) in fields {
+            match field.as_str() {
+                "image_input" => {
+                    metadata_override.image_input =
+                        Some(value.as_bool().ok_or(ConfigError::InvalidModelOverrides)?);
+                }
+                "context_window" => {
+                    let window = value.as_u64().ok_or(ConfigError::InvalidModelOverrides)?;
+                    if window == 0 || window > u64::from(u32::MAX) {
+                        return Err(ConfigError::InvalidModelOverrides);
+                    }
+                    metadata_override.context_window = Some(window as u32);
+                }
+                _ => return Err(ConfigError::InvalidModelOverrides),
+            }
+        }
+        overrides.push((provider_id, model.to_owned(), metadata_override));
+    }
+    Ok(overrides)
+}
+
+fn default_config_path(environment: &HashMap<String, String>) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return environment
+            .get("HOME")
+            .filter(|value| !value.trim().is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("dilu")
+                    .join("config.json")
+            });
+    }
+    if cfg!(target_os = "windows") {
+        return environment
+            .get("APPDATA")
+            .filter(|value| !value.trim().is_empty())
+            .map(|appdata| PathBuf::from(appdata).join("dilu").join("config.json"));
+    }
+    if let Some(xdg) = environment
+        .get("XDG_CONFIG_HOME")
+        .filter(|value| !value.trim().is_empty())
+    {
+        return Some(PathBuf::from(xdg).join("dilu").join("config.json"));
+    }
+    environment
+        .get("HOME")
+        .filter(|value| !value.trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("dilu")
+                .join("config.json")
+        })
+}
+
+/// 配置值只来自 JSON 文件；环境映射仅补充凭据与 shell 白名单，
+/// 避免同名普通环境变量意外覆盖配置文件字段。
+fn merge_environment_for_config(
+    mut values: HashMap<String, String>,
+    environment: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let configured_credentials: Vec<String> = ["credential_env", "review_credential_env"]
+        .iter()
+        .filter_map(|key| values.get(*key).cloned())
+        .collect();
+    for (name, value) in environment {
+        let allowlisted = dilu_core::hooks::SHELL_ENV_ALLOWLIST
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name));
+        let credential = name.ends_with("_API_KEY")
+            || configured_credentials
+                .iter()
+                .any(|configured| configured.eq_ignore_ascii_case(name));
+        if allowlisted || credential {
+            values.insert(name.clone(), value.clone());
+        }
+    }
+    values
+}
+
+fn flatten_file_config(json: &Value) -> Result<HashMap<String, String>, ConfigError> {
+    let object = json
+        .as_object()
+        .ok_or_else(|| ConfigError::ConfigFile("config root must be a JSON object".to_owned()))?;
+    let mut values = HashMap::new();
+    let scalar_keys = [
+        "vendor",
+        "protocol",
+        "base_url",
+        "credential_env",
+        "model",
+        "permission_tier",
+        "session_file",
+        "context_token_limit",
+        "context_tools",
+        "code_mode",
+        "lsp_server",
+        "sandbox",
+        "egress_allow",
+        "compat_claude",
+        "summary_executor",
+        "subagent_prompts_dir",
+        "approval_mode",
+        "approval_timeout_secs",
+        "user_question_wait_mode",
+        "user_question_timeout_secs",
+        "compression_effective_window_ratio",
+        "compression_min_fold_tokens",
+        "compression_protect_recent_turns",
+        "guard_trigger_ratio",
+        "guard_target_ratio",
+        "review_vendor",
+        "review_protocol",
+        "review_base_url",
+        "review_credential_env",
+        "review_model",
+        "tui_language",
+        "tui_status_mode",
+    ];
+    for (key, value) in object {
+        match key.as_str() {
+            key if scalar_keys.contains(&key) => {
+                insert_config_scalar(&mut values, key, value)?;
+            }
+            "mcp_servers" => {
+                if !value.is_array() {
+                    return Err(ConfigError::InvalidMcpServers);
+                }
+                values.insert(
+                    "mcp_servers".to_owned(),
+                    serde_json::to_string(value).map_err(|_| ConfigError::InvalidMcpServers)?,
+                );
+            }
+            "models" => {
+                if !value.is_object() {
+                    return Err(ConfigError::InvalidModelOverrides);
+                }
+                values.insert(
+                    "models".to_owned(),
+                    serde_json::to_string(value).map_err(|_| ConfigError::InvalidModelOverrides)?,
+                );
+            }
+            "approval" => flatten_config_section(
+                value,
+                &[
+                    ("mode", "approval_mode"),
+                    ("timeout_secs", "approval_timeout_secs"),
+                ],
+                &mut values,
+            )?,
+            "user_question" => flatten_config_section(
+                value,
+                &[
+                    ("wait_mode", "user_question_wait_mode"),
+                    ("timeout_secs", "user_question_timeout_secs"),
+                ],
+                &mut values,
+            )?,
+            "compression" => flatten_config_section(
+                value,
+                &[
+                    (
+                        "effective_window_ratio",
+                        "compression_effective_window_ratio",
+                    ),
+                    ("min_fold_tokens", "compression_min_fold_tokens"),
+                    ("protect_recent_turns", "compression_protect_recent_turns"),
+                ],
+                &mut values,
+            )?,
+            "guard" => flatten_config_section(
+                value,
+                &[
+                    ("trigger_ratio", "guard_trigger_ratio"),
+                    ("target_ratio", "guard_target_ratio"),
+                ],
+                &mut values,
+            )?,
+            "review" => flatten_config_section(
+                value,
+                &[
+                    ("vendor", "review_vendor"),
+                    ("protocol", "review_protocol"),
+                    ("base_url", "review_base_url"),
+                    ("model", "review_model"),
+                    ("credential_env", "review_credential_env"),
+                ],
+                &mut values,
+            )?,
+            "tui" => flatten_config_section(
+                value,
+                &[
+                    ("language", "tui_language"),
+                    ("status_mode", "tui_status_mode"),
+                ],
+                &mut values,
+            )?,
+            other => {
+                return Err(ConfigError::ConfigFile(format!(
+                    "unknown config field: {other}"
+                )));
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn flatten_config_section(
+    value: &Value,
+    mapping: &[(&str, &str)],
+    values: &mut HashMap<String, String>,
+) -> Result<(), ConfigError> {
+    let object = value.as_object().ok_or_else(|| {
+        ConfigError::ConfigFile("config section must be a JSON object".to_owned())
+    })?;
+    for (key, value) in object {
+        let Some((_, target)) = mapping.iter().find(|(source, _)| source == key) else {
+            return Err(ConfigError::ConfigFile(format!(
+                "unknown config section field: {key}"
+            )));
+        };
+        insert_config_scalar(values, target, value)?;
+    }
+    Ok(())
+}
+
+fn insert_config_scalar(
+    values: &mut HashMap<String, String>,
+    key: &str,
+    value: &Value,
+) -> Result<(), ConfigError> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(text) => {
+            values.insert(key.to_owned(), text.clone());
+            Ok(())
+        }
+        Value::Bool(flag) => {
+            values.insert(key.to_owned(), flag.to_string());
+            Ok(())
+        }
+        Value::Number(number) => {
+            values.insert(key.to_owned(), number.to_string());
+            Ok(())
+        }
+        _ => Err(ConfigError::ConfigFile(format!(
+            "config field {key} must be a scalar"
+        ))),
+    }
 }
 
 #[derive(Debug)]
@@ -960,7 +1845,7 @@ fn parse_compression_gate(
     variables: &HashMap<String, String>,
 ) -> Result<FoldGateConfig, ConfigError> {
     let mut config = FoldGateConfig::default();
-    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO") {
+    if let Some(raw) = non_empty(variables, "compression_effective_window_ratio") {
         let ratio = raw
             .trim()
             .parse::<f32>()
@@ -970,7 +1855,7 @@ fn parse_compression_gate(
         }
         config.effective_window_ratio = ratio;
     }
-    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_MIN_FOLD_TOKENS") {
+    if let Some(raw) = non_empty(variables, "compression_min_fold_tokens") {
         let tokens = raw
             .trim()
             .parse::<u32>()
@@ -980,7 +1865,7 @@ fn parse_compression_gate(
         }
         config.min_fold_tokens = tokens;
     }
-    if let Some(raw) = non_empty(variables, "DILU_COMPRESSION_PROTECT_RECENT_TURNS") {
+    if let Some(raw) = non_empty(variables, "compression_protect_recent_turns") {
         let turns = raw
             .trim()
             .parse::<usize>()
@@ -1003,7 +1888,7 @@ fn non_empty<'a>(variables: &'a HashMap<String, String>, name: &str) -> Option<&
 /// (0,1) 比例且目标线严格小于触发线，否则拒绝启动。
 fn parse_guard_tier(variables: &HashMap<String, String>) -> Result<GuardTierConfig, ConfigError> {
     let mut config = GuardTierConfig::default();
-    if let Some(raw) = non_empty(variables, "DILU_GUARD_TRIGGER_RATIO") {
+    if let Some(raw) = non_empty(variables, "guard_trigger_ratio") {
         let ratio = raw
             .trim()
             .parse::<f32>()
@@ -1013,7 +1898,7 @@ fn parse_guard_tier(variables: &HashMap<String, String>) -> Result<GuardTierConf
         }
         config.guard_trigger_ratio = ratio;
     }
-    if let Some(raw) = non_empty(variables, "DILU_GUARD_TARGET_RATIO") {
+    if let Some(raw) = non_empty(variables, "guard_target_ratio") {
         let ratio = raw
             .trim()
             .parse::<f32>()
@@ -1037,12 +1922,13 @@ fn required_key(api_key: Option<&str>) -> Result<&str, ProviderError> {
 mod tests {
     #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
     use std::collections::HashMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use dilu_core::ProviderErrorKind;
     use dilu_core::ProviderId;
     use dilu_core::tools::PermissionTier;
+    use dilu_mcp::McpServerConfig;
 
     use super::{ConfigError, RuntimeConfig};
 
@@ -1059,6 +1945,16 @@ mod tests {
             .unwrap_or_else(|_| std::env::temp_dir())
     }
 
+    fn temp_config_dir() -> std::io::Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!(
+            "dilu-mcp-config-test-{}-{}",
+            std::process::id(),
+            NEXT_CONFIG_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     static NEXT_SESSION_TEST: AtomicU64 = AtomicU64::new(0);
 
     /// 摘要执行器三态（summary-executor-pluggable，评审 P1-1 补测）：
@@ -1068,7 +1964,7 @@ mod tests {
         let workspace = temp_workspace();
         // from_env_map_opt：缺 key 不报错（置 None），降级路径才能走到。
         let opt = |entries: &[(&str, &str)]| -> Result<RuntimeConfig, ConfigError> {
-            RuntimeConfig::from_env_map_opt(&env(entries), true)
+            RuntimeConfig::from_config_values(&env(entries), true)
         };
         // 1) 缺省 + key：注册 provider 摘要执行器。
         let config = opt(&[
@@ -1113,7 +2009,7 @@ mod tests {
         assert!(registry.get("summary.provider").is_none());
 
         // 4) 非法值：报错停启（fail closed）；非法值在凭据解析前即报。
-        let error = match RuntimeConfig::from_env_map_opt(
+        let error = match RuntimeConfig::from_config_values(
             &env(&[
                 ("DILU_PROVIDER", "gemini"),
                 ("DILU_MODEL", "gemini-test"),
@@ -1129,15 +2025,58 @@ mod tests {
     }
 
     fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        // 有效配置用例默认显式选 Gemini；缺失 provider 用例直接构造原始环境。
-        let mut variables =
-            HashMap::from([(String::from("DILU_PROVIDER"), String::from("gemini"))]);
-        variables.extend(
-            entries
-                .iter()
-                .map(|(key, value)| (String::from(*key), String::from(*value))),
-        );
+        // 测试沿用历史 DILU_* 名称，翻译成配置文件字段；凭据变量原样保留。
+        fn config_key(key: &str) -> Option<&'static str> {
+            Some(match key {
+                "DILU_PROVIDER" => "protocol",
+                "DILU_MODEL" => "model",
+                "DILU_PERMISSION_TIER" => "permission_tier",
+                "DILU_SESSION_FILE" => "session_file",
+                "DILU_CONTEXT_TOKEN_LIMIT" => "context_token_limit",
+                "DILU_CONTEXT_TOOLS" => "context_tools",
+                "DILU_CODE_MODE" => "code_mode",
+                "DILU_OPENAI_COMPATIBLE_BASE_URL" => "base_url",
+                "DILU_LSP_SERVER" => "lsp_server",
+                "DILU_SANDBOX" => "sandbox",
+                "DILU_EGRESS_ALLOW" => "egress_allow",
+                "DILU_MCP_SERVERS" => "mcp_servers",
+                "DILU_APPROVAL_MODE" => "approval_mode",
+                "DILU_APPROVAL_TIMEOUT_SECS" => "approval_timeout_secs",
+                "DILU_USER_QUESTION_WAIT_MODE" => "user_question_wait_mode",
+                "DILU_USER_QUESTION_TIMEOUT_SECS" => "user_question_timeout_secs",
+                "DILU_REVIEW_PROVIDER" => "review_protocol",
+                "DILU_REVIEW_MODEL" => "review_model",
+                "DILU_SUMMARY_EXECUTOR" => "summary_executor",
+                "DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO" => "compression_effective_window_ratio",
+                "DILU_COMPRESSION_MIN_FOLD_TOKENS" => "compression_min_fold_tokens",
+                "DILU_COMPRESSION_PROTECT_RECENT_TURNS" => "compression_protect_recent_turns",
+                "DILU_GUARD_TRIGGER_RATIO" => "guard_trigger_ratio",
+                "DILU_GUARD_TARGET_RATIO" => "guard_target_ratio",
+                "DILU_MODEL_IMAGE_INPUT" => return None,
+                _ => return None,
+            })
+        }
+        let mut variables = HashMap::from([(String::from("protocol"), String::from("gemini"))]);
+        for (key, value) in entries {
+            if let Some(mapped) = config_key(key) {
+                variables.insert(mapped.to_owned(), (*value).to_owned());
+            } else if !key.starts_with("DILU_") {
+                variables.insert((*key).to_owned(), (*value).to_owned());
+            }
+        }
         variables
+    }
+
+    fn load_mcp_test_config(path: &Path) -> Result<RuntimeConfig, Box<dyn std::error::Error>> {
+        std::fs::write(
+            path,
+            r#"{"vendor":"gemini","model":"gemini-test","tui":{"language":"zh","status_mode":"compact"},"mcp_servers":[]}"#,
+        )?;
+        Ok(RuntimeConfig::load_from_path(path, &HashMap::new(), true)?)
+    }
+
+    fn test_mcp_server() -> McpServerConfig {
+        McpServerConfig::new("local-search", "mcp-search", vec!["--stdio".to_owned()])
     }
 
     #[test]
@@ -1146,19 +2085,19 @@ mod tests {
         for variables in [
             HashMap::new(),
             HashMap::from([(String::from("GEMINI_API_KEY"), String::from("test-key"))]),
-            HashMap::from([(String::from("DILU_PROVIDER"), String::from("  "))]),
+            HashMap::from([(String::from("protocol"), String::from("  "))]),
         ] {
-            let error = RuntimeConfig::from_env_map(&variables)
+            let error = RuntimeConfig::from_config_values(&variables, false)
                 .err()
                 .ok_or_else(|| std::io::Error::other("provider selection was inferred"))?;
             assert!(matches!(error, ConfigError::MissingProvider));
-            assert!(error.to_string().contains("DILU_PROVIDER"));
+            assert!(error.to_string().contains("provider vendor or protocol"));
         }
 
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "gemini"),
-            ("GEMINI_API_KEY", "test-key"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[("DILU_PROVIDER", "gemini"), ("GEMINI_API_KEY", "test-key")]),
+            false,
+        )?;
 
         assert_eq!(config.provider_id(), ProviderId::Gemini);
         assert_eq!(config.provider_plugin_id(), "provider.gemini");
@@ -1172,22 +2111,25 @@ mod tests {
     #[test]
     fn lsp_server_env_opts_in_and_empty_means_off() -> Result<(), Box<dyn std::error::Error>> {
         // 缺省即关（spec 默认关）；非空路径启用；空白视同未设。
-        let off = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "k")]))?;
+        let off = RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "k")]), false)?;
         assert_eq!(off.lsp_server_path(), None);
 
-        let on = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_LSP_SERVER", "/opt/homebrew/bin/rust-analyzer"),
-        ]))?;
+        let on = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("DILU_LSP_SERVER", "/opt/homebrew/bin/rust-analyzer"),
+            ]),
+            false,
+        )?;
         assert_eq!(
             on.lsp_server_path(),
             Some("/opt/homebrew/bin/rust-analyzer")
         );
 
-        let blank = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_LSP_SERVER", "   "),
-        ]))?;
+        let blank = RuntimeConfig::from_config_values(
+            &env(&[("GEMINI_API_KEY", "k"), ("DILU_LSP_SERVER", "   ")]),
+            false,
+        )?;
         assert_eq!(blank.lsp_server_path(), None);
         Ok(())
     }
@@ -1205,26 +2147,32 @@ mod tests {
             ("gemini", "GEMINI_API_KEY", ProviderId::Gemini),
         ];
         for (provider, credential_name, provider_id) in cases {
-            let config = RuntimeConfig::from_env_map(&env(&[
-                ("DILU_PROVIDER", provider),
-                ("DILU_MODEL", "chosen-model"),
-                ("DILU_PERMISSION_TIER", "workspace-write"),
-                (credential_name, "test-key"),
-            ]))?;
+            let config = RuntimeConfig::from_config_values(
+                &env(&[
+                    ("DILU_PROVIDER", provider),
+                    ("DILU_MODEL", "chosen-model"),
+                    ("DILU_PERMISSION_TIER", "workspace-write"),
+                    (credential_name, "test-key"),
+                ]),
+                false,
+            )?;
             assert_eq!(config.provider_id(), provider_id);
             assert_eq!(config.model(), "chosen-model");
             assert_eq!(config.permission_tier(), PermissionTier::WorkspaceWrite);
         }
 
-        let local = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "openai-compatible"),
-            ("DILU_MODEL", "local-model"),
-            (
-                "DILU_OPENAI_COMPATIBLE_BASE_URL",
-                "http://127.0.0.1:8080/v1",
-            ),
-            ("DILU_PERMISSION_TIER", "command-execution"),
-        ]))?;
+        let local = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "openai-compatible"),
+                ("DILU_MODEL", "local-model"),
+                (
+                    "DILU_OPENAI_COMPATIBLE_BASE_URL",
+                    "http://127.0.0.1:8080/v1",
+                ),
+                ("DILU_PERMISSION_TIER", "command-execution"),
+            ]),
+            false,
+        )?;
         assert_eq!(local.provider_id(), ProviderId::OpenAiCompatible);
         assert_eq!(local.model(), "local-model");
         assert_eq!(local.permission_tier(), PermissionTier::CommandExecution);
@@ -1233,44 +2181,58 @@ mod tests {
 
     #[test]
     fn rejects_missing_credentials_and_unknown_permission_tiers() {
-        let missing = RuntimeConfig::from_env_map(&env(&[]));
+        let missing = RuntimeConfig::from_config_values(&env(&[]), false);
         assert!(matches!(
             missing,
-            Err(ConfigError::MissingCredential("GEMINI_API_KEY"))
+            Err(ConfigError::MissingCredential(name)) if name == "GEMINI_API_KEY"
         ));
 
-        let invalid = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_PERMISSION_TIER", "unrestricted"),
-        ]));
+        let invalid = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_PERMISSION_TIER", "unrestricted"),
+            ]),
+            false,
+        );
         assert!(matches!(invalid, Err(ConfigError::InvalidPermissionTier)));
 
-        let unknown = RuntimeConfig::from_env_map(&env(&[("DILU_PROVIDER", "unknown")]));
+        let unknown =
+            RuntimeConfig::from_config_values(&env(&[("DILU_PROVIDER", "unknown")]), false);
         assert!(matches!(unknown, Err(ConfigError::UnknownProvider)));
     }
 
     #[test]
     fn mcp_servers_parse_and_register_with_degraded_warning()
     -> Result<(), Box<dyn std::error::Error>> {
-        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let unset =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         assert!(unset.mcp_servers().is_empty());
 
-        let invalid = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_MCP_SERVERS", "not-json"),
-        ]));
+        let invalid = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_MCP_SERVERS", "not-json"),
+            ]),
+            false,
+        );
         assert!(matches!(invalid, Err(ConfigError::InvalidMcpServers)));
 
-        let bad_shape = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_MCP_SERVERS", r#"[{"name":"echo"}]"#),
-        ]));
+        let bad_shape = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_MCP_SERVERS", r#"[{"name":"echo"}]"#),
+            ]),
+            false,
+        );
         assert!(matches!(bad_shape, Err(ConfigError::InvalidMcpServers)));
 
-        let dot_name = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_MCP_SERVERS", r#"[{"name":"a.b","command":"cat"}]"#),
-        ]));
+        let dot_name = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_MCP_SERVERS", r#"[{"name":"a.b","command":"cat"}]"#),
+            ]),
+            false,
+        );
         assert!(matches!(dot_name, Err(ConfigError::InvalidMcpServers)));
 
         // 两个服务器：一个真 echo python 服务器，一个不存在的命令（连接失败降级）。
@@ -1282,12 +2244,16 @@ mod tests {
         ]"#,
             echo.script_path_json()
         );
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_MCP_SERVERS", &payload),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_MCP_SERVERS", &payload),
+            ]),
+            false,
+        )?;
         assert_eq!(config.mcp_servers().len(), 2);
         assert_eq!(config.mcp_servers()[0].name, "echo");
+        assert!(config.mcp_server_enabled("echo"));
 
         let outcome = config.connect_mcp_servers();
         assert_eq!(outcome.tools.len(), 2); // echo_word + fail_echo
@@ -1308,6 +2274,148 @@ mod tests {
         assert!(registry.tool("read_file").is_some());
         assert!(registry.tool("mcp.broken.any").is_none());
         std::fs::remove_dir_all(echo.dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_install_updates_active_config_and_preserves_unrelated_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temp_config_dir()?;
+        let active_config = directory.join("config.json");
+        std::fs::write(
+            &active_config,
+            "{\n  \"vendor\" : \"gemini\",\n  \"model\":\"gemini-test\",\n  \"tui\" : {\"language\":\"zh\", \"status_mode\" : \"compact\"},\n  \"mcp_servers\" : []\n}\n",
+        )?;
+        let mut config = RuntimeConfig::load_from_path(&active_config, &HashMap::new(), true)?;
+
+        config.install_mcp_server(test_mcp_server())?;
+
+        let saved_text = std::fs::read_to_string(&active_config)?;
+        assert!(saved_text.contains("\"vendor\" : \"gemini\""));
+        assert!(
+            saved_text.contains("\"tui\" : {\"language\":\"zh\", \"status_mode\" : \"compact\"}")
+        );
+        let saved: serde_json::Value = serde_json::from_str(&saved_text)?;
+        assert_eq!(saved["vendor"], "gemini");
+        assert_eq!(saved["model"], "gemini-test");
+        assert_eq!(saved["tui"]["language"], "zh");
+        assert_eq!(saved["tui"]["status_mode"], "compact");
+        assert_eq!(saved["mcp_servers"][0]["name"], "local-search");
+        assert_eq!(saved["mcp_servers"][0]["enabled"], false);
+        assert!(!directory.join("mcp-servers.json").exists());
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_install_adds_field_without_reformatting_existing_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temp_config_dir()?;
+        let active_config = directory.join("config.json");
+        std::fs::write(
+            &active_config,
+            r#"{"vendor" : "gemini","model":"gemini-test","tui" : {"language":"zh","status_mode" : "compact"}}"#,
+        )?;
+        let mut config = RuntimeConfig::load_from_path(&active_config, &HashMap::new(), true)?;
+
+        config.install_mcp_server(test_mcp_server())?;
+
+        let saved_text = std::fs::read_to_string(&active_config)?;
+        assert!(saved_text.starts_with(
+            r#"{"vendor" : "gemini","model":"gemini-test","tui" : {"language":"zh","status_mode" : "compact"}, "mcp_servers": "#
+        ));
+        let saved: serde_json::Value = serde_json::from_str(&saved_text)?;
+        assert_eq!(saved["mcp_servers"][0]["name"], "local-search");
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_install_creates_missing_active_config_with_only_mcp_servers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temp_config_dir()?;
+        let active_config = directory.join("config.json");
+        let mut config = load_mcp_test_config(&active_config)?;
+        std::fs::remove_file(&active_config)?;
+
+        config.install_mcp_server(test_mcp_server())?;
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&active_config)?)?;
+        let root = saved
+            .as_object()
+            .ok_or_else(|| std::io::Error::other("created config root is not an object"))?;
+        assert_eq!(root.len(), 1);
+        assert!(root.contains_key("mcp_servers"));
+        assert_eq!(saved["mcp_servers"][0]["enabled"], false);
+        assert!(!directory.join("mcp-servers.json").exists());
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_install_never_creates_a_sidecar_file() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temp_config_dir()?;
+        let active_config = directory.join("config.json");
+        let mut config = load_mcp_test_config(&active_config)?;
+
+        config.install_mcp_server(test_mcp_server())?;
+
+        assert!(active_config.is_file());
+        assert!(!directory.join("mcp-servers.json").exists());
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_install_without_active_config_path_has_no_side_effects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = temp_config_dir()?;
+        let mut config =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
+
+        let error = config
+            .install_mcp_server(test_mcp_server())
+            .err()
+            .ok_or_else(|| std::io::Error::other("install unexpectedly succeeded"))?;
+
+        assert!(
+            error
+                .to_string()
+                .contains("no persistent config path is available")
+        );
+        assert!(config.mcp_servers().is_empty());
+        assert_eq!(std::fs::read_dir(&directory)?.count(), 0);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_install_rejects_symlink_active_config_target() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = temp_config_dir()?;
+        let active_config = directory.join("config.json");
+        let symlink_config = directory.join("linked-config.json");
+        let mut config = load_mcp_test_config(&active_config)?;
+        let original = std::fs::read_to_string(&active_config)?;
+        std::os::unix::fs::symlink(&active_config, &symlink_config)?;
+        config.config_path = Some(symlink_config);
+
+        let error = config
+            .install_mcp_server(test_mcp_server())
+            .err()
+            .ok_or_else(|| std::io::Error::other("install unexpectedly followed symlink"))?;
+
+        assert!(
+            error
+                .to_string()
+                .contains("MCP config target must be a regular file")
+        );
+        assert_eq!(std::fs::read_to_string(&active_config)?, original);
+        assert!(config.mcp_servers().is_empty());
+        assert!(!directory.join("mcp-servers.json").exists());
+        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -1376,33 +2484,42 @@ for line in sys.stdin:
     #[test]
     fn deepseek_config_uses_deepseek_credential_and_registers_its_provider()
     -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "deepseek"),
-            ("DEEPSEEK_API_KEY", "provider-secret"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "deepseek"),
+                ("DEEPSEEK_API_KEY", "provider-secret"),
+            ]),
+            false,
+        )?;
 
         assert_eq!(config.provider_id(), ProviderId::DeepSeek);
         assert_eq!(config.provider_plugin_id(), "provider.deepseek");
         assert_eq!(config.model(), "deepseek-flash");
 
-        let with_model = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "deepseek"),
-            ("DILU_MODEL", "deepseek-flash"),
-            ("DEEPSEEK_API_KEY", "provider-secret"),
-        ]))?;
+        let with_model = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "deepseek"),
+                ("DILU_MODEL", "deepseek-flash"),
+                ("DEEPSEEK_API_KEY", "provider-secret"),
+            ]),
+            false,
+        )?;
         assert_eq!(with_model.model(), "deepseek-flash");
 
         let workspace = temp_workspace();
         let registry = config.build_registry(&workspace)?;
         assert!(registry.provider("provider.deepseek").is_some());
 
-        let missing = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "deepseek"),
-            ("DILU_MODEL", "deepseek-chat"),
-        ]));
+        let missing = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "deepseek"),
+                ("DILU_MODEL", "deepseek-chat"),
+            ]),
+            false,
+        );
         assert!(matches!(
             missing,
-            Err(ConfigError::MissingCredential("DEEPSEEK_API_KEY"))
+            Err(ConfigError::MissingCredential(name)) if name == "DEEPSEEK_API_KEY"
         ));
         Ok(())
     }
@@ -1411,61 +2528,80 @@ for line in sys.stdin:
     fn compression_gate_config_parses_with_defaults_and_rejects_invalid()
     -> Result<(), Box<dyn std::error::Error>> {
         // 缺省：0.6 / 50000 / 2（design D7）。
-        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let unset =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         let gate = unset.compression_gate();
         assert!((gate.effective_window_ratio - 0.6).abs() < f32::EPSILON);
         assert_eq!(gate.min_fold_tokens, 50_000);
         assert_eq!(gate.protect_recent_turns, 2);
 
         // 合法显式值全部生效（含空白修剪）。
-        let configured = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", " 0.75 "),
-            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "8000"),
-            ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "4"),
-        ]))?;
+        let configured = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", " 0.75 "),
+                ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "8000"),
+                ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "4"),
+            ]),
+            false,
+        )?;
         let gate = configured.compression_gate();
         assert!((gate.effective_window_ratio - 0.75).abs() < f32::EPSILON);
         assert_eq!(gate.min_fold_tokens, 8_000);
         assert_eq!(gate.protect_recent_turns, 4);
 
-        // 非法值拒绝启动（与 DILU_SUMMARY_EXECUTOR 同纪律）。
-        let bad_ratio = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "1.5"),
-        ]));
+        // 非法值拒绝启动（与 summary_executor 同纪律）。
+        let bad_ratio = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "1.5"),
+            ]),
+            false,
+        );
         assert!(matches!(
             bad_ratio,
             Err(ConfigError::InvalidCompressionGateConfig)
         ));
-        let zero_ratio = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "0"),
-        ]));
+        let zero_ratio = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_EFFECTIVE_WINDOW_RATIO", "0"),
+            ]),
+            false,
+        );
         assert!(matches!(
             zero_ratio,
             Err(ConfigError::InvalidCompressionGateConfig)
         ));
-        let zero_min_fold = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "0"),
-        ]));
+        let zero_min_fold = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "0"),
+            ]),
+            false,
+        );
         assert!(matches!(
             zero_min_fold,
             Err(ConfigError::InvalidCompressionGateConfig)
         ));
-        let not_a_number = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "many"),
-        ]));
+        let not_a_number = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_MIN_FOLD_TOKENS", "many"),
+            ]),
+            false,
+        );
         assert!(matches!(
             not_a_number,
             Err(ConfigError::InvalidCompressionGateConfig)
         ));
-        let negative_turns = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "-1"),
-        ]));
+        let negative_turns = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_COMPRESSION_PROTECT_RECENT_TURNS", "-1"),
+            ]),
+            false,
+        );
         assert!(matches!(
             negative_turns,
             Err(ConfigError::InvalidCompressionGateConfig)
@@ -1477,17 +2613,21 @@ for line in sys.stdin:
     fn guard_tier_config_parses_with_defaults_and_rejects_invalid()
     -> Result<(), Box<dyn std::error::Error>> {
         // 缺省：0.9 / 0.8（ADR-0025 D1）。
-        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let unset =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         let guard = unset.guard_tier();
         assert!((guard.guard_trigger_ratio - 0.9).abs() < f32::EPSILON);
         assert!((guard.guard_target_ratio - 0.8).abs() < f32::EPSILON);
 
         // 合法显式值全部生效（含空白修剪）。
-        let configured = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_GUARD_TRIGGER_RATIO", " 0.95 "),
-            ("DILU_GUARD_TARGET_RATIO", "0.7"),
-        ]))?;
+        let configured = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_GUARD_TRIGGER_RATIO", " 0.95 "),
+                ("DILU_GUARD_TARGET_RATIO", "0.7"),
+            ]),
+            false,
+        )?;
         let guard = configured.guard_tier();
         assert!((guard.guard_trigger_ratio - 0.95).abs() < f32::EPSILON);
         assert!((guard.guard_target_ratio - 0.7).abs() < f32::EPSILON);
@@ -1501,50 +2641,68 @@ for line in sys.stdin:
             ("DILU_GUARD_TARGET_RATIO", "-0.5"),
             ("DILU_GUARD_TARGET_RATIO", "many"),
         ] {
-            let rejected =
-                RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key"), (name, raw)]));
+            let rejected = RuntimeConfig::from_config_values(
+                &env(&[("GEMINI_API_KEY", "test-key"), (name, raw)]),
+                false,
+            );
             assert!(
                 matches!(rejected, Err(ConfigError::InvalidGuardTierConfig)),
                 "{name}={raw} must be rejected"
             );
         }
         // 目标 ≥ 触发组合拒绝。
-        let equal = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
-            ("DILU_GUARD_TARGET_RATIO", "0.8"),
-        ]));
+        let equal = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
+                ("DILU_GUARD_TARGET_RATIO", "0.8"),
+            ]),
+            false,
+        );
         assert!(matches!(equal, Err(ConfigError::InvalidGuardTierConfig)));
-        let inverted = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
-            ("DILU_GUARD_TARGET_RATIO", "0.9"),
-        ]));
+        let inverted = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_GUARD_TRIGGER_RATIO", "0.8"),
+                ("DILU_GUARD_TARGET_RATIO", "0.9"),
+            ]),
+            false,
+        );
         assert!(matches!(inverted, Err(ConfigError::InvalidGuardTierConfig)));
         Ok(())
     }
 
     #[test]
     fn context_token_limit_parses_and_validates() -> Result<(), Box<dyn std::error::Error>> {
-        let unset = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let unset =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         assert_eq!(unset.context_token_limit(), None);
 
-        let configured = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_CONTEXT_TOKEN_LIMIT", " 40000 "),
-        ]))?;
+        let configured = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_CONTEXT_TOKEN_LIMIT", " 40000 "),
+            ]),
+            false,
+        )?;
         assert_eq!(configured.context_token_limit(), Some(40_000));
 
-        let zero = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_CONTEXT_TOKEN_LIMIT", "0"),
-        ]));
+        let zero = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_CONTEXT_TOKEN_LIMIT", "0"),
+            ]),
+            false,
+        );
         assert!(matches!(zero, Err(ConfigError::InvalidContextTokenLimit)));
 
-        let not_a_number = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_CONTEXT_TOKEN_LIMIT", "many"),
-        ]));
+        let not_a_number = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_CONTEXT_TOKEN_LIMIT", "many"),
+            ]),
+            false,
+        );
         assert!(matches!(
             not_a_number,
             Err(ConfigError::InvalidContextTokenLimit)
@@ -1554,23 +2712,29 @@ for line in sys.stdin:
 
     #[test]
     fn requires_a_model_for_non_gemini_providers() {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "anthropic"),
-            ("ANTHROPIC_API_KEY", "test-key"),
-        ]));
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "anthropic"),
+                ("ANTHROPIC_API_KEY", "test-key"),
+            ]),
+            false,
+        );
         assert!(matches!(config, Err(ConfigError::MissingModel)));
     }
 
     #[test]
     fn rejects_remote_openai_compatible_endpoints() -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("DILU_PROVIDER", "openai-compatible"),
-            ("DILU_MODEL", "local-model"),
-            (
-                "DILU_OPENAI_COMPATIBLE_BASE_URL",
-                "https://provider.example/v1",
-            ),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("DILU_PROVIDER", "openai-compatible"),
+                ("DILU_MODEL", "local-model"),
+                (
+                    "DILU_OPENAI_COMPATIBLE_BASE_URL",
+                    "https://provider.example/v1",
+                ),
+            ]),
+            false,
+        )?;
 
         let error = config
             .build_provider()
@@ -1583,10 +2747,13 @@ for line in sys.stdin:
     #[test]
     fn stores_an_explicit_session_file() -> Result<(), Box<dyn std::error::Error>> {
         let path = PathBuf::from("sessions/custom.jsonl");
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_SESSION_FILE", "sessions/custom.jsonl"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_SESSION_FILE", "sessions/custom.jsonl"),
+            ]),
+            false,
+        )?;
         assert_eq!(config.session_file(), Some(path.as_path()));
         Ok(())
     }
@@ -1605,16 +2772,15 @@ for line in sys.stdin:
             let mut variables = env(&[
                 ("DILU_PROVIDER", provider),
                 ("DILU_MODEL", "test-model"),
-                (
-                    "DILU_OPENAI_COMPATIBLE_BASE_URL",
-                    "http://127.0.0.1:8080/v1",
-                ),
                 ("GEMINI_API_KEY", "search-secret"),
                 ("PATH", "/bin"),
                 ("API_TOKEN", "must-not-pass"),
             ]);
+            if !matches!(provider, "anthropic" | "openai-responses") {
+                variables.insert("base_url".to_owned(), "http://127.0.0.1:8080/v1".to_owned());
+            }
             variables.insert(key_name.to_owned(), "provider-secret".to_owned());
-            let config = RuntimeConfig::from_env_map(&variables)?;
+            let config = RuntimeConfig::from_config_values(&variables, false)?;
             let workspace = temp_workspace();
             let registry = config.build_registry(&workspace)?;
 
@@ -1675,10 +2841,13 @@ for line in sys.stdin:
 
     #[test]
     fn context_tools_switch_off_removes_the_four_tools() -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_CONTEXT_TOOLS", "off"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "test-key"),
+                ("DILU_CONTEXT_TOOLS", "off"),
+            ]),
+            false,
+        )?;
         assert!(!config.context_tools_enabled());
         let workspace = temp_workspace();
         let registry = config.build_registry(&workspace)?;
@@ -1691,17 +2860,19 @@ for line in sys.stdin:
             assert!(registry.tool(tool).is_none(), "{tool} should be absent");
         }
 
-        let default_on = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let default_on =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         assert!(default_on.context_tools_enabled());
         Ok(())
     }
 
-    // ===== code-mode 接线（DILU_CODE_MODE）=====
+    // ===== code-mode 接线（code_mode）=====
 
     #[test]
     fn code_mode_default_on_registers_tool_and_catalog_view()
     -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "test-key")]))?;
+        let config =
+            RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "test-key")]), false)?;
         assert!(config.code_mode_enabled());
         let workspace = temp_workspace();
         let registry = config.build_registry(&workspace)?;
@@ -1713,10 +2884,10 @@ for line in sys.stdin:
 
     #[test]
     fn code_mode_off_unregisters_tool() -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "test-key"),
-            ("DILU_CODE_MODE", "off"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[("GEMINI_API_KEY", "test-key"), ("DILU_CODE_MODE", "off")]),
+            false,
+        )?;
         assert!(!config.code_mode_enabled());
         let workspace = temp_workspace();
         let registry = config.build_registry(&workspace)?;
@@ -1730,10 +2901,22 @@ for line in sys.stdin:
 #[cfg(test)]
 mod approval_config_tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CONFIG_FILE_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_config_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "dilu-config-file-test-{}-{}",
+            std::process::id(),
+            NEXT_CONFIG_FILE_TEST_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
 
     fn env(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut variables =
-            HashMap::from([(String::from("DILU_PROVIDER"), String::from("gemini"))]);
+        let mut variables = HashMap::from([(String::from("protocol"), String::from("gemini"))]);
         variables.extend(
             entries
                 .iter()
@@ -1744,7 +2927,7 @@ mod approval_config_tests {
 
     #[test]
     fn approval_defaults_off_with_default_timeout() -> Result<(), Box<dyn std::error::Error>> {
-        let config = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "k")]))?;
+        let config = RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "k")]), false)?;
         assert_eq!(config.approval_mode(), ApprovalMode::Off);
         assert_eq!(
             config.approval_timeout_secs(),
@@ -1757,47 +2940,56 @@ mod approval_config_tests {
 
     #[test]
     fn question_policy_defaults_and_bounds() -> Result<(), Box<dyn std::error::Error>> {
-        let defaults = RuntimeConfig::from_env_map(&env(&[("GEMINI_API_KEY", "k")]))?;
+        let defaults = RuntimeConfig::from_config_values(&env(&[("GEMINI_API_KEY", "k")]), false)?;
         assert_eq!(
             defaults.question_policy().mode,
             UserQuestionWaitMode::WaitForever
         );
         assert_eq!(defaults.question_policy().timeout_secs, 300);
 
-        let configured = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_USER_QUESTION_WAIT_MODE", "recommended_after_timeout"),
-            ("DILU_USER_QUESTION_TIMEOUT_SECS", "12"),
-        ]))?;
+        let configured = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("user_question_wait_mode", "recommended_after_timeout"),
+                ("user_question_timeout_secs", "12"),
+            ]),
+            false,
+        )?;
         assert_eq!(
             configured.question_policy().mode,
             UserQuestionWaitMode::RecommendedAfterTimeout
         );
         assert_eq!(configured.question_policy().timeout_secs, 12);
 
-        let bad_mode = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_USER_QUESTION_WAIT_MODE", "later"),
-        ]));
+        let bad_mode = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("user_question_wait_mode", "later"),
+            ]),
+            false,
+        );
         assert!(matches!(
             bad_mode,
             Err(ConfigError::InvalidQuestionWaitMode)
         ));
         for bad in ["0", "3601", "abc", "", "  "] {
-            let result = RuntimeConfig::from_env_map(&env(&[
-                ("GEMINI_API_KEY", "k"),
-                ("DILU_USER_QUESTION_TIMEOUT_SECS", bad),
-            ]));
+            let result = RuntimeConfig::from_config_values(
+                &env(&[("GEMINI_API_KEY", "k"), ("user_question_timeout_secs", bad)]),
+                false,
+            );
             assert!(
                 matches!(result, Err(ConfigError::InvalidQuestionTimeout)),
                 "value {bad:?}"
             );
         }
         for bad_mode in ["", "  "] {
-            let result = RuntimeConfig::from_env_map(&env(&[
-                ("GEMINI_API_KEY", "k"),
-                ("DILU_USER_QUESTION_WAIT_MODE", bad_mode),
-            ]));
+            let result = RuntimeConfig::from_config_values(
+                &env(&[
+                    ("GEMINI_API_KEY", "k"),
+                    ("user_question_wait_mode", bad_mode),
+                ]),
+                false,
+            );
             assert!(
                 matches!(result, Err(ConfigError::InvalidQuestionWaitMode)),
                 "mode {bad_mode:?}"
@@ -1813,10 +3005,10 @@ mod approval_config_tests {
             ("ai_review", ApprovalMode::AiReview),
             ("always_ask", ApprovalMode::AlwaysAsk),
         ] {
-            let config = RuntimeConfig::from_env_map(&env(&[
-                ("GEMINI_API_KEY", "k"),
-                ("DILU_APPROVAL_MODE", raw),
-            ]))?;
+            let config = RuntimeConfig::from_config_values(
+                &env(&[("GEMINI_API_KEY", "k"), ("approval_mode", raw)]),
+                false,
+            )?;
             assert_eq!(config.approval_mode(), expected, "mode {raw}");
         }
         Ok(())
@@ -1824,27 +3016,27 @@ mod approval_config_tests {
 
     #[test]
     fn rejects_unknown_approval_mode() {
-        let result = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_APPROVAL_MODE", "yolo"),
-        ]));
+        let result = RuntimeConfig::from_config_values(
+            &env(&[("GEMINI_API_KEY", "k"), ("approval_mode", "yolo")]),
+            false,
+        );
         assert!(matches!(result, Err(ConfigError::InvalidApprovalMode)));
     }
 
     #[test]
     fn timeout_bounds_enforced() -> Result<(), Box<dyn std::error::Error>> {
-        let ok = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_APPROVAL_TIMEOUT_SECS", "30"),
-        ]))?;
+        let ok = RuntimeConfig::from_config_values(
+            &env(&[("GEMINI_API_KEY", "k"), ("approval_timeout_secs", "30")]),
+            false,
+        )?;
         assert_eq!(ok.approval_timeout_secs(), 30);
 
         // 空白视同未设、走默认值（与其他 DILU_ 环境变量同语义），非数、越界才报错。
         for bad in ["0", "3601", "abc"] {
-            let result = RuntimeConfig::from_env_map(&env(&[
-                ("GEMINI_API_KEY", "k"),
-                ("DILU_APPROVAL_TIMEOUT_SECS", bad),
-            ]));
+            let result = RuntimeConfig::from_config_values(
+                &env(&[("GEMINI_API_KEY", "k"), ("approval_timeout_secs", bad)]),
+                false,
+            );
             assert!(
                 matches!(result, Err(ConfigError::InvalidApprovalTimeout)),
                 "value {bad}"
@@ -1856,18 +3048,21 @@ mod approval_config_tests {
     #[test]
     fn review_provider_accepts_known_and_rejects_unknown() -> Result<(), Box<dyn std::error::Error>>
     {
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_REVIEW_PROVIDER", "anthropic"),
-            ("DILU_REVIEW_MODEL", "claude-haiku"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("review_protocol", "anthropic"),
+                ("review_model", "claude-haiku"),
+            ]),
+            false,
+        )?;
         assert_eq!(config.review_provider(), Some(ProviderId::Anthropic));
         assert_eq!(config.review_model(), Some("claude-haiku"));
 
-        let bad = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_REVIEW_PROVIDER", "nope"),
-        ]));
+        let bad = RuntimeConfig::from_config_values(
+            &env(&[("GEMINI_API_KEY", "k"), ("review_protocol", "nope")]),
+            false,
+        );
         assert!(matches!(bad, Err(ConfigError::UnknownProvider)));
         Ok(())
     }
@@ -1881,11 +3076,14 @@ mod approval_config_tests {
         std::fs::create_dir_all(&dir).ok();
         // 主 provider（gemini）有主 key，但裁判指向 anthropic 且无 anthropic
         // key → build_provider_for 失败 → 回落 always_ask。
-        let config = RuntimeConfig::from_env_map(&env(&[
-            ("GEMINI_API_KEY", "k"),
-            ("DILU_APPROVAL_MODE", "ai_review"),
-            ("DILU_REVIEW_PROVIDER", "anthropic"),
-        ]))?;
+        let config = RuntimeConfig::from_config_values(
+            &env(&[
+                ("GEMINI_API_KEY", "k"),
+                ("approval_mode", "ai_review"),
+                ("review_protocol", "anthropic"),
+            ]),
+            false,
+        )?;
         let Some(interceptor) = config.build_approval_interceptor(&dir, None, None)? else {
             panic!("fallback interceptor must be built");
         };
@@ -1907,6 +3105,174 @@ mod approval_config_tests {
             "always_ask fallback must still gate execution actions"
         );
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn loads_json_config_sections_and_ignores_dilu_environment_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_config_dir()?;
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "vendor": "gemini",
+                "model": "vision-model",
+                "permission_tier": "workspace-write",
+                "credential_env": "CUSTOM_GEMINI_KEY",
+                "sandbox": true,
+                "egress_allow": "example.com:443",
+                "compat_claude": true,
+                "subagent_prompts_dir": "prompts",
+                "tui": {"language": "zh", "status_mode": "compact"},
+                "approval": {"mode": "always_ask", "timeout_secs": 45},
+                "user_question": {"wait_mode": "recommended_after_timeout", "timeout_secs": 60},
+                "compression": {"effective_window_ratio": 0.75, "min_fold_tokens": 8000, "protect_recent_turns": 4},
+                "guard": {"trigger_ratio": 0.9, "target_ratio": 0.8},
+                "review": {"vendor": "openai", "protocol": "openai-responses", "model": "review-model"},
+                "models": {"gemini/vision-model": {"image_input": true, "context_window": 128000}},
+                "mcp_servers": [{"name": "echo", "command": "cat", "args": []}]
+            }"#,
+        )?;
+        let environment = HashMap::from([
+            ("CUSTOM_GEMINI_KEY".to_owned(), "secret".to_owned()),
+            ("DILU_PROVIDER".to_owned(), "anthropic".to_owned()),
+            ("DILU_MODEL".to_owned(), "wrong-model".to_owned()),
+            ("PATH".to_owned(), "/bin".to_owned()),
+            ("OPENAI_API_KEY".to_owned(), "review-secret".to_owned()),
+        ]);
+        let config = RuntimeConfig::load_from_path(&path, &environment, false)?;
+        assert_eq!(config.provider_id(), ProviderId::Gemini);
+        assert_eq!(config.model(), "vision-model");
+        assert_eq!(config.permission_tier(), PermissionTier::WorkspaceWrite);
+        assert!(config.sandbox_enabled());
+        assert_eq!(config.egress_allow(), "example.com:443");
+        assert!(config.compat_claude());
+        assert_eq!(config.subagent_prompts_dir(), Some(Path::new("prompts")));
+        assert_eq!(config.tui_language(), Some("zh"));
+        assert_eq!(config.tui_status_mode(), Some("compact"));
+        assert_eq!(config.approval_mode(), super::ApprovalMode::AlwaysAsk);
+        assert_eq!(config.approval_timeout_secs(), 45);
+        assert_eq!(
+            config.question_policy().mode,
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout
+        );
+        assert_eq!(config.question_policy().timeout_secs, 60);
+        assert_eq!(config.review_provider(), Some(ProviderId::OpenAiResponses));
+        assert_eq!(config.review_model(), Some("review-model"));
+        assert_eq!(config.mcp_servers().len(), 1);
+        assert_eq!(config.mcp_servers()[0].name, "echo");
+        assert!(config.image_input_supported());
+        assert_eq!(
+            config.model_metadata_override(ProviderId::Gemini, "vision-model"),
+            Some(dilu_core::ModelMetadataOverride {
+                image_input: Some(true),
+                context_window: Some(128000),
+            })
+        );
+        assert!(
+            config
+                .shell_environment
+                .iter()
+                .any(|(name, value)| name == "PATH" && value == "/bin")
+        );
+        assert!(
+            !config
+                .shell_environment
+                .iter()
+                .any(|(name, _)| name == "CUSTOM_GEMINI_KEY")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_file_rejects_unknown_fields_and_missing_provider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_config_dir()?;
+        let unknown = dir.join("unknown.json");
+        std::fs::write(&unknown, r#"{"protocol":"gemini","mystery":true}"#)?;
+        let error = RuntimeConfig::load_from_path(&unknown, &HashMap::new(), true)
+            .err()
+            .ok_or("unknown field must fail")?;
+        assert!(matches!(&error, ConfigError::ConfigFile(_)));
+        assert!(error.to_string().contains("unknown config field: mystery"));
+
+        let no_provider = dir.join("no-provider.json");
+        std::fs::write(&no_provider, r#"{"model":"gemini-test"}"#)?;
+        let environment = HashMap::from([
+            ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+            ("GEMINI_API_KEY".to_owned(), "k".to_owned()),
+        ]);
+        let error = RuntimeConfig::load_from_path(&no_provider, &environment, false)
+            .err()
+            .ok_or("environment must not supply provider")?;
+        assert!(matches!(error, ConfigError::MissingProvider));
+        Ok(())
+    }
+
+    #[test]
+    fn config_file_supports_protocol_without_vendor_and_rejects_unknown_sections()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_config_dir()?;
+        let path = dir.join("protocol.json");
+        std::fs::write(
+            &path,
+            r#"{"protocol":"openai-chat","base_url":"http://127.0.0.1:8080/v1","model":"local"}"#,
+        )?;
+        let environment = HashMap::from([("OPENAI_API_KEY".to_owned(), "k".to_owned())]);
+        let config = RuntimeConfig::load_from_path(&path, &environment, false)?;
+        assert_eq!(config.provider_id(), ProviderId::OpenAiChat);
+
+        let bad = dir.join("bad-section.json");
+        std::fs::write(&bad, r#"{"protocol":"gemini","tui":{"mystery":true}}"#)?;
+        let error = RuntimeConfig::load_from_path(&bad, &environment, true)
+            .err()
+            .ok_or("unknown section field must fail")?;
+        assert!(matches!(&error, ConfigError::ConfigFile(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("unknown config section field: mystery")
+        );
+        Ok(())
+    }
+
+    /// 图片能力默认跟随模型目录，配置文件里的 models 覆盖可以显式修正。
+    #[test]
+    fn image_input_capability_follows_catalog_and_model_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unknown = RuntimeConfig::from_config_values(
+            &env(&[
+                ("protocol", "gemini"),
+                ("model", "custom-vision"),
+                ("GEMINI_API_KEY", "k"),
+            ]),
+            false,
+        )?;
+        assert!(!unknown.image_input_supported());
+        let overridden = RuntimeConfig::from_config_values(
+            &env(&[
+                ("protocol", "gemini"),
+                ("model", "custom-vision"),
+                ("GEMINI_API_KEY", "k"),
+                ("models", r#"{"gemini/custom-vision":{"image_input":true}}"#),
+            ]),
+            false,
+        )?;
+        assert!(overridden.image_input_supported());
+        let disabled = RuntimeConfig::from_config_values(
+            &env(&[
+                ("protocol", "gemini"),
+                ("model", "gemini-3.5-flash-lite"),
+                ("GEMINI_API_KEY", "k"),
+                (
+                    "models",
+                    r#"{"gemini/gemini-3.5-flash-lite":{"image_input":false}}"#,
+                ),
+            ]),
+            false,
+        )?;
+        assert!(!disabled.image_input_supported());
         Ok(())
     }
 

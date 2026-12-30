@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use dilu::config::RuntimeConfig;
 use dilu::runtime::RuntimeBackend;
-use dilu::tui::{BackendError, run_tui};
+use dilu::tui::{BackendError, TuiPreferences, run_tui_with_preferences};
 
 /// 环境变量快照（C18 单源）：main/run/tool-docs 三处入口共用同一收集
 /// 规则——仅收 UTF-8 可无损转换的键值（OsString 非法字节直接丢弃）。
@@ -33,7 +33,41 @@ fn run() -> Result<(), Box<dyn Error>> {
         dilu_sandbox::helper::run_helper();
     }
     // tool-docs 门禁双命令（ADR-0016 决策 2）：文档漂移即红，不进 TUI。
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path: Option<PathBuf> = None;
+    let mut lang_override: Option<String> = None;
+    let mut status_override: Option<String> = None;
+    let mut index = 0;
+    while index < raw_args.len() {
+        match raw_args[index].as_str() {
+            "--config" => {
+                let value = raw_args.get(index + 1).ok_or("--config requires a path")?;
+                config_path = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--lang" => {
+                let value = raw_args.get(index + 1).ok_or("--lang requires zh or en")?;
+                if value != "zh" && value != "en" {
+                    return Err(format!("invalid --lang value: {value} (expected zh or en)").into());
+                }
+                lang_override = Some(value.clone());
+                index += 2;
+            }
+            "--status" => {
+                let value = raw_args.get(index + 1).ok_or("--status requires a mode")?;
+                if !matches!(value.as_str(), "full" | "compact" | "minimal") {
+                    return Err(format!(
+                        "invalid --status value: {value} (expected full, compact, or minimal)"
+                    )
+                    .into());
+                }
+                status_override = Some(value.clone());
+                index += 2;
+            }
+            _ => break,
+        }
+    }
+    let args = raw_args[index..].to_vec();
     if args.first().map(String::as_str) == Some("tool-docs") {
         return tool_docs_command(args.get(1).map(String::as_str));
     }
@@ -49,25 +83,35 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     // `dilu run`（headless-runner D0）：显式子命令进入单次运行；无子命令仍进 TUI。
     if args.first().map(String::as_str) == Some("run") {
-        return run_command(&args[1..]);
+        return run_command(&args[1..], config_path.as_deref());
+    }
+    if !args.is_empty() {
+        return Err(format!("unknown argument: {}", args[0]).into());
     }
 
-    let variables = environment_variables();
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = load_config(config_path.as_deref(), false)?;
     let workspace = std::env::current_dir()?;
-    let (backend, mcp_warnings) = RuntimeBackend::new_with_mcp(
-        &config,
-        workspace,
-        variables
-            .get(dilu::instructions_compat::DILU_COMPAT_CLAUDE_ENV)
-            .map(String::as_str),
-    )?;
+    let (backend, mcp_warnings) = RuntimeBackend::new_with_mcp(&config, workspace)?;
     for warning in &mcp_warnings {
         // MCP 是增强面：连接失败不阻断启动，只提示（mcp-client D6）。
         eprintln!("dilu: warning: {warning}");
     }
-    run_tui(backend)?;
+    let language = lang_override.as_deref().or(config.tui_language());
+    let status_mode = status_override.as_deref().or(config.tui_status_mode());
+    run_tui_with_preferences(backend, TuiPreferences::from_config(language, status_mode))?;
     Ok(())
+}
+
+fn load_config(
+    path: Option<&std::path::Path>,
+    optional_credentials: bool,
+) -> Result<RuntimeConfig, Box<dyn Error>> {
+    let environment = environment_variables();
+    let config = match path {
+        Some(path) => RuntimeConfig::load_from_path(path, &environment, optional_credentials)?,
+        None => RuntimeConfig::load_default(&environment, optional_credentials)?,
+    };
+    Ok(config)
 }
 
 /// `dilu run` 的参数（headless-runner 1.3）：标准库手写解析。
@@ -217,7 +261,10 @@ fn write_jsonl_line_to(writer: &mut impl Write, value: &serde_json::Value) -> st
 /// `dilu run`：单次运行入口（headless-runner 2.1–3.3）。与 TUI 完全同一装配
 /// （RuntimeConfig / RuntimeBackend::new_with_mcp）；无审批消费者时 Ask 类动作
 /// 由 AgentLoop fail closed 立即拒绝并记审计。
-fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
+fn run_command(
+    args: &[String],
+    config_path: Option<&std::path::Path>,
+) -> Result<(), Box<dyn Error>> {
     let options = match parse_run_options(args) {
         Ok(options) => options,
         Err(error) => {
@@ -234,26 +281,14 @@ fn run_command(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     };
 
-    let mut variables = environment_variables();
-    // --session-file 覆盖 DILU_SESSION_FILE（headless-runner 4.2/D2）：先删环境
-    // 变量再装配 config，字段保持单一来源。
-    if options.session_file.is_some() {
-        variables.remove("DILU_SESSION_FILE");
-    }
-    let config = RuntimeConfig::from_env_map(&variables)?;
+    let config = load_config(config_path, false)?;
     let config = match options.session_file.as_ref() {
         Some(path) => config.with_session_file(Some(path.clone())),
         None => config,
     };
     let workspace = std::env::current_dir()?;
     // 装配失败发生在事件流开始前（D3）：错误走 stderr、非零退出。
-    let (mut backend, mcp_warnings) = match RuntimeBackend::new_with_mcp(
-        &config,
-        workspace,
-        variables
-            .get(dilu::instructions_compat::DILU_COMPAT_CLAUDE_ENV)
-            .map(String::as_str),
-    ) {
+    let (mut backend, mcp_warnings) = match RuntimeBackend::new_with_mcp(&config, workspace) {
         Ok(pair) => pair,
         Err(error) => {
             eprintln!("dilu run: {error}");
@@ -344,15 +379,8 @@ fn update_command() -> Result<(), Box<dyn Error>> {
 fn tool_docs_command(action: Option<&str>) -> Result<(), Box<dyn Error>> {
     const DOCS_PATH: &str = "docs/tools.md";
     let workspace = std::env::current_dir()?;
-    // 门禁必须看规范默认面：剥离面开关（DILU_CONTEXT_TOOLS / DILU_CODE_MODE /
-    // DILU_PROVIDER 等）与凭据，避免开发者本机环境误红/污染入库产物（评审 F2）；
-    // provider 缺 key 在 build_registry 内降级跳过（评审 F1，不产出定义）。
-    let mut variables: HashMap<String, String> = environment_variables()
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with("DILU_") && !name.ends_with("_API_KEY"))
-        .collect();
-    variables.insert("DILU_PROVIDER".to_owned(), "gemini".to_owned());
-    let config = RuntimeConfig::from_env_map_opt(&variables, true)?;
+    // 门禁只看规范默认面，不读取用户配置文件或凭据环境变量。
+    let config = RuntimeConfig::tool_docs()?;
     let registry = config.build_registry(&workspace)?;
     let generated = dilu_core::docs_gen::generate_tool_docs(&registry);
     match action {
@@ -622,18 +650,15 @@ mod tests {
         assert_eq!(error, "empty prompt");
     }
 
-    /// --session-file 覆盖 DILU_SESSION_FILE（headless-runner 4.2 优先级）。
+    /// --session-file 覆盖配置文件里的 session_file（headless-runner 4.2 优先级）。
     #[test]
     fn with_session_file_overrides_env_value() -> Result<(), Box<dyn std::error::Error>> {
         let variables = HashMap::from([
-            ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+            ("protocol".to_owned(), "gemini".to_owned()),
             ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
-            (
-                "DILU_SESSION_FILE".to_owned(),
-                "env/default.jsonl".to_owned(),
-            ),
+            ("session_file".to_owned(), "env/default.jsonl".to_owned()),
         ]);
-        let config = RuntimeConfig::from_env_map(&variables)?;
+        let config = RuntimeConfig::from_config_values(&variables, false)?;
         assert_eq!(
             config.session_file(),
             Some(std::path::Path::new("env/default.jsonl"))
@@ -650,14 +675,11 @@ mod tests {
     #[test]
     fn without_session_file_keeps_env_value() -> Result<(), Box<dyn std::error::Error>> {
         let variables = HashMap::from([
-            ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+            ("protocol".to_owned(), "gemini".to_owned()),
             ("GEMINI_API_KEY".to_owned(), "test-key".to_owned()),
-            (
-                "DILU_SESSION_FILE".to_owned(),
-                "env/default.jsonl".to_owned(),
-            ),
+            ("session_file".to_owned(), "env/default.jsonl".to_owned()),
         ]);
-        let config = RuntimeConfig::from_env_map(&variables)?;
+        let config = RuntimeConfig::from_config_values(&variables, false)?;
         assert_eq!(
             config.session_file(),
             Some(std::path::Path::new("env/default.jsonl"))

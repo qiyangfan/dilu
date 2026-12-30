@@ -652,6 +652,7 @@ pub fn apply_summary_overlays_with_projection(
                 ),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             });
             index = end + 1;
         } else if active
@@ -797,6 +798,7 @@ impl SummaryFallback {
             messages: vec![Message {
                 role: Role::System,
                 content,
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -1246,6 +1248,7 @@ impl ToolResultView {
         Message {
             role: Role::Tool,
             content,
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
         }
@@ -1424,6 +1427,7 @@ mod tests {
             content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1433,6 +1437,7 @@ mod tests {
             content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1450,6 +1455,7 @@ mod tests {
                 })
                 .collect(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1459,6 +1465,7 @@ mod tests {
             content: "result".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_owned()),
+            attachments: Vec::new(),
         }
     }
 
@@ -1971,24 +1978,28 @@ mod tests {
                     content: "please look at the failing build".to_owned(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 Message {
                     role: Role::Assistant,
                     content: "I inspected logs and found a missing import".to_owned(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
                 Message {
                     role: Role::Tool,
                     content: "error[E0432]: unresolved import".to_owned(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some("call_1".to_owned()),
+                    attachments: Vec::new(),
                 },
                 Message {
                     role: Role::User,
                     content: "long".repeat(120),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    attachments: Vec::new(),
                 },
             ],
             restoration: ContextRestoration::default(),
@@ -2057,6 +2068,7 @@ mod tests {
                 .to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }];
         let good = "kept error[E0432]: unresolved import in crates/dilu-core/src/agent.rs:857";
         assert!(verify_summary_retention(&source, &[], good));
@@ -2072,6 +2084,7 @@ mod tests {
                 .to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }];
         let bad = "the build failed somewhere in the core crate; retry later";
         assert!(!verify_summary_retention(&source, &[], bad));
@@ -2088,6 +2101,7 @@ mod tests {
             content: "see build/atlassian.log\nthe deploy failed with exit code 137".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }];
         let good = "kept build/atlassian.log; the deploy failed with exit code 137 as recorded";
         assert!(verify_summary_retention(&source, &[], good));
@@ -2103,6 +2117,7 @@ mod tests {
             content: "hello there".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }];
         assert!(verify_summary_retention(
             &source,
@@ -2154,6 +2169,7 @@ mod tests {
                 content: "retry the deployment".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             restoration: ContextRestoration::default(),
         };
@@ -2204,6 +2220,7 @@ mod tests {
                 content: "retry the deployment".to_owned(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             restoration: ContextRestoration::default(),
         };
@@ -2219,6 +2236,7 @@ mod tests {
             content: content.to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -2420,6 +2438,7 @@ mod tests {
                 content: "x".repeat(1_000),
                 tool_calls: Vec::new(),
                 tool_call_id: Some(format!("c{turn}")),
+                attachments: Vec::new(),
             });
         }
         view.push(assistant_message("final answer")); // 最新一条，永不折叠
@@ -2452,6 +2471,7 @@ mod tests {
                 content: content.clone(),
                 tool_calls: Vec::new(),
                 tool_call_id: Some(format!("g{turn}")),
+                attachments: Vec::new(),
             });
         }
         view.push(assistant_message(latest));

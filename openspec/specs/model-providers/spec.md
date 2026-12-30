@@ -78,6 +78,57 @@ The system SHALL expose provider and model identifiers plus declared capability,
 - **WHEN** a caller uses a custom compatible endpoint or model alias without an exact verifiable provider/model entry
 - **THEN** the registry reports context-window and pricing metadata as unknown
 
+### Requirement: Model metadata SHALL declare image input capability
+Model metadata SHALL explicitly declare whether a model accepts image input alongside its existing capabilities. Built-in catalog entries SHALL record image support from official provider documentation with a source and verification date. Custom endpoints SHALL be able to declare image input support or lack of support through user configuration. Models without a catalog entry or explicit declaration SHALL keep image input capability unknown rather than inferred from model name or provider.
+
+#### Scenario: Built-in catalog declares image support
+- **GIVEN** an image-capable model has an entry in the built-in catalog
+- **WHEN** its metadata is loaded
+- **THEN** it declares image input support together with the catalog source and verification date
+
+#### Scenario: Custom endpoint declares image capability
+- **GIVEN** a user configures image input support or lack of support for a custom endpoint model
+- **WHEN** the model metadata is loaded
+- **THEN** the explicit declaration overrides the absent catalog entry for capability validation
+
+#### Scenario: Unknown model capability stays unknown
+- **GIVEN** a model has no catalog entry and no explicit declaration
+- **WHEN** its metadata is loaded
+- **THEN** its image input capability remains unknown and is not guessed from its name or provider
+
+### Requirement: Provider adapters SHALL serialize image attachments natively
+For a user message containing image attachments, each supported provider adapter SHALL emit protocol-native image content blocks carrying the declared media type and base64 data, ordered after any non-empty text block and preserving attachment order. Requests without image attachments SHALL remain unchanged. An adapter that cannot represent images SHALL fail before sending instead of dropping attachments.
+
+#### Scenario: Anthropic Messages image request
+- **GIVEN** an image-capable Anthropic Messages model receives a user message with text and images
+- **WHEN** the adapter serializes the request
+- **THEN** the message content is a block array with the text block followed by image blocks using base64 sources with the declared media types
+
+#### Scenario: OpenAI Chat Completions image request
+- **GIVEN** an image-capable OpenAI Chat Completions or compatible model receives a user message with text and images
+- **WHEN** the adapter serializes the request
+- **THEN** the message content is a block array with the text block followed by image URL blocks carrying base64 data URLs in attachment order
+
+#### Scenario: OpenAI Responses image request
+- **GIVEN** an image-capable OpenAI Responses model receives a user message with text and images
+- **WHEN** the adapter serializes the request
+- **THEN** the input content is a block array with the input text block followed by input image blocks carrying base64 data URLs in attachment order
+
+#### Scenario: Gemini image request
+- **GIVEN** an image-capable Gemini model receives a user message with text and images
+- **WHEN** the adapter serializes the request
+- **THEN** the user parts contain the text part followed by inline data parts with the declared MIME types and base64 data in attachment order
+
+#### Scenario: Text-only request remains unchanged
+- **GIVEN** a request contains no image attachments
+- **WHEN** any provider adapter serializes it
+- **THEN** the serialized request body is identical to the behavior before image input support
+
+#### Scenario: Adapter cannot represent images
+- **GIVEN** a request contains image attachments and the selected adapter cannot serialize image content
+- **WHEN** the adapter is asked to serialize or send the request
+- **THEN** it returns an unsupported capability error before any network request and does not omit the images
+
 ### Requirement: Request body serialization is deterministic
 
 模型请求体的 JSON 序列化 SHALL 逐字节确定：同一请求对象在依赖图不变的前提下重复序列化产出的键序与内容一致。该确定性 SHALL 以显式声明的序列化库特性保证，不得依赖传递依赖的特性统一。
