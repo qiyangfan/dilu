@@ -23,20 +23,45 @@ pub fn collect_project_instructions(
     workspace: &Path,
     compat_env: Option<&str>,
 ) -> std::io::Result<String> {
+    collect_project_instructions_with_sources(workspace, compat_env).map(|loaded| loaded.text)
+}
+
+/// 一次读取同时返回拼好的指令正文与对应的相对文件路径，供 TUI 启动摘要展示；
+/// 摘要与模型实际拿到的内容来自同一次读取，不会出现读失败时仍列出文件的情况。
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct ProjectInstructions {
+    pub text: String,
+    pub sources: Vec<String>,
+}
+
+pub fn collect_project_instructions_with_sources(
+    workspace: &Path,
+    compat_env: Option<&str>,
+) -> std::io::Result<ProjectInstructions> {
     let root = locate_repository_root(workspace);
     let chain = directory_chain(&root, workspace);
     let compat_claude = compat_env.is_some_and(|value| value == "1");
 
     let mut sections = Vec::new();
+    let mut sources = Vec::new();
     for directory in chain {
-        if let Some(text) = read_instruction_for_level(&directory, compat_claude)? {
+        if let Some((path, text)) = read_instruction_for_level(&directory, compat_claude)? {
             // 空白文件跳过，不产生空段（评审 P2）。
             if !text.trim().is_empty() {
+                let shown = path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                sources.push(shown);
                 sections.push(text);
             }
         }
     }
-    Ok(sections.join("\n\n"))
+    Ok(ProjectInstructions {
+        text: sections.join("\n\n"),
+        sources,
+    })
 }
 
 /// 向上找最近的有 `.git` 的祖先目录；找不到返回 workspace 本身。
@@ -71,12 +96,14 @@ fn directory_chain(root: &Path, workspace: &Path) -> Vec<PathBuf> {
 fn read_instruction_for_level(
     directory: &Path,
     compat_claude: bool,
-) -> std::io::Result<Option<String>> {
-    if let Some(text) = read_truncated(&directory.join("AGENTS.md"))? {
-        return Ok(Some(text));
+) -> std::io::Result<Option<(PathBuf, String)>> {
+    let agents = directory.join("AGENTS.md");
+    if let Some(text) = read_truncated(&agents)? {
+        return Ok(Some((agents, text)));
     }
     if compat_claude {
-        return read_truncated(&directory.join(".claude").join("CLAUDE.md"));
+        let claude = directory.join(".claude").join("CLAUDE.md");
+        return Ok(read_truncated(&claude)?.map(|text| (claude, text)));
     }
     Ok(None)
 }

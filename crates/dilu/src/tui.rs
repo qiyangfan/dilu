@@ -1,4 +1,5 @@
 use std::io::{self, Stdout};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -17,21 +18,194 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, HorizontalAlignment, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 
 use dilu_core::agent::InterruptFlag;
 use dilu_core::usage::{
-    ContextWindowScope, CostKind, CostSummary, UsageRequest, UsageSnapshot, UsageStore,
-    UsageSummary, UsageTotals,
+    ContextWindowScope, CostKind, CostSummary, UsageRequest, UsageSnapshot, UsageStatus,
+    UsageStore, UsageSummary, UsageTotals,
 };
 use dilu_core::user_question::{
     UserQuestionAnswer, UserQuestionOutcome, UserQuestionPolicy, UserQuestionRequest,
     UserQuestionWaitMode,
 };
 
-use crate::SESSION_ERROR_TEXT;
 use crate::question_gate::{QuestionChannel, QuestionPrompt as IncomingQuestionPrompt};
+
+/// TUI 侧会话错误文案；runtime 的协议错误文本保持英文，避免影响 CLI 契约。
+const TUI_SESSION_ERROR_TEXT: &str = "会话出错，对话可能不完整。";
+
+/// TUI 用户可见语言：默认跟随系统，可用 DILU_LANG 或输入框 /lang 切换。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Locale {
+    #[default]
+    Zh,
+    En,
+}
+
+impl Locale {
+    fn text(self, zh: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
+        }
+    }
+
+    fn session_error_text(self) -> &'static str {
+        self.text(
+            TUI_SESSION_ERROR_TEXT,
+            "Session error; the conversation may be incomplete.",
+        )
+    }
+
+    fn detect() -> Self {
+        Self::resolve(
+            std::env::var("DILU_LANG").ok().as_deref(),
+            system_locale().as_deref(),
+        )
+    }
+
+    /// 显式 DILU_LANG 优先；auto/空/未知值回落到系统语言，未知系统语言默认英文。
+    fn resolve(override_value: Option<&str>, system_locale: Option<&str>) -> Self {
+        if let Some(value) = override_value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let lower = value.to_ascii_lowercase();
+            if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") {
+                return Self::Zh;
+            }
+            if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+                return Self::En;
+            }
+        }
+        match system_locale
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+        {
+            value if value.starts_with("zh") => Self::Zh,
+            _ => Self::En,
+        }
+    }
+}
+
+/// 读取系统界面语言：macOS 取 AppleLocale，其它平台取首个明确的 zh/en locale 环境变量。
+fn system_locale() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleLocale"])
+            .output()
+            && output.status.success()
+        {
+            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim().to_ascii_lowercase();
+            if value.starts_with("zh") || value.starts_with("en") {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LanguageCommand {
+    Toggle,
+    Set(Locale),
+    Invalid,
+}
+
+/// 只识别输入框整行的 /lang（或 /language）命令；不当作普通消息发给模型。
+fn parse_language_command(input: &str) -> Option<LanguageCommand> {
+    let mut parts = input.split_whitespace();
+    let command = parts.next()?;
+    if !command.eq_ignore_ascii_case("/lang") && !command.eq_ignore_ascii_case("/language") {
+        return None;
+    }
+    let Some(argument) = parts.next() else {
+        return Some(LanguageCommand::Toggle);
+    };
+    if parts.next().is_some() {
+        return Some(LanguageCommand::Invalid);
+    }
+    let argument = argument.to_ascii_lowercase();
+    match argument.as_str() {
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "cn" | "chinese" | "中文" => {
+            Some(LanguageCommand::Set(Locale::Zh))
+        }
+        "en" | "en-us" | "en_us" | "en-gb" | "english" | "英文" => {
+            Some(LanguageCommand::Set(Locale::En))
+        }
+        _ => Some(LanguageCommand::Invalid),
+    }
+}
+
+/// 状态栏短句随语言切换同步翻译；后端原始错误/会话文本保持原样。
+fn translate_status(status: &str, target: Locale, queued: usize) -> String {
+    let translated = match status {
+        "就绪" | "Ready" => target.text("就绪", "Ready"),
+        "处理中..." | "Working..." => target.text("处理中...", "Working..."),
+        "后端不可用。" | "Backend unavailable." => {
+            target.text("后端不可用。", "Backend unavailable.")
+        }
+        "需要批准。" | "Approval required." => target.text("需要批准。", "Approval required."),
+        "等待回答问题。" | "Waiting for answer." => {
+            target.text("等待回答问题。", "Waiting for answer.")
+        }
+        "正在打断..." | "Interrupting..." => target.text("正在打断...", "Interrupting..."),
+        "正在打断...（再按 Ctrl+C 退出）" | "Interrupting... (press Ctrl+C again to exit)" => {
+            target.text(
+                "正在打断...（再按 Ctrl+C 退出）",
+                "Interrupting... (press Ctrl+C again to exit)",
+            )
+        }
+        "正在打断，撤回已排队..." | "Interrupting, retract queued..." => {
+            target.text("正在打断，撤回已排队...", "Interrupting, retract queued...")
+        }
+        "正在打断，编辑已排队..." | "Interrupting, edit queued..." => {
+            target.text("正在打断，编辑已排队...", "Interrupting, edit queued...")
+        }
+        "会话出错，对话可能不完整。" | "Session error; the conversation may be incomplete." => {
+            target.session_error_text()
+        }
+        "请求失败。" | "Request failed." => target.text("请求失败。", "Request failed."),
+        _ if status.starts_with("处理中...（") || status.starts_with("Working... (") => {
+            return match target {
+                Locale::Zh => format!("处理中...（{queued} 条排队）"),
+                Locale::En => format!("Working... ({queued} queued)"),
+            };
+        }
+        _ => return status.to_owned(),
+    };
+    translated.to_owned()
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionResources {
+    pub project_instructions: Vec<String>,
+    pub skills: Vec<String>,
+    pub memory: bool,
+    pub mcp_servers: Vec<String>,
+    pub hooks: usize,
+    pub lsp: Option<String>,
+    pub trace: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionInfo {
+    pub model: String,
+    pub workspace: PathBuf,
+    pub resources: SessionResources,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BackendError {
@@ -124,6 +298,11 @@ pub trait ConversationBackend: Send + 'static {
     fn usage_store(&self) -> Option<Arc<UsageStore>> {
         None
     }
+
+    /// 当前模型与工作区；None 表示后端不提供会话元信息。
+    fn session_info(&self) -> Option<SessionInfo> {
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,11 +317,18 @@ enum BackendCommand {
     EditLastUser(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Notice {
+    Text(String),
+    Retracted(String),
+    BtwAnswer(String),
+}
+
 #[derive(Clone)]
 struct BackendResponse {
     result: Result<String, BackendError>,
     /// fork / export 动作的用户可读提示（成功与失败都给文本，System 行展示）。
-    notice: Option<String>,
+    notice: Option<Notice>,
     /// true = 真实模型回合（走 finish 收尾）；false = 动作响应（只推 notice，
     /// 不进 finish，防止空闲窗内吞掉已提交回合的回复）。
     turn: bool,
@@ -164,13 +350,22 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     let approval_channel = backend.approval_channel();
     let question_channel = backend.question_channel();
     let usage_store = backend.usage_store();
+    let session_info = backend.session_info();
+    let locale = Locale::detect();
+    let branch = session_info
+        .as_ref()
+        .and_then(|info| read_git_branch(&info.workspace, locale));
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
     let mut app = AppState {
+        locale,
+        status: locale.text("就绪", "Ready").to_string(),
         interrupt_handle: initial_interrupt,
         session_actions: session_actions.then_some(SessionActions),
         injection_queue,
         pending_approval: None,
         usage_store,
+        session_info,
+        branch,
         ..AppState::default()
     };
 
@@ -216,7 +411,7 @@ pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
 
 /// 非回合动作的延迟调用与通知变换：动作体在 match 末尾统一执行。
 type SideEffectCall<B> = Box<dyn FnOnce(&mut B) -> Result<String, String> + Send>;
-type NoticeTransform = Box<dyn FnOnce(&str) -> String + Send>;
+type NoticeTransform = Box<dyn FnOnce(&str) -> Notice + Send>;
 
 fn spawn_backend<B: ConversationBackend>(
     mut backend: B,
@@ -227,73 +422,67 @@ fn spawn_backend<B: ConversationBackend>(
         .name("dilu-tui-backend".to_string())
         .spawn(move || {
             for command in commands {
-                // 命令统一形态（收敛J）：turn 与非 turn 都是 (callable,
-                // transform, is_turn, clears_unpersisted) 四元组，单一出口组装。
-                let is_turn = matches!(command, BackendCommand::Prompt(_));
-                let (call, transform): (SideEffectCall<B>, NoticeTransform) = match command {
-                    BackendCommand::Prompt(prompt) => (
-                        // respond 的 BackendError 文本化进统一形态（收敛J）：
-                        // Err 文本走 notice 上屏，result 只作成败信号（同非 turn）。
-                        Box::new(move |b: &mut B| {
-                            b.respond(prompt).map_err(|error| match error {
-                                BackendError::Unavailable => {
-                                    String::from("The backend is unavailable.")
-                                }
-                                BackendError::Failed => {
-                                    String::from("The backend failed to handle this command.")
-                                }
-                                BackendError::ContextOverflow(detail) => detail,
-                            })
-                        }),
-                        Box::new(|text: &str| text.to_owned()) as NoticeTransform,
-                    ),
-                    BackendCommand::ForkLastUser => (
-                        Box::new(|b| b.fork_last_user_message()),
-                        Box::new(|text| text.to_owned()),
-                    ),
-                    BackendCommand::ExportTranscript => (
-                        Box::new(|b| b.export_transcript()),
-                        Box::new(|text| text.to_owned()),
-                    ),
-                    BackendCommand::Rewind => (
-                        Box::new(|b| b.rewind_conversation()),
-                        Box::new(|text| text.to_owned()),
-                    ),
-                    // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
-                    BackendCommand::RetractLastUser => (
-                        Box::new(|b| b.retract_last_message()),
-                        Box::new(|text| format!("Retracted: {text}")),
-                    ),
-                    BackendCommand::EditLastUser(content) => (
-                        Box::new(move |b| b.edit_last_message(content)),
-                        Box::new(|text| text.to_owned()),
-                    ),
-                    // 答案文本直接上屏（notice 模式），result 只作成败信号。
-                    BackendCommand::AskBtw(question) => (
-                        Box::new(|b| b.ask_btw(question)),
-                        Box::new(|answer| format!("[btw answer] {answer}")),
-                    ),
-                    BackendCommand::BringBackBtw => (
-                        Box::new(|b| b.bring_back_btw()),
-                        Box::new(|text| text.to_owned()),
-                    ),
-                };
-                let (result, notice) = match call(&mut backend) {
-                    Ok(text) => (Ok(text.clone()), Some(transform(&text))),
-                    Err(text) => (Err(BackendError::Failed), Some(text)),
-                };
-                let response = BackendResponse {
-                    result,
-                    notice,
-                    turn: is_turn,
-                    session_error: backend.is_session_error(),
-                    // turn 路 clear（收敛J 同口径）；非 turn 不触碰未持久化响应面。
-                    unpersisted_response: if is_turn {
-                        backend.take_unpersisted_response()
-                    } else {
-                        None
-                    },
-                    interrupt_handle: backend.interrupt_handle(),
+                let response = match command {
+                    BackendCommand::Prompt(prompt) => {
+                        let result = backend.respond(prompt);
+                        BackendResponse {
+                            result,
+                            // 回合结果只经 finish 投影为一条 Assistant/Error，不再额外生成 System 通知。
+                            notice: None,
+                            turn: true,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: backend.take_unpersisted_response(),
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
+                    command => {
+                        let (call, transform): (SideEffectCall<B>, NoticeTransform) = match command
+                        {
+                            BackendCommand::ForkLastUser => (
+                                Box::new(|b| b.fork_last_user_message()),
+                                Box::new(|text| Notice::Text(text.to_owned())),
+                            ),
+                            BackendCommand::ExportTranscript => (
+                                Box::new(|b| b.export_transcript()),
+                                Box::new(|text| Notice::Text(text.to_owned())),
+                            ),
+                            BackendCommand::Rewind => (
+                                Box::new(|b| b.rewind_conversation()),
+                                Box::new(|text| Notice::Text(text.to_owned())),
+                            ),
+                            // 打断已在键位处即时触发（UI 线程）；这里只执行撤回。
+                            BackendCommand::RetractLastUser => (
+                                Box::new(|b| b.retract_last_message()),
+                                Box::new(|text| Notice::Retracted(text.to_owned())),
+                            ),
+                            BackendCommand::EditLastUser(content) => (
+                                Box::new(move |b| b.edit_last_message(content)),
+                                Box::new(|text| Notice::Text(text.to_owned())),
+                            ),
+                            // 答案文本直接上屏（notice 模式），result 只作成败信号。
+                            BackendCommand::AskBtw(question) => (
+                                Box::new(|b| b.ask_btw(question)),
+                                Box::new(|answer| Notice::BtwAnswer(answer.to_owned())),
+                            ),
+                            BackendCommand::BringBackBtw => (
+                                Box::new(|b| b.bring_back_btw()),
+                                Box::new(|text| Notice::Text(text.to_owned())),
+                            ),
+                            BackendCommand::Prompt(_) => unreachable!("Prompt handled above"),
+                        };
+                        let (result, notice) = match call(&mut backend) {
+                            Ok(text) => (Ok(text.clone()), Some(transform(&text))),
+                            Err(text) => (Err(BackendError::Failed), Some(Notice::Text(text))),
+                        };
+                        BackendResponse {
+                            result,
+                            notice,
+                            turn: false,
+                            session_error: backend.is_session_error(),
+                            unpersisted_response: None,
+                            interrupt_handle: backend.interrupt_handle(),
+                        }
+                    }
                 };
                 if results.send(response).is_err() {
                     break;
@@ -327,11 +516,23 @@ fn drain_one_response(
     if response.turn {
         // 回合结果已到而问题仍待答，说明应答通道已不可用：立即取消结算，不悬挂面板。
         settle_question(app, UserQuestionOutcome::Cancelled);
+        app.refresh_branch();
     }
     if let Some(notice) = response.notice {
+        let content = match notice {
+            Notice::Text(text) => text,
+            Notice::Retracted(text) => match app.locale {
+                Locale::Zh => format!("已撤回：{text}"),
+                Locale::En => format!("Retracted: {text}"),
+            },
+            Notice::BtwAnswer(answer) => match app.locale {
+                Locale::Zh => format!("[旁问回答] {answer}"),
+                Locale::En => format!("[Side question] {answer}"),
+            },
+        };
         app.messages.push(UiMessage {
             role: MessageRole::System,
-            content: notice,
+            content,
         });
     }
     // 动作响应（fork/export/btw）不是回合：不进 finish，避免空闲窗内把
@@ -341,7 +542,7 @@ fn drain_one_response(
         if response.session_error {
             app.backend_available = false;
             app.queued.clear();
-            app.status = SESSION_ERROR_TEXT.to_string();
+            app.status = app.locale.session_error_text().to_string();
         }
         return;
     }
@@ -369,7 +570,10 @@ fn drain_backend_results(
                 if app.busy {
                     app.finish(Err(BackendError::Unavailable), false, None);
                 } else {
-                    app.status = "Backend unavailable.".to_string();
+                    app.status = app
+                        .locale
+                        .text("后端不可用。", "Backend unavailable.")
+                        .to_string();
                 }
                 return;
             }
@@ -394,7 +598,13 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             if let Some(handle) = app.interrupt_handle.as_ref() {
                 handle.trigger();
             }
-            app.status = "Interrupting... (Ctrl+C again to exit)".to_string();
+            app.status = app
+                .locale
+                .text(
+                    "正在打断...（再按 Ctrl+C 退出）",
+                    "Interrupting... (press Ctrl+C again to exit)",
+                )
+                .to_string();
             return;
         }
         app.exit_requested = true;
@@ -426,7 +636,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             if let Some(handle) = app.interrupt_handle.as_ref() {
                 handle.trigger();
             }
-            app.status = "Interrupting...".to_string();
+            app.status = app
+                .locale
+                .text("正在打断...", "Interrupting...")
+                .to_string();
         } else if app.usage_panel_open {
             app.usage_panel_open = false;
         }
@@ -437,7 +650,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             if let Some(handle) = app.interrupt_handle.as_ref() {
                 handle.trigger();
             }
-            app.status = "Interrupting...".to_string();
+            app.status = app
+                .locale
+                .text("正在打断...", "Interrupting...")
+                .to_string();
         }
         return;
     }
@@ -488,7 +704,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             && let Some(handle) = app.interrupt_handle.as_ref()
         {
             handle.trigger();
-            app.status = "Interrupting; retract queued...".to_string();
+            app.status = app
+                .locale
+                .text("正在打断，撤回已排队...", "Interrupting, retract queued...")
+                .to_string();
         }
         dispatch(app, commands, BackendCommand::RetractLastUser);
         return;
@@ -503,7 +722,10 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
             && let Some(handle) = app.interrupt_handle.as_ref()
         {
             handle.trigger();
-            app.status = "Interrupting; edit queued...".to_string();
+            app.status = app
+                .locale
+                .text("正在打断，编辑已排队...", "Interrupting, edit queued...")
+                .to_string();
         }
         let content = std::mem::take(&mut app.input);
         dispatch(app, commands, BackendCommand::EditLastUser(content));
@@ -530,7 +752,9 @@ fn handle_key(app: &mut AppState, key: KeyEvent, commands: &Sender<BackendComman
 
     match key.code {
         KeyCode::Enter => {
-            if let Some(prompt) = app.submit() {
+            if let Some(command) = parse_language_command(&app.input) {
+                app.apply_language_command(command);
+            } else if let Some(prompt) = app.submit() {
                 dispatch(app, commands, BackendCommand::Prompt(prompt));
             }
         }
@@ -556,24 +780,26 @@ fn render(frame: &mut Frame<'_>, app: &AppState) {
         .then_some(app.pending_question.as_ref())
         .flatten();
     let areas = layout_areas(area, app);
-    let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
+    let usage_status = app.usage_store.as_ref().map(|store| store.status());
 
-    render_header(frame, areas[0], app);
     render_transcript(frame, areas[1], app);
     if let Some(request) = approval_request {
-        render_approval_panel(frame, areas[2], request, app.approval_focus);
+        render_approval_panel_in(frame, areas[2], request, app.approval_focus, app.locale);
     } else if let Some(form) = question {
-        render_question_panel(frame, areas[2], form);
+        render_question_panel(frame, areas[2], form, app.locale);
     }
     render_input(frame, areas[3], app);
-    render_footer(frame, areas[4], app, snapshot.as_ref());
+    render_footer(frame, areas[4], app, usage_status.as_ref());
     if app.usage_panel_open {
-        render_usage_panel(
+        // 仅打开用量面板时克隆完整请求账；底栏逐帧只读常量体积摘要。
+        let snapshot = app.usage_store.as_ref().map(|store| store.snapshot());
+        render_usage_panel_in(
             frame,
             areas[1],
             snapshot.as_ref(),
             app.usage_scroll,
             app.busy,
+            app.locale,
         );
     }
 }
@@ -585,27 +811,14 @@ fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
         .then_some(app.pending_question.as_ref())
         .flatten();
     let decision_visible = approval_request.is_some() || question.is_some();
-    let footer_height = if decision_visible {
-        0
-    } else if area.height >= 8 && area.width >= 40 {
-        2
-    } else if area.height >= 7 && area.width >= 20 {
-        1
-    } else {
-        0
-    };
-    let input_height = if area.height >= 4 {
-        2
-    } else if area.height >= 2 {
-        1
-    } else {
-        0
-    };
-    let header_height = u16::from(area.height >= 3 && !decision_visible);
+    let footer_height = footer_height(area);
+    let input_height = composer_height(area);
+    // 去掉常驻顶栏：品牌只出现在空态，目录/分支/模型收进底栏。
+    let header_height = 0;
     let decision_height = if approval_request.is_some() {
         approval_panel_height(area, input_height, approval_request)
     } else if let Some(form) = question {
-        question_panel_height(area, input_height, form)
+        question_panel_height(area, input_height, form, app.locale)
     } else {
         0
     };
@@ -622,29 +835,65 @@ fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
     [areas[0], areas[1], areas[2], areas[3], areas[4]]
 }
 
-const QUESTION_NOTICE: &str =
-    "Answers are saved to the local session and sent to the current model.";
-
-fn question_panel_height(area: Rect, input_height: u16, form: &QuestionForm) -> u16 {
-    let question = form.current_question();
-    let prompt_rows = wrapped_rows(&question.question, area.width);
-    let notice_rows = wrapped_rows(QUESTION_NOTICE, area.width);
-    let content_rows = prompt_rows
-        .saturating_add(question.options.len())
-        .saturating_add(1) // Other
-        .saturating_add(1) // wait policy
-        .saturating_add(notice_rows);
-    let required = content_rows.saturating_add(2); // top border + controls
-    u16::try_from(required)
-        .unwrap_or(u16::MAX)
-        .min(area.height.saturating_sub(input_height))
+fn question_notice(locale: Locale) -> &'static str {
+    locale.text(
+        "回答会保存到本地会话并发送给当前模型。",
+        "Answers are saved to the local session and sent to the current model.",
+    )
 }
 
-fn question_policy_text(form: &QuestionForm) -> String {
+fn footer_height(area: Rect) -> u16 {
+    if area.height >= 10 && area.width >= 40 {
+        2
+    } else if area.height >= 6 && area.width >= 18 {
+        1
+    } else {
+        0
+    }
+}
+
+fn content_indent(width: u16) -> u16 {
+    if width >= 8 { 2 } else { 0 }
+}
+
+fn content_width(width: u16) -> u16 {
+    width.saturating_sub(content_indent(width)).max(1)
+}
+
+fn question_content_rows(width: u16, form: &QuestionForm, locale: Locale) -> usize {
+    let question = form.current_question();
+    let prompt_rows = wrapped_rows(&question.question, width);
+    let policy_rows = wrapped_rows(&question_policy_text(form, locale), width);
+    let notice_rows = wrapped_rows(question_notice(locale), width);
+    prompt_rows
+        .saturating_add(question.options.len())
+        .saturating_add(1) // Other
+        .saturating_add(policy_rows)
+        .saturating_add(notice_rows)
+}
+
+fn question_panel_height(
+    area: Rect,
+    input_height: u16,
+    form: &QuestionForm,
+    locale: Locale,
+) -> u16 {
+    let available = area
+        .height
+        .saturating_sub(input_height.saturating_add(footer_height(area)));
+    let content_rows = question_content_rows(content_width(area.width), form, locale);
+    let required = u16::try_from(content_rows.saturating_add(2)).unwrap_or(u16::MAX); // 标题 + 控制行
+    required.min(available)
+}
+
+fn question_policy_text(form: &QuestionForm, locale: Locale) -> String {
     match form.policy.mode {
-        UserQuestionWaitMode::WaitForever => {
-            "Wait policy: wait_forever (no timeout active)".to_string()
-        }
+        UserQuestionWaitMode::WaitForever => locale
+            .text(
+                "等待策略：永久等待（未启用超时）",
+                "Wait policy: wait forever (timeout disabled)",
+            )
+            .to_string(),
         UserQuestionWaitMode::RecommendedAfterTimeout => {
             let remaining = form.remaining_at(Instant::now());
             let seconds = if remaining.is_zero() {
@@ -654,44 +903,82 @@ fn question_policy_text(form: &QuestionForm) -> String {
                     .as_secs()
                     .saturating_add(u64::from(remaining.subsec_nanos() > 0))
             };
-            format!(
-                "Wait policy: recommended_after_timeout; time remaining: {:02}:{:02}",
-                seconds / 60,
-                seconds % 60
-            )
+            match locale {
+                Locale::Zh => format!(
+                    "等待策略：超时后采用推荐项；剩余 {:02}:{:02}",
+                    seconds / 60,
+                    seconds % 60
+                ),
+                Locale::En => format!(
+                    "Wait policy: use recommended on timeout; {:02}:{:02} remaining",
+                    seconds / 60,
+                    seconds % 60
+                ),
+            }
         }
     }
 }
 
-fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm) {
+fn question_confirm_label(locale: Locale, is_last: bool) -> &'static str {
+    if is_last {
+        locale.text("提交", "Submit")
+    } else {
+        locale.text("确认", "Confirm")
+    }
+}
+
+fn question_cancel_label(locale: Locale) -> &'static str {
+    locale.text("取消", "Cancel")
+}
+
+fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm, locale: Locale) {
     if area.height == 0 {
         return;
     }
     let question = form.current_question();
     let total = form.request.questions.len();
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(Span::styled(
-            format!("Question {}/{}", form.current + 1, total),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "▌ ",
+                Style::default()
+                    .fg(BRAND_ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                match locale {
+                    Locale::Zh => format!("问题 {}/{}", form.current + 1, total),
+                    Locale::En => format!("Question {}/{}", form.current + 1, total),
+                },
+                Style::default()
+                    .fg(BRAND_ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
 
-    let geometry = question_geometry(area, form);
+    let geometry = question_geometry_in(area, form, locale);
     let content = geometry.content;
     let content_bottom = content.y.saturating_add(content.height);
     let focused_style = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        .fg(BRAND_ACCENT)
+        .add_modifier(Modifier::BOLD);
     let normal_style = Style::default();
 
     if geometry.prompt_height > 0 {
+        let prompt: Vec<Line<'_>> =
+            wrap_to_width(&question.question, usize::from(content.width.max(1)))
+                .into_iter()
+                .map(Line::from)
+                .collect();
         frame.render_widget(
-            Paragraph::new(question.question.as_str()).wrap(Wrap { trim: false }),
+            Paragraph::new(prompt),
             Rect {
                 x: content.x,
                 y: content.y,
@@ -715,7 +1002,11 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm)
             if focused { "> " } else { "  " },
             if selected { "x" } else { " " },
             option.label,
-            if recommended { " (Recommended)" } else { "" }
+            if recommended {
+                locale.text("（推荐）", " (recommended)")
+            } else {
+                ""
+            }
         );
         let style = if focused { focused_style } else { normal_style };
         frame.render_widget(Paragraph::new(Span::styled(line, style)), *rect);
@@ -724,15 +1015,22 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm)
         let focused = form.focus == QuestionFocus::Fields && form.cursor == question.options.len();
         let has_text = !form.other.trim().is_empty();
         let shown = if form.other.is_empty() {
-            "<type your answer>"
+            locale.text("<输入回答>", "<type answer>")
         } else {
             form.other.as_str()
         };
-        let line = format!(
-            "{}[{}] Other: {shown}",
-            if focused { "> " } else { "  " },
-            if has_text { "x" } else { " " }
-        );
+        let line = match locale {
+            Locale::Zh => format!(
+                "{}[{}] 其他：{shown}",
+                if focused { "> " } else { "  " },
+                if has_text { "x" } else { " " }
+            ),
+            Locale::En => format!(
+                "{}[{}] Other: {shown}",
+                if focused { "> " } else { "  " },
+                if has_text { "x" } else { " " }
+            ),
+        };
         let style = if focused { focused_style } else { normal_style };
         frame.render_widget(Paragraph::new(Span::styled(line, style)), rect);
     }
@@ -742,21 +1040,34 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm)
         .saturating_add(geometry.prompt_height)
         .saturating_add(u16::try_from(question.options.len()).unwrap_or(u16::MAX))
         .saturating_add(1);
+    let policy_text = question_policy_text(form, locale);
+    let policy_rows = wrapped_rows(&policy_text, content.width);
     if meta_start < content_bottom {
+        let policy: Vec<Line<'_>> = wrap_to_width(&policy_text, usize::from(content.width.max(1)))
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::DarkGray))))
+            .collect();
         frame.render_widget(
-            Paragraph::new(question_policy_text(form)),
+            Paragraph::new(policy),
             Rect {
                 x: content.x,
                 y: meta_start,
                 width: content.width,
-                height: 1,
+                height: u16::try_from(policy_rows)
+                    .unwrap_or(u16::MAX)
+                    .min(content_bottom.saturating_sub(meta_start)),
             },
         );
     }
-    let notice_start = meta_start.saturating_add(1);
+    let notice_start = meta_start.saturating_add(u16::try_from(policy_rows).unwrap_or(u16::MAX));
     if notice_start < content_bottom {
+        let notice: Vec<Line<'_>> =
+            wrap_to_width(question_notice(locale), usize::from(content.width.max(1)))
+                .into_iter()
+                .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::DarkGray))))
+                .collect();
         frame.render_widget(
-            Paragraph::new(QUESTION_NOTICE).wrap(Wrap { trim: false }),
+            Paragraph::new(notice),
             Rect {
                 x: content.x,
                 y: notice_start,
@@ -766,18 +1077,19 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm)
         );
     }
 
-    if area.height >= 2 && area.width > 0 {
-        let is_last = form.is_last_question();
-        let confirm_label = if is_last { "Submit" } else { "Confirm" };
+    if let Some(confirm_rect) = geometry.confirm
+        && area.width > 0
+    {
+        let confirm_label = question_confirm_label(locale, form.is_last_question());
         let confirm_style = if form.focus == QuestionFocus::Confirm {
             focused_style
         } else {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(BRAND_ACCENT)
         };
         let cancel_style = if form.focus == QuestionFocus::Cancel {
             focused_style
         } else {
-            Style::default().fg(Color::Cyan)
+            Style::default().fg(Color::Gray)
         };
         let confirm_text = format!(
             "{}{confirm_label}",
@@ -788,91 +1100,169 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm)
             }
         );
         let cancel_text = format!(
-            "{}Cancel",
+            "{}{}",
             if form.focus == QuestionFocus::Cancel {
                 "> "
             } else {
                 "  "
-            }
+            },
+            question_cancel_label(locale)
         );
-        let (confirm_rect, _) = question_control_rects(area, is_last);
-        let leading = usize::from(confirm_rect.x.saturating_sub(area.x));
+        let controls = Rect::new(area.x, confirm_rect.y, area.width, 1);
+        let leading = usize::from(confirm_rect.x.saturating_sub(controls.x));
         let line = Line::from(vec![
             Span::raw(" ".repeat(leading)),
             Span::styled(confirm_text, confirm_style),
             Span::raw("  "),
             Span::styled(cancel_text, cancel_style),
         ]);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect {
-                x: area.x,
-                y: area.y.saturating_add(area.height.saturating_sub(1)),
-                width: area.width,
-                height: 1,
-            },
-        );
+        frame.render_widget(Paragraph::new(line), controls);
     }
+}
+
+fn request_row_count(request: &str, width: u16) -> usize {
+    wrapped_rows(request, width)
 }
 
 fn approval_panel_height(area: Rect, input_height: u16, request: Option<&str>) -> u16 {
     let Some(request) = request else {
         return 0;
     };
-    let content_width = usize::from(area.width.max(1));
-    let request_rows = request
-        .lines()
-        .map(|line| Line::from(line).width().max(1).div_ceil(content_width))
-        .sum::<usize>()
-        .max(1);
+    let available = area
+        .height
+        .saturating_sub(input_height.saturating_add(footer_height(area)));
+    let request_rows = request_row_count(request, content_width(area.width));
     let required_height = u16::try_from(request_rows.saturating_add(2)).unwrap_or(u16::MAX);
-    required_height.min(area.height.saturating_sub(input_height))
+    required_height.min(available)
 }
 
-fn render_approval_panel(frame: &mut Frame<'_>, area: Rect, request: &str, focus: ApprovalFocus) {
+fn approval_action_row(area: Rect) -> Option<Rect> {
+    (area.height >= 2).then_some(Rect {
+        x: area.x,
+        y: area.y.saturating_add(area.height.saturating_sub(1)),
+        width: area.width,
+        height: 1,
+    })
+}
+
+fn display_width(text: &str) -> u16 {
+    u16::try_from(Line::from(text).width()).unwrap_or(u16::MAX)
+}
+
+fn approval_button_width(locale: Locale) -> u16 {
+    // 两个按钮共用宽度，取较长文案；前缀 2 列 + 文案宽度 + 尾部 1 列。
+    let label = display_width(locale.text("拒绝", "Deny"))
+        .max(display_width(locale.text("批准", "Approve")));
+    3u16.saturating_add(label)
+}
+
+fn approval_action_regions_in(area: Rect, locale: Locale) -> (Rect, Rect) {
+    let button_width = approval_button_width(locale);
+    const GAP: u16 = 1;
+    let full_width = button_width.saturating_mul(2).saturating_add(GAP);
+    let row_width = area.width.min(full_width);
+    let row_x = area
+        .x
+        .saturating_add(area.width.saturating_sub(row_width) / 2);
+    let deny_width = row_width.min(button_width);
+    let approve_width = row_width
+        .saturating_sub(button_width + GAP)
+        .min(button_width);
+    (
+        Rect {
+            x: row_x,
+            y: area.y,
+            width: deny_width,
+            height: area.height,
+        },
+        Rect {
+            x: row_x.saturating_add(button_width + GAP),
+            y: area.y,
+            width: approve_width,
+            height: area.height,
+        },
+    )
+}
+
+#[cfg(test)]
+fn approval_action_regions(area: Rect) -> (Rect, Rect) {
+    approval_action_regions_in(area, Locale::Zh)
+}
+
+fn render_approval_panel_in(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    request: &str,
+    focus: ApprovalFocus,
+    locale: Locale,
+) {
     if area.height == 0 {
         return;
     }
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(Span::styled(
-            "Approval",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "▌ ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                locale.text("批准请求", "Approval required"),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
 
-    let action_height = u16::from(area.height >= 2);
+    let action_area = approval_action_row(area);
+    let action_height = u16::from(action_area.is_some());
+    let indent = content_indent(area.width);
     let request_area = Rect {
-        x: area.x,
+        x: area.x.saturating_add(indent),
         y: area.y.saturating_add(1),
-        width: area.width,
+        width: area.width.saturating_sub(indent),
         height: area.height.saturating_sub(1 + action_height),
     };
     if request_area.height > 0 {
-        frame.render_widget(
-            Paragraph::new(request).wrap(Wrap { trim: false }),
-            request_area,
-        );
+        let request_lines: Vec<Line<'_>> =
+            wrap_to_width(request, usize::from(request_area.width.max(1)))
+                .into_iter()
+                .map(Line::from)
+                .collect();
+        frame.render_widget(Paragraph::new(request_lines), request_area);
     }
-    if let Some(action_area) = approval_action_row(area) {
+    if let Some(action_area) = action_area {
         let focused_style = Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
         let normal_style = Style::default().fg(Color::Yellow);
-        let deny = if focus == ApprovalFocus::Deny {
-            "> Deny"
-        } else {
-            "  Deny"
-        };
-        let approve = if focus == ApprovalFocus::Approve {
-            "> Approve"
-        } else {
-            "  Approve"
-        };
+        let deny_label = locale.text("拒绝", "Deny");
+        let approve_label = locale.text("批准", "Approve");
+        let deny = format!(
+            "{}{deny_label} ",
+            if focus == ApprovalFocus::Deny {
+                "> "
+            } else {
+                "  "
+            }
+        );
+        let approve = format!(
+            "{}{approve_label} ",
+            if focus == ApprovalFocus::Approve {
+                "> "
+            } else {
+                "  "
+            }
+        );
         let actions = Line::from(vec![
             Span::styled(
                 deny,
@@ -899,38 +1289,6 @@ fn render_approval_panel(frame: &mut Frame<'_>, area: Rect, request: &str, focus
     }
 }
 
-fn approval_action_row(area: Rect) -> Option<Rect> {
-    (area.height >= 2).then_some(Rect {
-        x: area.x,
-        y: area.y.saturating_add(area.height.saturating_sub(1)),
-        width: area.width,
-        height: 1,
-    })
-}
-
-fn approval_action_regions(area: Rect) -> (Rect, Rect) {
-    let row_width = area.width.min(16);
-    let row_x = area
-        .x
-        .saturating_add(area.width.saturating_sub(row_width) / 2);
-    let deny_width = row_width.min(6);
-    let approve_width = row_width.saturating_sub(7).min(9);
-    (
-        Rect {
-            x: row_x,
-            y: area.y,
-            width: deny_width,
-            height: area.height,
-        },
-        Rect {
-            x: row_x.saturating_add(7),
-            y: area.y,
-            width: approve_width,
-            height: area.height,
-        },
-    )
-}
-
 fn point_in_rect(rect: Rect, column: u16, row: u16) -> bool {
     rect.width > 0
         && rect.height > 0
@@ -940,7 +1298,470 @@ fn point_in_rect(rect: Rect, column: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+const BRAND_ACCENT: Color = Color::LightBlue;
+
+/// 直接读取 `.git/HEAD`，避免每帧或每次重绘启动 git 子进程。
+/// 从 workspace 向上查找仓库根，兼容从仓库子目录启动与 worktree 的 `gitdir:` 文件。
+fn read_git_branch(workspace: &Path, locale: Locale) -> Option<String> {
+    let mut current = Some(workspace);
+    while let Some(directory) = current {
+        let dot_git = directory.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let target = content.trim().strip_prefix("gitdir:")?.trim();
+            let path = Path::new(target);
+            Some(if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                directory.join(path)
+            })
+        } else {
+            None
+        };
+        if let Some(git_dir) = git_dir {
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            return parse_git_head(&head, locale);
+        }
+        current = directory.parent();
+    }
+    None
+}
+
+fn parse_git_head(head: &str, locale: Locale) -> Option<String> {
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        let reference = reference.trim();
+        return Some(
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_string(),
+        );
+    }
+    let short = head.get(..head.len().min(7))?;
+    (!short.is_empty()).then(|| format!("{}{short}", locale.text("分离@", "detached@")))
+}
+
+fn display_workspace(workspace: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if let Ok(relative) = workspace.strip_prefix(&home) {
+            return if relative.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", relative.display())
+            };
+        }
+    }
+    workspace.display().to_string()
+}
+
+/// 输入区平时是细线 + 单行编辑器；空间不足时只保留单行。
+fn composer_height(area: Rect) -> u16 {
+    if area.height >= 9 && area.width >= 30 {
+        2
+    } else {
+        u16::from(area.height >= 2)
+    }
+}
+
+fn text_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn wrap_to_width(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut rows = Vec::new();
+    for logical in text.split('\n') {
+        let mut current = String::new();
+        let mut used = 0usize;
+        for ch in logical.chars() {
+            let mut buf = [0u8; 4];
+            let char_width = text_width(ch.encode_utf8(&mut buf));
+            if used > 0 && used.saturating_add(char_width) > width {
+                rows.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used = used.saturating_add(char_width);
+        }
+        rows.push(current);
+    }
+    rows
+}
+
+const USER_MESSAGE_BG: Color = Color::Rgb(32, 48, 68);
+const USER_MESSAGE_FG: Color = Color::Rgb(228, 236, 246);
+
+fn user_message_style() -> Style {
+    Style::default().fg(USER_MESSAGE_FG).bg(USER_MESSAGE_BG)
+}
+
+fn section_line_in(label: &'static str, value: String, width: usize) -> Vec<Line<'static>> {
+    let prefix = format!("  [{label}] ");
+    let prefix_width = text_width(&prefix);
+    let value_width = width.saturating_sub(prefix_width).max(1);
+    let rows = wrap_to_width(&value, value_width);
+    let mut lines = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(prefix.clone(), Style::default().fg(Color::DarkGray)),
+                Span::styled(row, Style::default().fg(Color::Gray)),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("{}{row}", " ".repeat(prefix_width)),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+    lines
+}
+
+fn resource_summary_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let Some(info) = app.session_info.as_ref() else {
+        return Vec::new();
+    };
+    let locale = app.locale;
+    let resources = &info.resources;
+    let mut lines = Vec::new();
+    let mut context = resources.project_instructions.clone();
+    if resources.memory {
+        context.push(locale.text("记忆", "memory").to_string());
+    }
+    if resources.trace {
+        context.push(locale.text("跟踪", "trace").to_string());
+    }
+    if !context.is_empty() {
+        lines.extend(section_line_in(
+            locale.text("上下文", "Context"),
+            context.join(" · "),
+            width,
+        ));
+    }
+    if !resources.skills.is_empty() {
+        lines.extend(section_line_in(
+            locale.text("技能", "Skills"),
+            resources.skills.join(" · "),
+            width,
+        ));
+    }
+    let mut extensions = resources.mcp_servers.clone();
+    if let Some(lsp) = resources.lsp.as_ref() {
+        extensions.push(format!("LSP {lsp}"));
+    }
+    if resources.hooks > 0 {
+        extensions.push(format!(
+            "{}{}",
+            resources.hooks,
+            locale.text(" 个钩子", " hooks")
+        ));
+    }
+    if !extensions.is_empty() {
+        lines.extend(section_line_in(
+            locale.text("扩展", "Extensions"),
+            extensions.join(" · "),
+            width,
+        ));
+    }
+    lines
+}
+
+fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let mut transcript = Vec::new();
+    let width = usize::from(area.width.max(1));
+    for message in &app.messages {
+        match message.role {
+            MessageRole::User => {
+                transcript.push(Line::from(""));
+                let inner = width.saturating_sub(2).max(1);
+                for row in wrap_to_width(&message.content, inner) {
+                    let used = text_width(&row);
+                    let pad = width.saturating_sub(used.saturating_add(1));
+                    transcript.push(Line::from(Span::styled(
+                        format!(" {row}{}", " ".repeat(pad)),
+                        user_message_style(),
+                    )));
+                }
+            }
+            MessageRole::Assistant => {
+                transcript.push(Line::from(""));
+                let inner = width.saturating_sub(2).max(1);
+                for row in wrap_to_width(&message.content, inner) {
+                    transcript.push(Line::from(Span::styled(
+                        format!("  {row}"),
+                        Style::default(),
+                    )));
+                }
+            }
+            role => {
+                transcript.push(Line::from(""));
+                let role_style = Style::default()
+                    .fg(role.color())
+                    .add_modifier(Modifier::BOLD);
+                let bar = matches!(role, MessageRole::Queued | MessageRole::BtwQuestion);
+                let mut header = Vec::new();
+                if bar {
+                    header.push(Span::styled("▌ ", role_style));
+                } else {
+                    header.push(Span::raw("  "));
+                }
+                header.push(Span::styled(format!("{} ", role.icon()), role_style));
+                header.push(Span::styled(role.label_in(app.locale), role_style));
+                transcript.push(Line::from(header));
+                let content_style = role.content_style();
+                let inner = width.saturating_sub(3).max(1);
+                transcript.extend(
+                    wrap_to_width(&message.content, inner)
+                        .into_iter()
+                        .map(|line| Line::from(Span::styled(format!("   {line}"), content_style))),
+                );
+            }
+        }
+    }
+    if app.messages.is_empty() {
+        if area.height >= 6 {
+            let mut hero = vec![
+                Line::from(vec![
+                    Span::styled(
+                        "  ◆ ",
+                        Style::default()
+                            .fg(BRAND_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "dilu",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    app.locale
+                        .text("    终端 AI 编程助手", "    Terminal AI coding assistant"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(""),
+            ];
+            let resources = resource_summary_lines(app, width);
+            if !resources.is_empty() {
+                hero.extend(resources);
+                hero.push(Line::from(""));
+            }
+            hero.push(Line::from(Span::styled(
+                app.locale.text(
+                    "  在下方输入一条消息开始。",
+                    "  Type a message below to get started.",
+                ),
+                Style::default().fg(Color::Gray),
+            )));
+            transcript = hero;
+        } else {
+            transcript = vec![Line::from(Span::styled(
+                app.locale.text(
+                    "在下方输入消息开始。",
+                    "Type a message below to get started.",
+                ),
+                Style::default().fg(Color::DarkGray),
+            ))];
+        }
+    }
+    let content_height = usize::from(area.height);
+    // 所有正文都已按可视宽度预换行，行数即真实显示行数，滚动可精确停在最新内容。
+    let scroll = u16::try_from(transcript.len().saturating_sub(content_height)).unwrap_or(u16::MAX);
+    let paragraph = Paragraph::new(transcript);
+    frame.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let accent = if app.busy || app.pending_approval.is_some() {
+        Color::Yellow
+    } else {
+        BRAND_ACCENT
+    };
+    let field_y = if area.height >= 2 {
+        let rule = "─".repeat(usize::from(area.width));
+        frame.render_widget(
+            Paragraph::new(Span::styled(rule, Style::default().fg(Color::DarkGray))),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+        );
+        area.y.saturating_add(1)
+    } else {
+        area.y
+    };
+    let (field_x, field_width) = if area.width >= 6 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    "❯ ",
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                ),
+            ])),
+            Rect {
+                x: area.x,
+                y: field_y,
+                width: 4,
+                height: 1,
+            },
+        );
+        (area.x.saturating_add(4), area.width.saturating_sub(4))
+    } else {
+        (area.x, area.width)
+    };
+    let (input_line, input_style) = if app.input.is_empty() {
+        (
+            if field_width >= 2 {
+                format!("▏{}", app.locale.text("输入消息...", "Type a message..."))
+            } else {
+                String::new()
+            },
+            Style::default().fg(Color::DarkGray),
+        )
+    } else {
+        let mut line = app.input.clone();
+        if field_width >= 2 {
+            line.push('▏');
+        }
+        (line, Style::default())
+    };
+    let scroll = if field_width == 0 {
+        0
+    } else {
+        u16::try_from(
+            Line::from(input_line.as_str())
+                .width()
+                .saturating_sub(usize::from(field_width)),
+        )
+        .unwrap_or(u16::MAX)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(input_line, input_style)).scroll((0, scroll)),
+        Rect {
+            x: field_x,
+            y: field_y,
+            width: field_width,
+            height: 1,
+        },
+    );
+}
+
+fn compact_count(value: u64) -> String {
+    if value < 1_000 {
+        value.to_string()
+    } else if value < 1_000_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else if value < 1_000_000_000 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    } else {
+        format!("{:.1}B", value as f64 / 1_000_000_000.0)
+    }
+}
+
+fn status_metric_spans_in(status: Option<&UsageStatus>, locale: Locale) -> Vec<Span<'static>> {
+    let metric = |label: &'static str, value: String| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(format!("{label} "), Style::default().fg(Color::DarkGray)),
+            Span::styled(value, Style::default().fg(Color::Gray)),
+        ]
+    };
+    let input = status.and_then(|status| status.input_tokens);
+    let output = status.and_then(|status| status.output_tokens);
+    let cache = status.and_then(
+        |status| match (status.cache_read_tokens, status.input_tokens) {
+            (Some(read), Some(input)) if input > 0 => {
+                Some(format!("{:.1}%", read as f64 / input as f64 * 100.0))
+            }
+            (Some(read), _) => Some(compact_count(read)),
+            _ => None,
+        },
+    );
+    let reasoning = status.and_then(|status| status.reasoning_tokens);
+    let speed = status.and_then(|status| status.latest_output_tokens_per_second);
+    let context = status.and_then(|status| {
+        status
+            .latest_input_window_ratio
+            .map(|ratio| format!("{:.1}%", ratio * 100.0))
+            .or_else(|| {
+                status
+                    .latest_context_window
+                    .map(|window| compact_count(u64::from(window)))
+            })
+    });
+    let dash = || "—".to_string();
+    let mut pieces = Vec::new();
+    if let Some(context) = context {
+        pieces.push(metric(locale.text("上下文", "Ctx"), context));
+    }
+    pieces.push(metric(
+        locale.text("输入", "In"),
+        input.map(compact_count).unwrap_or_else(dash),
+    ));
+    pieces.push(metric(
+        locale.text("输出", "Out"),
+        output.map(compact_count).unwrap_or_else(dash),
+    ));
+    pieces.push(metric(
+        locale.text("缓存", "Cache"),
+        cache.unwrap_or_else(dash),
+    ));
+    pieces.push(metric(
+        locale.text("思考", "Reason"),
+        reasoning.map(compact_count).unwrap_or_else(dash),
+    ));
+    pieces.push(metric(
+        locale.text("速率", "Speed"),
+        speed
+            .map(|rate| format!("{rate:.1} tok/s"))
+            .unwrap_or_else(dash),
+    ));
+    let mut spans = Vec::new();
+    for (index, piece) in pieces.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
+        spans.extend(piece);
+    }
+    spans
+}
+
+fn status_model_spans_in(app: &AppState) -> Vec<Span<'static>> {
+    let model = app
+        .session_info
+        .as_ref()
+        .map(|info| info.model.clone())
+        .unwrap_or_else(|| app.locale.text("未提供", "not provided").to_string());
+    vec![
+        Span::styled(
+            "◆ ",
+            Style::default()
+                .fg(BRAND_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            model,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+fn status_left_spans_in(app: &AppState) -> Vec<Span<'static>> {
     let (dot, dot_color) = if app.exit_requested {
         ("○", Color::DarkGray)
     } else if !app.backend_available {
@@ -950,190 +1771,154 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
     } else {
         ("●", Color::Green)
     };
-    let status = Span::styled(
-        app.status.as_str(),
-        Style::default()
-            .fg(if app.busy { Color::Yellow } else { Color::Gray })
-            .add_modifier(Modifier::BOLD),
-    );
-    let line = if area.width < 30 {
-        Line::from(vec![
-            Span::styled(dot, Style::default().fg(dot_color)),
-            Span::raw(" "),
-            status,
-        ])
+    let workspace = app
+        .session_info
+        .as_ref()
+        .map(|info| display_workspace(&info.workspace))
+        .unwrap_or_else(|| "—".to_string());
+    let branch = app.branch.clone().unwrap_or_else(|| "—".to_string());
+    let branch_color = if app.branch.is_some() {
+        Color::Green
     } else {
-        Line::from(vec![
-            Span::styled(
-                " dilu ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(dot, Style::default().fg(dot_color)),
-            Span::raw(" "),
-            status,
-        ])
+        Color::DarkGray
     };
-    frame.render_widget(Paragraph::new(line), area);
+    vec![
+        Span::styled(dot, Style::default().fg(dot_color)),
+        Span::raw(" "),
+        Span::styled(
+            app.status.clone(),
+            Style::default()
+                .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(workspace, Style::default().fg(Color::Gray)),
+        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(branch, Style::default().fg(branch_color)),
+    ]
 }
 
-fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let mut transcript = vec![Line::from(Span::styled(
-        "Conversation",
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-    ))];
-    for message in &app.messages {
-        transcript.push(Line::from(""));
-        transcript.push(Line::from(vec![
-            Span::styled(
-                format!("{} ", message.role.icon()),
-                Style::default()
-                    .fg(message.role.color())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                message.role.label(),
-                Style::default()
-                    .fg(message.role.color())
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        let content_style = message.role.content_style();
-        transcript.extend(
-            message
-                .content
-                .lines()
-                .map(|line| Line::from(Span::styled(format!("  {line}"), content_style))),
-        );
+fn footer_hints_in(app: &AppState) -> &'static str {
+    let locale = app.locale;
+    if app.exit_requested {
+        locale.text(
+            "正在完成当前回合并退出...",
+            "Finishing the current turn and exiting...",
+        )
+    } else if app.pending_approval.is_some() {
+        locale.text("y 批准 · n / Esc 拒绝", "y approve · n / Esc deny")
+    } else if app.usage_panel_open && app.busy {
+        locale.text(
+            "Esc 打断 · Ctrl+O 关闭 · 方向键滚动",
+            "Esc interrupt · Ctrl+O close · arrows scroll",
+        )
+    } else if app.usage_panel_open {
+        locale.text(
+            "Ctrl+O / Esc 关闭 · 方向键滚动",
+            "Ctrl+O / Esc close · arrows scroll",
+        )
+    } else if app.busy {
+        locale.text(
+            "Esc 打断 · Ctrl+C 打断 / 退出 · Enter 排队 · Ctrl+O 用量",
+            "Esc interrupt · Ctrl+C interrupt / exit · Enter queue · Ctrl+O usage",
+        )
+    } else {
+        locale.text(
+            "Enter 发送 · Ctrl+C 退出 · Ctrl+O 用量 · Ctrl+D 退出",
+            "Enter send · Ctrl+C exit · Ctrl+O usage · Ctrl+D exit",
+        )
     }
-    if app.messages.is_empty() {
-        transcript.push(Line::from(Span::styled(
-            "  Start a conversation by typing below.",
-            Style::default().fg(Color::DarkGray),
-        )));
+}
+
+fn footer_hint_short_in(app: &AppState) -> &'static str {
+    let locale = app.locale;
+    if app.exit_requested {
+        locale.text("正在退出...", "Exiting...")
+    } else if app.pending_approval.is_some() {
+        locale.text("y 批准 · n 拒绝", "y approve · n deny")
+    } else if app.usage_panel_open {
+        locale.text("Esc 关闭", "Esc close")
+    } else if app.busy {
+        locale.text("Esc 打断 · Enter 排队", "Esc interrupt · Enter queue")
+    } else {
+        locale.text("Enter 发送 · Ctrl+O 用量", "Enter send · Ctrl+O usage")
     }
-    let content_width = usize::from(area.width.max(1));
-    let content_height = usize::from(area.height);
-    let total_lines = transcript
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(content_width))
-        .sum::<usize>();
-    let scroll = u16::try_from(total_lines.saturating_sub(content_height)).unwrap_or(u16::MAX);
-    frame.render_widget(
-        Paragraph::new(transcript)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        area,
-    );
 }
 
-fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let input_width = usize::from(area.width);
-    // 插入符占 1 列：可视宽只剩 1 列时它会把提示词结尾完全挤出去，此时不追加；
-    // 其余宽度照常追加，滚动量保持结尾 + 插入符可见。
-    let (input_line, input_style, border_color, title) = if app.input.is_empty() {
-        (
-            if input_width >= 2 {
-                "▏Type a message...".to_string()
-            } else {
-                String::new()
-            },
-            Style::default().fg(Color::DarkGray),
-            if app.busy || app.pending_approval.is_some() {
-                Color::Yellow
-            } else {
-                Color::Cyan
-            },
-            " Prompt ",
-        )
-    } else {
-        let mut line = app.input.clone();
-        if input_width >= 2 {
-            line.push('▏');
-        }
-        (
-            line,
-            Style::default(),
-            if app.busy || app.pending_approval.is_some() {
-                Color::Yellow
-            } else {
-                Color::Cyan
-            },
-            " Prompt ",
-        )
-    };
-    let input_scroll = if input_width == 0 {
-        0
-    } else {
-        u16::try_from(
-            Line::from(input_line.as_str())
-                .width()
-                .saturating_sub(input_width),
-        )
-        .unwrap_or(u16::MAX)
-    };
-    let block = if area.height > 1 {
-        Block::default()
-            .borders(Borders::TOP)
-            .border_type(BorderType::Plain)
-            .border_style(Style::default().fg(border_color))
-            .title(Span::styled(
-                title,
-                Style::default()
-                    .fg(border_color)
-                    .add_modifier(Modifier::BOLD),
-            ))
-    } else {
-        Block::default()
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(input_line, input_style))
-            .block(block)
-            .scroll((0, input_scroll)),
-        area,
-    );
+fn footer_hints_visible(app: &AppState) -> bool {
+    app.exit_requested || app.pending_approval.is_some() || app.usage_panel_open || app.busy
 }
 
-fn render_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &AppState,
-    snapshot: Option<&UsageSnapshot>,
-) {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Option<&UsageStatus>) {
     if area.height == 0 {
         return;
     }
-    let hints = if app.exit_requested {
-        " Finishing current turn and exiting..."
-    } else if app.pending_approval.is_some() {
-        " y approve · n / Esc deny "
-    } else if app.usage_panel_open && app.busy {
-        " Esc interrupt · Ctrl+O close · arrows scroll "
-    } else if app.usage_panel_open {
-        " Ctrl+O / Esc close · arrows scroll "
-    } else if app.busy {
-        " Esc interrupt · Ctrl+C interrupt / exit · Enter queue · Ctrl+O usage "
-    } else {
-        " Enter send · Ctrl+C exit · Ctrl+O usage · Ctrl+D exit "
-    };
     let lines = if area.height >= 2 {
-        vec![
-            Line::from(Span::styled(
-                usage_footer_text(snapshot),
+        let mut first = vec![Span::raw("  ")];
+        first.extend(status_left_spans_in(app));
+        let right = status_model_spans_in(app);
+        let left_width: usize = first.iter().map(Span::width).sum();
+        let right_width: usize = right.iter().map(Span::width).sum();
+        let required = left_width.saturating_add(right_width).saturating_add(2);
+        if required <= usize::from(area.width) {
+            first.push(Span::raw(" ".repeat(
+                usize::from(area.width).saturating_sub(left_width + right_width),
+            )));
+        } else {
+            first.push(Span::raw("  "));
+        }
+        first.extend(right);
+        let mut second = vec![Span::raw("  ")];
+        second.extend(status_metric_spans_in(status, app.locale));
+        if footer_hints_visible(app) {
+            second.push(Span::raw("   "));
+            second.push(Span::styled(
+                footer_hints_in(app),
                 Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(hints, Style::default().fg(Color::DarkGray))),
-        ]
+            ));
+        }
+        vec![Line::from(first), Line::from(second)]
     } else {
-        vec![Line::from(Span::styled(
-            hints,
-            Style::default().fg(Color::DarkGray),
-        ))]
+        let (dot, dot_color) = if app.exit_requested {
+            ("○", Color::DarkGray)
+        } else if !app.backend_available {
+            ("●", Color::Red)
+        } else if app.pending_approval.is_some() || app.busy {
+            ("●", Color::Yellow)
+        } else {
+            ("●", Color::Green)
+        };
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(dot_color)),
+            Span::raw(" "),
+            Span::styled(
+                app.status.clone(),
+                Style::default()
+                    .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+        ];
+        // 窄终端优先保留状态与可操作提示，目录/分支/模型让位。
+        let hint = footer_hint_short_in(app);
+        let used: usize = spans.iter().map(Span::width).sum();
+        let remaining = usize::from(area.width).saturating_sub(used);
+        if remaining > 0 {
+            let mut buf = [0u8; 4];
+            let mut taken = String::new();
+            let mut width = 0usize;
+            for ch in hint.chars() {
+                let w = text_width(ch.encode_utf8(&mut buf));
+                if width + w > remaining {
+                    break;
+                }
+                taken.push(ch);
+                width += w;
+            }
+            spans.push(Span::styled(taken, Style::default().fg(Color::DarkGray)));
+        }
+        vec![Line::from(spans)]
     };
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -1155,220 +1940,370 @@ fn request_identity(request: &UsageRequest) -> Option<String> {
     }
 }
 
-/// 最近一次完成请求的底栏摘要；未知字段省略，未知请求保持未知，不补零。
-fn usage_footer_text(snapshot: Option<&UsageSnapshot>) -> String {
-    let Some(snapshot) = snapshot else {
-        return "Last: usage unknown".to_string();
-    };
-    let Some(request) = snapshot.requests.last() else {
-        return "Last: usage unknown".to_string();
-    };
-    let identity = request_identity(request)
-        .map(|identity| format!("{identity} "))
-        .unwrap_or_default();
-    match &request.usage {
-        Some(usage) => format!("Last: {identity}{}", usage_line(usage)),
-        None => format!("Last: {identity}usage unknown"),
+fn scope_label_in(scope: ContextWindowScope, locale: Locale) -> &'static str {
+    match (scope, locale) {
+        (ContextWindowScope::InputOnly, Locale::Zh) => "仅输入",
+        (ContextWindowScope::InputOutputTotal, Locale::Zh) => "输入输出合计",
+        (ContextWindowScope::Unspecified, Locale::Zh) => "未说明",
+        (ContextWindowScope::InputOnly, Locale::En) => "input only",
+        (ContextWindowScope::InputOutputTotal, Locale::En) => "input + output",
+        (ContextWindowScope::Unspecified, Locale::En) => "unspecified",
     }
 }
 
-fn usage_line(usage: &UsageSummary) -> String {
+fn usage_line_in(usage: &UsageSummary, locale: Locale) -> String {
     let mut parts = Vec::new();
     if let Some(total) = usage.total_tokens {
-        parts.push(format!("total {}", format_count(total)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("总计", "total"),
+            format_count(total)
+        ));
     }
     if let Some(input) = usage.input_tokens {
-        parts.push(format!("in {}", format_count(input)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("输入", "in"),
+            format_count(input)
+        ));
     }
     if let Some(output) = usage.output_tokens {
-        parts.push(format!("out {}", format_count(output)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("输出", "out"),
+            format_count(output)
+        ));
     }
     if let Some(read) = usage.cache_read_tokens {
-        let label = usage
-            .cache_read_ratio
-            .map(|ratio| format!("cache R {} ({})", format_count(read), format_ratio(ratio)))
-            .unwrap_or_else(|| format!("cache R {}", format_count(read)));
-        parts.push(label);
+        let read_label = match (locale, usage.cache_read_ratio) {
+            (Locale::Zh, Some(ratio)) => {
+                format!("缓存读 {} ({})", format_count(read), format_ratio(ratio))
+            }
+            (Locale::Zh, None) => format!("缓存读 {}", format_count(read)),
+            (Locale::En, Some(ratio)) => {
+                format!(
+                    "cache read {} ({})",
+                    format_count(read),
+                    format_ratio(ratio)
+                )
+            }
+            (Locale::En, None) => format!("cache read {}", format_count(read)),
+        };
+        parts.push(read_label);
     }
     if let Some(write) = usage.cache_write_tokens {
-        parts.push(format!("W {}", format_count(write)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("缓存写", "cache write"),
+            format_count(write)
+        ));
     }
     if let Some(write_1h) = usage.cache_write_1h_tokens {
-        parts.push(format!("1h W {}", format_count(write_1h)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("缓存写1h", "cache write 1h"),
+            format_count(write_1h)
+        ));
     }
     if let Some(reasoning) = usage.reasoning_tokens {
-        parts.push(format!("reason {}", format_count(reasoning)));
+        parts.push(format!(
+            "{} {}",
+            locale.text("思考", "reasoning"),
+            format_count(reasoning)
+        ));
     }
     if let Some(window) = usage.context_window {
-        let scope = usage
-            .context_window_scope
-            .unwrap_or(ContextWindowScope::Unspecified);
-        match (scope, usage.input_window_ratio) {
-            (ContextWindowScope::InputOnly, Some(ratio)) => parts.push(format!(
-                "window {} ({}), request input {} of {} (not current context)",
-                format_count(u64::from(window)),
-                scope.as_str(),
-                format_ratio(ratio),
-                format_count(u64::from(window)),
-            )),
-            _ => parts.push(format!(
-                "window {} ({}), input ratio unknown",
-                format_count(u64::from(window)),
-                scope.as_str()
-            )),
+        let scope = scope_label_in(
+            usage
+                .context_window_scope
+                .unwrap_or(ContextWindowScope::Unspecified),
+            locale,
+        );
+        match (usage.context_window_scope, usage.input_window_ratio) {
+            (Some(ContextWindowScope::InputOnly), Some(ratio)) => parts.push(match locale {
+                Locale::Zh => format!(
+                    "窗口 {}（{}），本次输入占 {}",
+                    format_count(u64::from(window)),
+                    scope,
+                    format_ratio(ratio),
+                ),
+                Locale::En => format!(
+                    "window {} ({}), this input {}",
+                    format_count(u64::from(window)),
+                    scope,
+                    format_ratio(ratio),
+                ),
+            }),
+            _ => parts.push(match locale {
+                Locale::Zh => format!(
+                    "窗口 {}（{}），输入占比未知",
+                    format_count(u64::from(window)),
+                    scope
+                ),
+                Locale::En => format!(
+                    "window {} ({}), input share unknown",
+                    format_count(u64::from(window)),
+                    scope
+                ),
+            }),
         }
     }
     if let Some(rate) = usage.request_average_output_tokens_per_second {
-        parts.push(format!("request avg {rate:.1} tok/s"));
+        parts.push(format!(
+            "{} {rate:.1} tok/s",
+            locale.text("请求平均", "average")
+        ));
     }
     if parts.is_empty() {
-        "usage unknown".to_string()
+        locale.text("用量未上报", "usage not reported").to_string()
     } else {
-        parts.join(", ")
+        parts.join(locale.text("，", ", "))
     }
 }
 
+#[cfg(test)]
+fn usage_line(usage: &UsageSummary) -> String {
+    usage_line_in(usage, Locale::Zh)
+}
+
 /// 明细面板用：在紧凑摘要之外补请求耗时与窗口资料来源。
-fn usage_detail_line(usage: &UsageSummary) -> String {
-    let mut line = usage_line(usage);
+fn usage_detail_line_in(usage: &UsageSummary, locale: Locale) -> String {
+    let mut line = usage_line_in(usage, locale);
+    let separator = locale.text("，", ", ");
     match usage.request_duration_ms {
-        Some(duration) => line.push_str(&format!(", duration {duration} ms")),
-        None => line.push_str(", duration unknown"),
+        Some(duration) => line.push_str(&format!(
+            "{separator}{} {duration} ms",
+            locale.text("耗时", "duration")
+        )),
+        None => line.push_str(&format!(
+            "{separator}{}",
+            locale.text("耗时未上报", "duration not reported")
+        )),
     }
     if let Some(window) = usage.context_window {
-        let source = usage.context_window_source.as_deref().unwrap_or("unknown");
-        line.push_str(&format!(", window {window} source {source}"));
+        let source = usage
+            .context_window_source
+            .as_deref()
+            .unwrap_or(locale.text("未知", "unknown"));
+        line.push_str(&format!(
+            "{separator}{} {} {} {source}",
+            locale.text("窗口", "window"),
+            format_count(u64::from(window)),
+            locale.text("来源", "source")
+        ));
         if let Some(verified) = usage.context_window_verified_at.as_deref() {
-            line.push_str(&format!(" verified {verified}"));
+            line.push_str(&format!(
+                " {} {verified}",
+                locale.text("核验于", "verified at")
+            ));
         }
     }
     match usage.cost_summary.as_ref() {
-        Some(cost) => line.push_str(&format!(", {}", cost_detail_line(cost))),
-        None => line.push_str(", cost unknown"),
+        Some(cost) => line.push_str(&format!("{separator}{}", cost_detail_line_in(cost, locale))),
+        None => line.push_str(&format!(
+            "{separator}{}",
+            locale.text("费用未上报", "cost not reported")
+        )),
     }
     line
 }
 
-fn cost_detail_line(cost: &CostSummary) -> String {
+#[cfg(test)]
+fn usage_detail_line(usage: &UsageSummary) -> String {
+    usage_detail_line_in(usage, Locale::Zh)
+}
+
+fn cost_detail_line_in(cost: &CostSummary, locale: Locale) -> String {
     let kind = match cost.kind {
-        CostKind::ProviderReported => "provider reported",
-        CostKind::LocalEstimate => "local estimate, not a bill",
+        CostKind::ProviderReported => locale.text("服务商上报", "provider reported"),
+        CostKind::LocalEstimate => locale.text("本地估算（非账单）", "local estimate (not a bill)"),
     };
     let verified = cost
         .verified_at
         .as_deref()
-        .map(|date| format!(" verified {date}"))
+        .map(|date| format!("{} {date}", locale.text("；核验于", "; verified at")))
         .unwrap_or_default();
     let conditions = if cost.conditions.is_empty() {
-        "none".to_owned()
+        locale.text("无条件", "none").to_owned()
     } else {
-        cost.conditions.join("; ")
+        cost.conditions.join(locale.text("；", "; "))
     };
-    format!(
-        "cost {} {} ({kind}; source {}{verified}; conditions {conditions})",
-        cost.format_usd(),
-        cost.currency,
-        cost.source,
-    )
+    match locale {
+        Locale::Zh => format!(
+            "费用 {} {}（{kind}；来源 {}{verified}；条件 {conditions}）",
+            cost.format_usd(),
+            cost.currency,
+            cost.source,
+        ),
+        Locale::En => format!(
+            "cost {} {} ({kind}; source {}{verified}; conditions {conditions})",
+            cost.format_usd(),
+            cost.currency,
+            cost.source,
+        ),
+    }
 }
 
-fn totals_line(snapshot: &UsageSnapshot) -> String {
+fn totals_line_in(snapshot: &UsageSnapshot, locale: Locale) -> String {
     let totals = UsageTotals::from_requests(&snapshot.requests);
-    let mut parts = vec![format!(
-        "requests {} (unknown {})",
-        snapshot.requests.len(),
-        snapshot.unknown_requests
-    )];
+    let mut parts = vec![match locale {
+        Locale::Zh => format!(
+            "{} 次请求（未上报 {} 次）",
+            snapshot.requests.len(),
+            snapshot.unknown_requests
+        ),
+        Locale::En => format!(
+            "{} requests ({} unreported)",
+            snapshot.requests.len(),
+            snapshot.unknown_requests
+        ),
+    }];
+    let push = |parts: &mut Vec<String>, label: &str, value: u64| {
+        parts.push(format!("{label} {}", format_count(value)));
+    };
     if let Some(total) = totals.total_tokens {
-        parts.push(format!("total {}", format_count(total)));
+        push(&mut parts, locale.text("总计", "total"), total);
     }
     if let Some(input) = totals.input_tokens {
-        parts.push(format!("in {}", format_count(input)));
+        push(&mut parts, locale.text("输入", "in"), input);
     }
     if let Some(output) = totals.output_tokens {
-        parts.push(format!("out {}", format_count(output)));
+        push(&mut parts, locale.text("输出", "out"), output);
     }
     if let Some(read) = totals.cache_read_tokens {
-        parts.push(format!("cache R {}", format_count(read)));
+        push(&mut parts, locale.text("缓存读", "cache read"), read);
     }
     if let Some(write) = totals.cache_write_tokens {
-        parts.push(format!("W {}", format_count(write)));
+        push(&mut parts, locale.text("缓存写", "cache write"), write);
     }
     if let Some(write_1h) = totals.cache_write_1h_tokens {
-        parts.push(format!("1h W {}", format_count(write_1h)));
+        push(
+            &mut parts,
+            locale.text("缓存写1h", "cache write 1h"),
+            write_1h,
+        );
     }
     if let Some(reasoning) = totals.reasoning_tokens {
-        parts.push(format!("reason {}", format_count(reasoning)));
+        push(&mut parts, locale.text("思考", "reasoning"), reasoning);
     }
     if let Some(cost) = totals.cost_microusd {
-        parts.push(format!(
-            "cost ${}.{:06} USD",
-            cost / 1_000_000,
-            cost % 1_000_000
-        ));
+        parts.push(match locale {
+            Locale::Zh => format!("费用 ${}.{:06} USD", cost / 1_000_000, cost % 1_000_000),
+            Locale::En => format!("cost ${}.{:06} USD", cost / 1_000_000, cost % 1_000_000),
+        });
     }
-    parts.join(", ")
+    parts.join(locale.text("，", ", "))
 }
 
-fn render_usage_panel(
+#[cfg(test)]
+fn totals_line(snapshot: &UsageSnapshot) -> String {
+    totals_line_in(snapshot, Locale::Zh)
+}
+
+fn render_usage_panel_in(
     frame: &mut Frame<'_>,
     area: ratatui::layout::Rect,
     snapshot: Option<&UsageSnapshot>,
     scroll: u16,
     busy: bool,
+    locale: Locale,
 ) {
-    let mut lines = vec![Line::from(
-        "Scope: this process only, includes subagents and summary calls; not persisted.",
-    )];
+    let mut raw_lines =
+        vec![locale
+        .text(
+            "范围：仅本进程，包含子代理与摘要调用；不持久化。",
+            "Scope: this process only, including subagents and summary calls; not persisted.",
+        )
+        .to_string()];
     if let Some(snapshot) = snapshot {
-        lines.push(Line::from(format!("Cumulative: {}", totals_line(snapshot))));
-        lines.push(Line::from(""));
+        raw_lines.push(match locale {
+            Locale::Zh => format!("累计：{}", totals_line_in(snapshot, locale)),
+            Locale::En => format!("Total: {}", totals_line_in(snapshot, locale)),
+        });
+        raw_lines.push(String::new());
         for (index, request) in snapshot.requests.iter().enumerate() {
             let identity = request_identity(request)
-                .map(|identity| format!("{identity} "))
+                .map(|identity| format!("{identity} · "))
                 .unwrap_or_default();
             let detail = match &request.usage {
-                Some(usage) => usage_detail_line(usage),
-                None => "usage unknown".to_string(),
+                Some(usage) => usage_detail_line_in(usage, locale),
+                None => locale.text("用量未上报", "usage not reported").to_string(),
             };
-            lines.push(Line::from(format!("#{} {identity}{detail}", index + 1)));
+            raw_lines.push(format!("#{} {identity}{detail}", index + 1));
         }
         if snapshot.requests.is_empty() {
-            lines.push(Line::from("No reported usage yet."));
+            raw_lines.push(
+                locale
+                    .text("尚无已上报的用量记录。", "No usage records reported yet.")
+                    .to_string(),
+            );
         }
     } else {
-        lines.push(Line::from(
-            "Usage reporting is unavailable for this backend.",
-        ));
+        raw_lines.push(
+            locale
+                .text(
+                    "当前后端不提供用量信息。",
+                    "The current backend does not provide usage information.",
+                )
+                .to_string(),
+        );
     }
-    let total = lines.len() as u16;
-    let height = area.height.saturating_sub(2).max(1);
-    let max_scroll = total.saturating_sub(height);
+    let indent = content_indent(area.width);
+    let body_width = usize::from(area.width.saturating_sub(indent).max(1));
+    // 预换行后再渲染，滚动上限与实际显示行数一致，长记录可滚到末尾。
+    let lines: Vec<Line<'_>> = raw_lines
+        .iter()
+        .flat_map(|line| wrap_to_width(line, body_width))
+        .map(Line::from)
+        .collect();
+    let title_height = if area.height >= 3 {
+        2
+    } else {
+        u16::from(area.height >= 2)
+    };
+    let body_top = area.y.saturating_add(title_height);
+    let body_height = area.height.saturating_sub(title_height).max(1);
+    let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let max_scroll = total.saturating_sub(body_height);
     let scroll = scroll.min(max_scroll);
     frame.render_widget(Clear, area);
-    let controls = if busy {
-        "Usage (Ctrl+O closes · Esc interrupts)"
-    } else {
-        "Usage (Ctrl+O / Esc closes)"
+    if title_height > 0 {
+        let hint = if busy {
+            locale.text("Esc 打断 · Ctrl+O 关闭", "Esc interrupt · Ctrl+O close")
+        } else {
+            locale.text("Ctrl+O / Esc 关闭", "Ctrl+O / Esc close")
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "▌ ",
+                    Style::default()
+                        .fg(BRAND_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    locale.text("用量", "Usage"),
+                    Style::default()
+                        .fg(BRAND_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  ·  {hint}"), Style::default().fg(Color::DarkGray)),
+            ])),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            },
+        );
+    }
+    let body = Rect {
+        x: area.x.saturating_add(indent),
+        y: body_top,
+        width: area.width.saturating_sub(indent),
+        height: area.height.saturating_sub(title_height),
     };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(Span::styled(
-                        format!(" {controls} "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1395,24 +2330,31 @@ impl MessageRole {
         }
     }
 
-    const fn label(self) -> &'static str {
-        match self {
-            Self::User => "You",
-            Self::Queued => "Queued",
-            Self::BtwQuestion => "btw",
-            Self::Assistant => "Agent",
-            Self::System => "System",
-            Self::Approval => "Approval",
-            Self::Error => "Error",
+    fn label_in(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::User, Locale::Zh) => "用户",
+            (Self::Queued, Locale::Zh) => "排队",
+            (Self::BtwQuestion, Locale::Zh) => "旁问",
+            (Self::Assistant, Locale::Zh) => "助手",
+            (Self::System, Locale::Zh) => "系统",
+            (Self::Approval, Locale::Zh) => "批准",
+            (Self::Error, Locale::Zh) => "错误",
+            (Self::User, Locale::En) => "You",
+            (Self::Queued, Locale::En) => "Queued",
+            (Self::BtwQuestion, Locale::En) => "Side question",
+            (Self::Assistant, Locale::En) => "Assistant",
+            (Self::System, Locale::En) => "System",
+            (Self::Approval, Locale::En) => "Approval",
+            (Self::Error, Locale::En) => "Error",
         }
     }
 
     const fn color(self) -> Color {
         match self {
-            Self::User => Color::Green,
+            Self::User => BRAND_ACCENT,
             Self::Queued => Color::Yellow,
             Self::BtwQuestion => Color::Yellow,
-            Self::Assistant => Color::Cyan,
+            Self::Assistant => BRAND_ACCENT,
             Self::System => Color::DarkGray,
             Self::Approval => Color::Yellow,
             Self::Error => Color::Red,
@@ -1437,6 +2379,7 @@ struct UiMessage {
 }
 
 struct AppState {
+    locale: Locale,
     input: String,
     messages: Vec<UiMessage>,
     busy: bool,
@@ -1466,11 +2409,14 @@ struct AppState {
     usage_store: Option<Arc<UsageStore>>,
     usage_panel_open: bool,
     usage_scroll: u16,
+    session_info: Option<SessionInfo>,
+    branch: Option<String>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            locale: Locale::Zh,
             input: String::new(),
             messages: Vec::new(),
             busy: false,
@@ -1481,7 +2427,7 @@ impl Default for AppState {
             exit_requested: false,
             ctrl_c_armed: false,
             should_quit: false,
-            status: "Ready.".to_string(),
+            status: "就绪".to_string(),
             session_actions: None,
             injection_queue: None,
             pending_approval: None,
@@ -1490,6 +2436,8 @@ impl Default for AppState {
             usage_store: None,
             usage_panel_open: false,
             usage_scroll: 0,
+            session_info: None,
+            branch: None,
         }
     }
 }
@@ -1617,7 +2565,10 @@ fn drain_approval_requests(
         freeze_question(app, now);
         app.pending_approval = Some(text);
         app.approval_focus = ApprovalFocus::Deny;
-        app.status = "Approval needed.".to_string();
+        app.status = app
+            .locale
+            .text("需要批准。", "Approval required.")
+            .to_string();
     }
 }
 
@@ -1650,7 +2601,10 @@ fn drain_question_requests(app: &mut AppState, channel: Option<&QuestionChannel>
         app.usage_panel_open = false;
         app.usage_scroll = 0;
         app.pending_question = Some(QuestionForm::new(incoming, now));
-        app.status = "Question needs an answer.".to_string();
+        app.status = app
+            .locale
+            .text("等待回答问题。", "Waiting for answer.")
+            .to_string();
     }
 }
 
@@ -1667,9 +2621,9 @@ fn settle_question_form(app: &mut AppState, mut form: QuestionForm, outcome: Use
         incoming.reply(outcome);
     }
     app.status = if app.busy {
-        "Working...".to_string()
+        app.locale.text("处理中...", "Working...").to_string()
     } else {
-        "Ready.".to_string()
+        app.locale.text("就绪", "Ready").to_string()
     };
 }
 
@@ -1747,7 +2701,7 @@ fn route_mouse(
         let Some(action_area) = approval_action_row(areas[2]) else {
             return;
         };
-        let (deny_area, approve_area) = approval_action_regions(action_area);
+        let (deny_area, approve_area) = approval_action_regions_in(action_area, app.locale);
         let outcome = if point_in_rect(approve_area, mouse.column, mouse.row) {
             Some(dilu_core::approval::PromptOutcome::Approved)
         } else if point_in_rect(deny_area, mouse.column, mouse.row) {
@@ -1850,20 +2804,20 @@ fn resolve_approval(
     let approved = matches!(&outcome, dilu_core::approval::PromptOutcome::Approved);
     channel.reply(outcome);
     if let Some(text) = app.pending_approval.take() {
+        let content = match app.locale {
+            Locale::Zh => format!("{}：{}", if approved { "已批准" } else { "已拒绝" }, text),
+            Locale::En => format!("{}: {}", if approved { "Approved" } else { "Denied" }, text),
+        };
         app.messages.push(UiMessage {
             role: MessageRole::Approval,
-            content: format!(
-                "Approval {} : {}",
-                if approved { "granted" } else { "denied" },
-                text
-            ),
+            content,
         });
     }
     app.approval_focus = ApprovalFocus::Deny;
     app.status = if app.busy {
-        "Working...".to_string()
+        app.locale.text("处理中...", "Working...").to_string()
     } else {
-        "Ready.".to_string()
+        app.locale.text("就绪", "Ready").to_string()
     };
     // 审批结算后恢复冻结问题的显示与剩余计时。
     resume_question(app, Instant::now());
@@ -2064,37 +3018,39 @@ struct QuestionGeometry {
 }
 
 fn wrapped_rows(text: &str, width: u16) -> usize {
-    let width = usize::from(width.max(1));
-    text.lines()
-        .map(|line| Line::from(line).width().max(1).div_ceil(width))
-        .sum::<usize>()
-        .max(1)
+    wrap_to_width(text, usize::from(width.max(1))).len()
 }
 
-fn question_control_rects(area: Rect, is_last: bool) -> (Rect, Rect) {
-    let confirm_width = if is_last { 8 } else { 9 };
-    let cancel_width = 8;
-    let total = confirm_width + 2 + cancel_width;
-    let row_x = area.x.saturating_add(area.width.saturating_sub(total) / 2);
-    let row_y = area.y.saturating_add(area.height.saturating_sub(1));
+fn question_control_rects_in(area: Rect, is_last: bool, locale: Locale) -> (Rect, Rect) {
+    // 与渲染一致：前缀 2 列 + 文案跳转宽度，间隔 2 列。
+    let confirm_width = 2u16.saturating_add(display_width(question_confirm_label(locale, is_last)));
+    let cancel_width = 2u16.saturating_add(display_width(question_cancel_label(locale)));
+    let total = confirm_width.saturating_add(2).saturating_add(cancel_width);
+    let (inner_x, inner_width, row_y) = (
+        area.x,
+        area.width,
+        area.y.saturating_add(area.height.saturating_sub(1)),
+    );
+    let row_x = inner_x.saturating_add(inner_width.saturating_sub(total) / 2);
     let confirm = Rect {
         x: row_x,
         y: row_y,
-        width: confirm_width.min(area.width),
+        width: confirm_width.min(inner_width),
         height: 1,
     };
     let cancel_x = row_x.saturating_add(confirm_width).saturating_add(2);
-    let cancel_width = cancel_width.min(area.x.saturating_add(area.width).saturating_sub(cancel_x));
+    let cancel_rect_width =
+        cancel_width.min(inner_x.saturating_add(inner_width).saturating_sub(cancel_x));
     let cancel = Rect {
         x: cancel_x,
         y: row_y,
-        width: cancel_width,
+        width: cancel_rect_width,
         height: 1,
     };
     (confirm, cancel)
 }
 
-fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
+fn question_geometry_in(area: Rect, form: &QuestionForm, locale: Locale) -> QuestionGeometry {
     let controls_present = area.height >= 2;
     let content_top = area.y.saturating_add(1);
     let content_bottom = if controls_present {
@@ -2102,14 +3058,15 @@ fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
     } else {
         area.y.saturating_add(area.height)
     };
+    let indent = content_indent(area.width);
     let content = Rect {
-        x: area.x,
+        x: area.x.saturating_add(indent),
         y: content_top,
-        width: area.width,
+        width: area.width.saturating_sub(indent),
         height: content_bottom.saturating_sub(content_top),
     };
     let question = form.current_question();
-    let prompt_height = u16::try_from(wrapped_rows(&question.question, area.width))
+    let prompt_height = u16::try_from(wrapped_rows(&question.question, content.width))
         .unwrap_or(u16::MAX)
         .min(content.height);
     let mut option_rows = Vec::with_capacity(question.options.len());
@@ -2118,9 +3075,9 @@ fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
         if y < content_bottom {
             option_rows.push((
                 Rect {
-                    x: area.x,
+                    x: content.x,
                     y,
-                    width: area.width,
+                    width: content.width,
                     height: 1,
                 },
                 index,
@@ -2129,13 +3086,13 @@ fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
         y = y.saturating_add(1);
     }
     let other_row = (y < content_bottom).then_some(Rect {
-        x: area.x,
+        x: content.x,
         y,
-        width: area.width,
+        width: content.width,
         height: 1,
     });
     let (confirm, cancel) = if controls_present {
-        let (confirm, cancel) = question_control_rects(area, form.is_last_question());
+        let (confirm, cancel) = question_control_rects_in(area, form.is_last_question(), locale);
         (Some(confirm), Some(cancel))
     } else {
         (None, None)
@@ -2150,9 +3107,14 @@ fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
     }
 }
 
+#[cfg(test)]
+fn question_geometry(area: Rect, form: &QuestionForm) -> QuestionGeometry {
+    question_geometry_in(area, form, Locale::Zh)
+}
+
 fn question_hit_test(area: Rect, app: &AppState, column: u16, row: u16) -> Option<QuestionHit> {
     let form = app.pending_question.as_ref()?;
-    let geometry = question_geometry(area, form);
+    let geometry = question_geometry_in(area, form, app.locale);
     if geometry
         .confirm
         .is_some_and(|rect| point_in_rect(rect, column, row))
@@ -2184,6 +3146,52 @@ fn question_hit_test(area: Rect, app: &AppState, column: u16, row: u16) -> Optio
 struct SessionActions;
 
 impl AppState {
+    fn refresh_branch(&mut self) {
+        let locale = self.locale;
+        self.branch = self
+            .session_info
+            .as_ref()
+            .and_then(|info| read_git_branch(&info.workspace, locale));
+    }
+
+    fn set_locale(&mut self, target: Locale) {
+        if self.locale == target {
+            return;
+        }
+        self.status = translate_status(&self.status, target, self.queued.len());
+        if let Some(branch) = self.branch.as_deref() {
+            let short = branch
+                .strip_prefix("分离@")
+                .or_else(|| branch.strip_prefix("detached@"));
+            if let Some(short) = short {
+                self.branch = Some(format!("{}{short}", target.text("分离@", "detached@")));
+            }
+        }
+        self.locale = target;
+    }
+
+    fn apply_language_command(&mut self, command: LanguageCommand) {
+        let target = match command {
+            LanguageCommand::Invalid => {
+                self.status = self
+                    .locale
+                    .text("用法：/lang zh|en", "Usage: /lang zh|en")
+                    .to_string();
+                return;
+            }
+            LanguageCommand::Toggle => match self.locale {
+                Locale::Zh => Locale::En,
+                Locale::En => Locale::Zh,
+            },
+            LanguageCommand::Set(locale) => locale,
+        };
+        self.input.clear();
+        self.set_locale(target);
+        if !self.busy && self.pending_approval.is_none() && self.pending_question.is_none() {
+            self.status = target.text("就绪", "Ready").to_string();
+        }
+    }
+
     /// 不忙时直接发出；忙时入队（转 Queued 显示），回合结束后按序投递。
     fn submit(&mut self) -> Option<String> {
         if !self.backend_available || self.exit_requested || self.input.trim().is_empty() {
@@ -2210,7 +3218,10 @@ impl AppState {
                 role: MessageRole::Queued,
                 content: prompt,
             });
-            self.status = format!("Working... ({} queued)", self.queued.len());
+            self.status = match self.locale {
+                Locale::Zh => format!("处理中...（{} 条排队）", self.queued.len()),
+                Locale::En => format!("Working... ({} queued)", self.queued.len()),
+            };
             return None;
         }
 
@@ -2220,7 +3231,7 @@ impl AppState {
         });
         self.busy = true;
         self.ctrl_c_armed = false;
-        self.status = "Working...".to_string();
+        self.status = self.locale.text("处理中...", "Working...").to_string();
         Some(prompt)
     }
 
@@ -2243,7 +3254,7 @@ impl AppState {
                     role: MessageRole::Assistant,
                     content: response,
                 });
-                self.status = "Ready.".to_string();
+                self.status = self.locale.text("就绪", "Ready").to_string();
             }
             Err(error) => {
                 if session_error {
@@ -2257,9 +3268,16 @@ impl AppState {
                     }
                 }
                 let message = match error {
-                    BackendError::Unavailable => "Backend unavailable.".to_owned(),
-                    BackendError::Failed if session_error => SESSION_ERROR_TEXT.to_owned(),
-                    BackendError::Failed => "Request failed.".to_owned(),
+                    BackendError::Unavailable => self
+                        .locale
+                        .text("后端不可用。", "Backend unavailable.")
+                        .to_owned(),
+                    BackendError::Failed if session_error => {
+                        self.locale.session_error_text().to_owned()
+                    }
+                    BackendError::Failed => {
+                        self.locale.text("请求失败。", "Request failed.").to_owned()
+                    }
                     BackendError::ContextOverflow(text) => text,
                 };
                 self.messages.push(UiMessage {
@@ -2287,7 +3305,7 @@ impl AppState {
                     self.queued.pop_front();
                     self.remove_from_injection_queue(seq);
                     self.busy = true;
-                    self.status = "Working...".to_string();
+                    self.status = self.locale.text("处理中...", "Working...").to_string();
                     return Some(front);
                 }
                 self.queued.pop_front();
@@ -2296,7 +3314,7 @@ impl AppState {
         }
         if let Some((_, next)) = self.queued.pop_front() {
             self.busy = true;
-            self.status = "Working...".to_string();
+            self.status = self.locale.text("处理中...", "Working...").to_string();
             return Some(next);
         }
         None
@@ -2414,11 +3432,11 @@ mod tests {
     };
     use dilu_core::user_question::UserQuestionOutcome;
 
+    use super::TUI_SESSION_ERROR_TEXT as SESSION_ERROR_TEXT;
     use super::{
         AppState, BackendError, ContextWindowScope, CostKind, CostSummary, MessageRole, UsageStore,
         UsageSummary,
     };
-    use crate::SESSION_ERROR_TEXT;
 
     fn app_with_input(input: &str) -> AppState {
         AppState {
@@ -2516,7 +3534,7 @@ mod tests {
             &commands,
         );
         assert!(handle.is_triggered());
-        assert_eq!(app.status, "Interrupting...");
+        assert_eq!(app.status, "正在打断...");
     }
 
     #[test]
@@ -2572,7 +3590,7 @@ mod tests {
         assert!(app.ctrl_c_armed);
         assert!(!app.exit_requested);
         assert!(!app.should_quit);
-        assert_eq!(app.status, "Interrupting... (Ctrl+C again to exit)");
+        assert_eq!(app.status, "正在打断...（再按 Ctrl+C 退出）");
 
         super::handle_key(
             &mut app,
@@ -2608,7 +3626,7 @@ mod tests {
             &commands,
         );
         assert!(handle.is_triggered());
-        assert_eq!(app.status, "Interrupting...");
+        assert_eq!(app.status, "正在打断...");
 
         let mut app = AppState {
             input: "draft".to_string(),
@@ -2699,48 +3717,217 @@ mod tests {
     }
 
     #[test]
-    fn renders_input_transcript_and_status() {
-        use ratatui::{Terminal, backend::TestBackend};
+    fn persistent_status_bar_shows_model_usage_workspace_and_branch() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(temp.path().join(".git")).expect("git dir");
+        std::fs::write(
+            temp.path().join(".git/HEAD"),
+            "ref: refs/heads/ui-status-test\n",
+        )
+        .expect("git head");
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "provider.openai",
+            "gpt-5",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        let mut app = AppState {
+            session_info: Some(super::SessionInfo {
+                model: "gpt-5".to_string(),
+                workspace: temp.path().to_path_buf(),
+                resources: super::SessionResources::default(),
+            }),
+            usage_store: Some(Arc::clone(&store)),
+            ..AppState::default()
+        };
+        app.refresh_branch();
 
+        let text = render_tui_text(&app, 140, 32);
+        for expected in [
+            "gpt-5",
+            "输入 200",
+            "输出 100",
+            "缓存 40.0%",
+            "思考 20",
+            "速率 100.0 tok/s",
+            "上下文 0.2%",
+            "ui-status-test",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}: {text}");
+        }
+        assert!(!text.contains("Last:"), "{text}");
+        assert!(!text.contains("usage unknown"), "{text}");
+        assert!(!text.contains("Prompt"), "{text}");
+
+        // 无模型、无用量、无工作区时保持占位，不伪造数值。
+        let empty = render_tui_text(&AppState::default(), 140, 32);
+        assert!(empty.contains("◆ 未提供"), "{empty}");
+        assert!(empty.contains("输入 —"), "{empty}");
+        assert!(empty.contains("就绪"), "{empty}");
+    }
+
+    #[test]
+    fn renders_input_transcript_and_status() {
         let mut app = app_with_input("next step");
         app.submit();
 
-        let backend = TestBackend::new(60, 12);
-        let mut terminal = Terminal::new(backend).expect("test terminal");
-        terminal
-            .draw(|frame| super::render(frame, &app))
-            .expect("draw UI");
-        let output = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-
-        assert!(output.contains("Conversation"));
-        assert!(output.contains("Prompt"));
+        let output = render_tui_text(&app, 60, 12);
         assert!(output.contains("next step"));
-        assert!(output.contains("Working..."));
+        assert!(output.contains("处理中..."));
+        assert!(!output.contains("用户"));
+        assert!(!output.contains("◆ dilu"));
 
-        terminal.backend_mut().resize(80, 16);
-        terminal
-            .draw(|frame| super::render(frame, &app))
-            .expect("redraw resized UI");
-        let resized_output = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let resized_output = render_tui_text(&app, 80, 16);
         assert!(resized_output.contains("next step"));
     }
 
     #[test]
-    fn renderer_labels_message_roles_and_approval_state() {
+    fn wide_empty_tui_shows_branded_header_centered_hero_and_flat_composer() {
+        let app = AppState::default();
+        let text = render_tui_text(&app, 80, 24);
+
+        for expected in [
+            "◆ dilu",
+            "终端 AI 编程助手",
+            "在下方输入一条消息开始。",
+            "❯",
+            "输入消息...",
+            "◆ 未提供",
+            "就绪",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        for absent in ["╭", "╰", "对话", "❯ 输入"] {
+            assert!(!text.contains(absent), "unexpected {absent:?} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn empty_state_lists_only_loaded_resources() {
+        let app = AppState {
+            session_info: Some(super::SessionInfo {
+                model: "gpt-5".to_string(),
+                workspace: std::path::PathBuf::from("/tmp/work"),
+                resources: super::SessionResources {
+                    project_instructions: vec!["AGENTS.md".to_string()],
+                    skills: vec!["commit-message".to_string()],
+                    memory: true,
+                    mcp_servers: vec!["fs".to_string()],
+                    hooks: 2,
+                    lsp: Some("rust-analyzer".to_string()),
+                    trace: false,
+                },
+            }),
+            ..AppState::default()
+        };
+        let text = render_tui_text(&app, 80, 24);
+        assert!(text.contains("[上下文] AGENTS.md · 记忆"), "{text}");
+        assert!(text.contains("[技能] commit-message"), "{text}");
+        assert!(
+            text.contains("[扩展] fs · LSP rust-analyzer · 2 个钩子"),
+            "{text}"
+        );
+        assert!(!text.contains("跟踪"), "{text}");
+
+        let empty = render_tui_text(&AppState::default(), 80, 24);
+        assert!(!empty.contains("[上下文]"), "{empty}");
+        assert!(!empty.contains("[技能]"), "{empty}");
+        assert!(!empty.contains("[扩展]"), "{empty}");
+
+        let english = AppState {
+            locale: super::Locale::En,
+            session_info: app.session_info.clone(),
+            ..AppState::default()
+        };
+        let text = render_tui_text(&english, 80, 24);
+        assert!(text.contains("[Context] AGENTS.md · memory"), "{text}");
+        assert!(text.contains("[Skills] commit-message"), "{text}");
+        assert!(
+            text.contains("[Extensions] fs · LSP rust-analyzer · 2 hooks"),
+            "{text}"
+        );
+        assert!(!text.contains("上下文"), "{text}");
+    }
+
+    #[test]
+    fn user_messages_render_as_full_width_tinted_blocks() {
         use ratatui::{Terminal, backend::TestBackend};
 
+        let app = AppState {
+            messages: vec![
+                super::UiMessage {
+                    role: MessageRole::User,
+                    content: "hello".to_string(),
+                },
+                super::UiMessage {
+                    role: MessageRole::Assistant,
+                    content: "world".to_string(),
+                },
+            ],
+            ..AppState::default()
+        };
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| super::render(frame, &app))
+            .expect("draw UI");
+        let buffer = terminal.backend().buffer();
+        let width = usize::from(buffer.area.width);
+        let cells = buffer.content();
+        let user_row = cells
+            .chunks(width)
+            .find(|row| row.iter().any(|cell| cell.symbol() == "h"))
+            .expect("user message row");
+        assert!(
+            user_row
+                .iter()
+                .all(|cell| cell.bg == super::USER_MESSAGE_BG)
+        );
+        let assistant_row = cells
+            .chunks(width)
+            .find(|row| row.iter().any(|cell| cell.symbol() == "w"))
+            .expect("assistant row");
+        assert!(
+            assistant_row
+                .iter()
+                .all(|cell| cell.bg == ratatui::style::Color::Reset)
+        );
+    }
+
+    #[test]
+    fn wide_decision_panels_render_flat_surfaces() {
+        let app = AppState {
+            pending_approval: Some("write file".to_string()),
+            ..Default::default()
+        };
+        let approval = render_tui_text(&app, 60, 12);
+        assert!(approval.contains("▌ 批准请求"));
+        assert!(approval.contains("批准"));
+        assert!(approval.contains("> 拒绝"));
+        assert!(!approval.contains("╭"), "{approval}");
+        assert!(!approval.contains("╰"), "{approval}");
+
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick",
+                    "options": [{"id": "a", "label": "Alpha"}]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+        let question = render_tui_text(&app, 80, 24);
+        assert!(question.contains("▌ 问题 1/1"), "{question}");
+        assert!(question.contains("问题 1/1"), "{question}");
+        assert!(!question.contains("╭"), "{question}");
+        assert!(!question.contains("╰"), "{question}");
+    }
+
+    #[test]
+    fn renderer_labels_message_roles_and_approval_state() {
         let mut app = AppState::default();
         for (role, content) in [
             (MessageRole::User, "user body"),
@@ -2755,31 +3942,26 @@ mod tests {
             });
         }
 
-        let mut terminal = Terminal::new(TestBackend::new(60, 30)).expect("test terminal");
-        terminal
-            .draw(|frame| super::render(frame, &app))
-            .expect("draw UI");
-        let output = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let output = render_tui_text(&app, 60, 30);
 
-        for label in ["You", "Agent", "System", "Approval", "Error"] {
+        for label in ["系统", "批准", "错误"] {
             assert!(
                 output.contains(label),
                 "missing role label {label:?}: {output:?}"
             );
         }
+        for body in ["user body", "assistant body"] {
+            assert!(output.contains(body), "missing body {body:?}: {output:?}");
+        }
+        assert!(!output.contains("用户"), "{output:?}");
+        assert!(!output.contains("助手"), "{output:?}");
     }
 
     #[test]
     fn pending_approval_shows_request_and_decision_actions() {
         let app = AppState {
             pending_approval: Some("approve file write to REQUEST-7FD2".to_string()),
-            status: "Approval needed (y/n).".to_string(),
+            status: "需要批准。".to_string(),
             ..AppState::default()
         };
 
@@ -2790,11 +3972,11 @@ mod tests {
                 "approval request missing at {width}x{height}: {output:?}"
             );
             assert!(
-                output.contains("Approve") && output.contains("Deny"),
+                output.contains("批准") && output.contains("拒绝"),
                 "approval actions missing at {width}x{height}: {output:?}"
             );
             let request_position = output.find("REQUEST-7FD2").expect("approval request");
-            let prompt_position = output.find("Prompt").expect("prompt region");
+            let prompt_position = output.find("输入消息...").expect("prompt region");
             assert!(
                 request_position < prompt_position,
                 "approval request should appear above the composer at {width}x{height}: {output:?}"
@@ -2812,15 +3994,15 @@ mod tests {
         let output = render_tui_text(&app, 60, 12);
 
         assert!(
-            output.contains("> Deny"),
+            output.contains("> 拒绝"),
             "default deny focus missing: {output:?}"
         );
         assert!(
-            output.contains("Approve"),
+            output.contains("批准"),
             "approve action missing: {output:?}"
         );
         assert!(
-            !output.contains("> Approve"),
+            !output.contains("> 批准"),
             "approve must not be focused by default: {output:?}"
         );
     }
@@ -3041,15 +4223,14 @@ mod tests {
         assert!(
             app.messages
                 .last()
-                .is_some_and(|message| { message.content == "Approval denied : write a file" })
+                .is_some_and(|message| { message.content == "已拒绝：write a file" })
         );
     }
 
     fn run_approval_with_mouse_click(
         width: u16,
         height: u16,
-        column: u16,
-        row: u16,
+        click: Option<bool>,
     ) -> (bool, dilu_core::approval::PromptOutcome) {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         use dilu_core::approval::{
@@ -3098,6 +4279,15 @@ mod tests {
             pending_approval: Some(request),
             ..AppState::default()
         };
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let decision_area = super::layout_areas(area, &app)[2];
+        let action_row = super::approval_action_row(decision_area).expect("approval action row");
+        let (deny, approve) = super::approval_action_regions(action_row);
+        let (column, row) = match click {
+            Some(true) => (approve.x + 1, approve.y),
+            Some(false) => (deny.x + 1, deny.y),
+            None => (0, 0),
+        };
         super::route_mouse(
             &mut app,
             MouseEvent {
@@ -3118,19 +4308,19 @@ mod tests {
     fn mouse_clicks_select_the_matching_approval_action() {
         use dilu_core::approval::PromptOutcome;
 
-        let (pending, approved) = run_approval_with_mouse_click(60, 12, 33, 9);
+        let (pending, approved) = run_approval_with_mouse_click(60, 12, Some(true));
         assert!(!pending);
         assert!(matches!(approved, PromptOutcome::Approved));
 
-        let (pending, denied) = run_approval_with_mouse_click(60, 12, 24, 9);
+        let (pending, denied) = run_approval_with_mouse_click(60, 12, Some(false));
         assert!(!pending);
         assert!(matches!(denied, PromptOutcome::Declined));
 
-        let (pending, approved) = run_approval_with_mouse_click(24, 8, 15, 5);
+        let (pending, approved) = run_approval_with_mouse_click(24, 8, Some(true));
         assert!(!pending);
         assert!(matches!(approved, PromptOutcome::Approved));
 
-        let (pending, denied) = run_approval_with_mouse_click(24, 8, 6, 5);
+        let (pending, denied) = run_approval_with_mouse_click(24, 8, Some(false));
         assert!(!pending);
         assert!(matches!(denied, PromptOutcome::Declined));
     }
@@ -3139,7 +4329,7 @@ mod tests {
     fn mouse_click_outside_approval_actions_keeps_the_request_pending() {
         use dilu_core::approval::PromptOutcome;
 
-        let (pending, outcome) = run_approval_with_mouse_click(60, 12, 0, 0);
+        let (pending, outcome) = run_approval_with_mouse_click(60, 12, None);
 
         assert!(pending);
         assert!(matches!(outcome, PromptOutcome::TimedOut));
@@ -3278,11 +4468,9 @@ mod tests {
 
     #[test]
     fn short_terminal_keeps_status_latest_reply_and_prompt_visible() {
-        use ratatui::{Terminal, backend::TestBackend};
-
         let mut app = app_with_input("keep prompt");
         app.busy = true;
-        app.status = "Working...".to_string();
+        app.status = "处理中...".to_string();
         app.messages = vec![
             super::UiMessage {
                 role: MessageRole::User,
@@ -3294,19 +4482,8 @@ mod tests {
             },
         ];
 
-        let mut terminal = Terminal::new(TestBackend::new(18, 6)).expect("test terminal");
-        terminal
-            .draw(|frame| super::render(frame, &app))
-            .expect("draw compact UI");
-        let output = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-
-        for expected in ["Working...", "latest reply", "keep prompt"] {
+        let output = render_tui_text(&app, 18, 6);
+        for expected in ["处理中...", "latest reply", "keep prompt"] {
             assert!(
                 output.contains(expected),
                 "missing {expected:?}: {output:?}"
@@ -3316,26 +4493,14 @@ mod tests {
 
     #[test]
     fn narrow_footer_keeps_action_hints_and_drops_usage_summary() {
-        use ratatui::{Terminal, backend::TestBackend};
-
         let mut app = app_with_input("prompt");
         app.busy = true;
-        app.status = "Working...".to_string();
+        app.status = "处理中...".to_string();
 
-        let mut terminal = Terminal::new(TestBackend::new(24, 8)).expect("test terminal");
-        terminal
-            .draw(|frame| super::render(frame, &app))
-            .expect("draw narrow UI");
-        let output = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let output = render_tui_text(&app, 24, 8);
 
-        assert!(output.contains("Working..."), "output: {output:?}");
-        assert!(output.contains("Esc interrupt"), "output: {output:?}");
+        assert!(output.contains("处理中..."), "output: {output:?}");
+        assert!(output.contains("Esc 打断"), "output: {output:?}");
         assert!(!output.contains("Last: usage"), "output: {output:?}");
     }
 
@@ -3389,7 +4554,7 @@ mod tests {
         assert!(app.pending_approval.is_none());
         assert!(app.ctrl_c_armed);
         assert!(!app.exit_requested);
-        assert_eq!(app.status, "Interrupting... (Ctrl+C again to exit)");
+        assert_eq!(app.status, "正在打断...（再按 Ctrl+C 退出）");
         let outcome = waiting.join().expect("approval thread");
         assert!(matches!(outcome, PromptOutcome::Declined));
     }
@@ -3596,7 +4761,7 @@ mod tests {
         app.finish(Err(BackendError::Failed), false, None);
         assert!(!app.busy);
         assert_eq!(app.messages[3].role, MessageRole::Error);
-        assert_eq!(app.messages[3].content, "Request failed.");
+        assert_eq!(app.messages[3].content, "请求失败。");
     }
 
     #[test]
@@ -3725,7 +4890,7 @@ mod tests {
             &mut app,
             super::BackendResponse {
                 result: Ok("second question".to_owned()),
-                notice: Some("Retracted: second question".to_owned()),
+                notice: Some(super::Notice::Text("Retracted: second question".to_owned())),
                 turn: false,
                 session_error: false,
                 unpersisted_response: None,
@@ -3792,7 +4957,9 @@ mod tests {
             &mut app,
             super::BackendResponse {
                 result: Ok("Rewound; the last exchange stays in the session file.".to_owned()),
-                notice: Some("Rewound; the last exchange stays in the session file.".to_owned()),
+                notice: Some(super::Notice::Text(
+                    "Rewound; the last exchange stays in the session file.".to_owned(),
+                )),
                 turn: false,
                 session_error: false,
                 unpersisted_response: None,
@@ -3832,7 +4999,7 @@ mod tests {
             &mut app2,
             &[super::BackendResponse {
                 result: Ok("Brought the latest btw answer back; it will join the conversation at the next tool boundary.".to_owned()),
-                notice: Some("Brought the latest btw answer back; it will join the conversation at the next tool boundary.".to_owned()),
+                notice: Some(super::Notice::Text("Brought the latest btw answer back; it will join the conversation at the next tool boundary.".to_owned())),
                 turn: false,
                 session_error: false,
                 unpersisted_response: None,
@@ -3862,13 +5029,17 @@ mod tests {
         terminal
             .draw(|frame| super::render(frame, app))
             .expect("draw UI");
-        terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
+        // ratatui 为宽字符预留的续格符号为空白；测试文本还原可视字符，跳过续格。
+        let mut text = String::new();
+        let mut cells = terminal.backend().buffer().content().iter();
+        while let Some(cell) = cells.next() {
+            let symbol = cell.symbol();
+            text.push_str(symbol);
+            if super::Line::from(symbol).width() > 1 {
+                cells.next();
+            }
+        }
+        text
     }
 
     fn send_usage_event(
@@ -3944,25 +5115,25 @@ mod tests {
         let snapshot = store.snapshot();
         assert_eq!(snapshot.requests.len(), 1);
         assert_eq!(snapshot.unknown_requests, 0);
-        let text = super::usage_footer_text(Some(&snapshot));
-        assert!(text.contains("total 130"), "{text}");
-        assert!(text.contains("in 120"), "{text}");
-        assert!(text.contains("out 10"), "{text}");
-        assert!(text.contains("cache R 100 (83.3%)"), "{text}");
-        assert!(text.contains("W 20"), "{text}");
-        assert!(text.contains("1h W 5"), "{text}");
-        assert!(text.contains("reason 4"), "{text}");
-        assert!(text.contains("request input 0.1% of 128000"), "{text}");
-        assert!(text.contains("not current context"), "{text}");
+        let text = super::usage_line(&summary);
+        assert!(text.contains("总计 130"), "{text}");
+        assert!(text.contains("输入 120"), "{text}");
+        assert!(text.contains("输出 10"), "{text}");
+        assert!(text.contains("缓存读 100 (83.3%)"), "{text}");
+        assert!(text.contains("缓存写 20"), "{text}");
+        assert!(text.contains("缓存写1h 5"), "{text}");
+        assert!(text.contains("思考 4"), "{text}");
+        assert!(text.contains("本次输入占 0.1%"), "{text}");
+        assert!(text.contains("窗口 128000（仅输入）"), "{text}");
         let detail = super::usage_detail_line(&summary);
-        assert!(detail.contains("duration 1000 ms"), "{detail}");
-        assert!(detail.contains("window 128000 source"), "{detail}");
-        assert!(detail.contains("verified 2026-12-29"), "{detail}");
+        assert!(detail.contains("耗时 1000 ms"), "{detail}");
+        assert!(detail.contains("窗口 128000 来源"), "{detail}");
+        assert!(detail.contains("核验于 2026-12-29"), "{detail}");
         let totals = dilu_core::usage::UsageTotals::from_requests(&snapshot.requests);
         assert_eq!(totals.total_tokens, Some(130));
         let totals_text = super::totals_line(&snapshot);
-        assert!(totals_text.contains("total 130"), "{totals_text}");
-        assert!(totals_text.contains("reason 4"), "{totals_text}");
+        assert!(totals_text.contains("总计 130"), "{totals_text}");
+        assert!(totals_text.contains("思考 4"), "{totals_text}");
         assert!(!totals_text.contains("170"), "{totals_text}");
     }
 
@@ -4004,16 +5175,17 @@ mod tests {
         );
         let output = render_tui_text(&app, 140, 32);
         let flat = output.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            flat.contains("cost $2.992500 USD (local estimate, not a bill"),
-            "{flat}"
-        );
-        assert!(
-            flat.contains("source https://example.test/pricing verified 2026-12-29"),
-            "{flat}"
-        );
-        assert!(flat.contains("conditions service_tier:standard;"), "{flat}");
-        assert!(flat.contains("input_tier:standard"), "{flat}");
+        for expected in [
+            "费用 $2.992500 USD",
+            "本地估算（非账单）",
+            "来源",
+            "https://example.test/pricing",
+            "核验于 2026-12-29",
+            "service_tier:standard",
+            "input_tier:standard",
+        ] {
+            assert!(flat.contains(expected), "missing {expected:?}: {flat}");
+        }
         assert!(!AppState::default().usage_panel_open);
         assert_eq!(app.input, "keep this prompt");
         assert!(
@@ -4023,12 +5195,12 @@ mod tests {
         );
 
         let detail = super::usage_detail_line(&summary);
-        assert!(detail.contains("cost $2.992500 USD"), "{detail}");
-        assert!(detail.contains("local estimate, not a bill"), "{detail}");
+        assert!(detail.contains("费用 $2.992500 USD"), "{detail}");
+        assert!(detail.contains("本地估算（非账单）"), "{detail}");
         let totals = super::totals_line(&store.snapshot());
-        assert!(totals.contains("cost $2.992500 USD"), "{totals}");
-        let footer = super::usage_footer_text(Some(&store.snapshot()));
-        assert!(!footer.contains("cost"), "{footer}");
+        assert!(totals.contains("费用 $2.992500 USD"), "{totals}");
+        let footer = super::usage_line(&summary);
+        assert!(!footer.contains("费用"), "{footer}");
 
         super::handle_key(
             &mut app,
@@ -4043,7 +5215,7 @@ mod tests {
 
         let unknown = known_usage(ContextWindowScope::InputOnly);
         let unknown_detail = super::usage_detail_line(&unknown);
-        assert!(unknown_detail.ends_with("cost unknown"), "{unknown_detail}");
+        assert!(unknown_detail.ends_with("费用未上报"), "{unknown_detail}");
         assert!(!unknown_detail.contains("$0.000000"));
         let unknown_store = UsageStore::new();
         send_usage_event(
@@ -4053,7 +5225,7 @@ mod tests {
             Some(unknown),
         );
         let unknown_totals = super::totals_line(&unknown_store.snapshot());
-        assert!(!unknown_totals.contains("cost"), "{unknown_totals}");
+        assert!(!unknown_totals.contains("费用"), "{unknown_totals}");
     }
 
     #[test]
@@ -4068,11 +5240,11 @@ mod tests {
         }));
         let detail = super::usage_detail_line(&reported);
         assert!(
-            detail.contains("cost $0.000000 USD (provider reported"),
+            detail.contains("费用 $0.000000 USD（服务商上报"),
             "{detail}"
         );
-        assert!(!detail.contains("local estimate"), "{detail}");
-        assert!(detail.contains("conditions none"), "{detail}");
+        assert!(!detail.contains("本地估算"), "{detail}");
+        assert!(detail.contains("条件 无条件"), "{detail}");
     }
 
     #[test]
@@ -4085,11 +5257,10 @@ mod tests {
             Some(known_usage(ContextWindowScope::InputOnly)),
         );
         send_usage_event(&store, "provider.anthropic", "claude", None);
-        let snapshot = store.snapshot();
-        assert_eq!(
-            super::usage_footer_text(Some(&snapshot)),
-            "Last: provider.anthropic/claude usage unknown"
-        );
+        let status = store.status();
+        assert_eq!(status.request_count, 2);
+        assert_eq!(status.unknown_requests, 1);
+        assert_eq!(status.input_tokens, Some(200));
     }
 
     #[test]
@@ -4127,17 +5298,14 @@ mod tests {
 
         let output = render_tui_text(&app, 120, 30);
         let flat = output.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains(
-            "Scope: this process only, includes subagents and summary calls; not persisted."
-        ));
-        assert!(flat.contains("Cumulative: requests 2 (unknown 1), total 300, in 200, out 100"));
-        assert!(flat.contains("cache R 80, W 30, 1h W 10, reason 20"));
-        assert!(flat.contains("#1 provider.openai/gpt-5 total 300, in 200, out 100"));
-        assert!(flat.contains("cache R 80 (40.0%), W 30, 1h W 10, reason 20"));
-        assert!(flat.contains("window 128000"));
-        assert!(flat.contains("request input 0.2%"));
-        assert!(flat.contains("not current context"));
-        assert!(flat.contains("#2 provider.anthropic/claude usage unknown"));
+        assert!(flat.contains("范围：仅本进程，包含子代理与摘要调用；不持久化。"));
+        assert!(flat.contains("累计：2 次请求（未上报 1 次），总计 300，输入 200，输出 100"));
+        assert!(flat.contains("缓存读 80，缓存写 30，缓存写1h 10，思考 20"));
+        assert!(flat.contains("#1 provider.openai/gpt-5 · 总计 300，输入 200，输出 100"));
+        assert!(flat.contains("缓存读 80 (40.0%)，缓存写 30，缓存写1h 10，思考 20"));
+        assert!(flat.contains("窗口 128000"));
+        assert!(flat.contains("本次输入占 0.2%"));
+        assert!(flat.contains("#2 provider.anthropic/claude · 用量未上报"));
         assert!(flat.contains("keep this prompt"));
 
         super::handle_key(
@@ -4160,11 +5328,11 @@ mod tests {
     #[test]
     fn non_input_only_context_window_scope_never_prints_a_ratio() {
         let line = super::usage_line(&known_usage(ContextWindowScope::InputOutputTotal));
-        assert!(line.contains("window 128000 (input_output_total), input ratio unknown"));
-        assert!(!line.contains("request input"));
+        assert!(line.contains("窗口 128000（输入输出合计），输入占比未知"));
+        assert!(!line.contains("本次输入占"));
         let line = super::usage_line(&known_usage(ContextWindowScope::Unspecified));
-        assert!(line.contains("window 128000 (unspecified), input ratio unknown"));
-        assert!(!line.contains("request input"));
+        assert!(line.contains("窗口 128000（未说明），输入占比未知"));
+        assert!(!line.contains("本次输入占"));
     }
 
     #[test]
@@ -4191,7 +5359,7 @@ mod tests {
         assert!(summary.context_window_scope.is_none());
         let value = serde_json::to_value(&summary).expect("summary json");
         assert!(value.get("context_window").is_none());
-        assert!(!super::usage_detail_line(&summary).contains("window"));
+        assert!(!super::usage_detail_line(&summary).contains("窗口"));
     }
 
     #[test]
@@ -4293,25 +5461,23 @@ mod tests {
     fn footer_hints_match_idle_busy_and_usage_panel_state() {
         let mut app = AppState::default();
         let idle = render_tui_text(&app, 80, 12);
-        assert!(idle.contains("Enter send"), "{idle}");
-        assert!(idle.contains("Ctrl+C exit"), "{idle}");
-        assert!(!idle.contains("Esc interrupt"), "{idle}");
+        assert!(!idle.contains("Enter 发送"), "{idle}");
+        assert!(!idle.contains("Esc 打断"), "{idle}");
 
         app.busy = true;
         let busy = render_tui_text(&app, 80, 12);
-        assert!(busy.contains("Esc interrupt"), "{busy}");
-        assert!(busy.contains("Ctrl+C interrupt / exit"), "{busy}");
+        assert!(busy.contains("Esc 打断"), "{busy}");
+        assert!(busy.contains("Ctrl+C 打断 / 退出"), "{busy}");
 
         app.busy = false;
         app.usage_panel_open = true;
         let panel = render_tui_text(&app, 80, 12);
-        assert!(panel.contains("Ctrl+O / Esc close"), "{panel}");
+        assert!(panel.contains("Ctrl+O / Esc 关闭"), "{panel}");
 
         app.busy = true;
         let busy_panel = render_tui_text(&app, 80, 12);
-        assert!(busy_panel.contains("Esc interrupt"), "{busy_panel}");
-        assert!(busy_panel.contains("Ctrl+O close"), "{busy_panel}");
-        assert!(busy_panel.contains("Esc interrupts"), "{busy_panel}");
+        assert!(busy_panel.contains("Esc 打断"), "{busy_panel}");
+        assert!(busy_panel.contains("Ctrl+O 关闭"), "{busy_panel}");
     }
 
     fn serve_json_once(
@@ -4425,16 +5591,14 @@ mod tests {
         let totals = dilu_core::usage::UsageTotals::from_requests(&snapshot.requests);
         assert_eq!(totals.total_tokens, Some(244));
         assert_eq!(totals.reasoning_tokens, Some(8));
-        assert_eq!(
-            super::usage_footer_text(Some(&snapshot)),
-            "Last: provider.openai_responses/gpt-5 usage unknown"
-        );
+        let status = store.status();
+        assert_eq!(status.request_count, 3);
+        assert_eq!(status.unknown_requests, 1);
         let detail = super::usage_detail_line(&summary);
-        assert!(detail.contains("window 200000"), "{detail}");
-        assert!(detail.contains("request input 0.1% of 200000"), "{detail}");
-        assert!(detail.contains("not current context"), "{detail}");
-        assert!(super::usage_line(&summary).contains("reason 4"));
-        assert!(!super::usage_line(&summary).contains("reason 8"));
+        assert!(detail.contains("窗口 200000"), "{detail}");
+        assert!(detail.contains("本次输入占 0.1%"), "{detail}");
+        assert!(super::usage_line(&summary).contains("思考 4"));
+        assert!(!super::usage_line(&summary).contains("思考 8"));
     }
 
     #[test]
@@ -4527,19 +5691,19 @@ mod tests {
         let snapshot = store.snapshot();
         let detail = super::usage_detail_line(snapshot.requests[0].usage.as_ref().expect("usage"));
         assert!(
-            detail.contains("cost $0.001929 USD (local estimate, not a bill"),
+            detail.contains("费用 $0.001929 USD（本地估算（非账单）"),
             "{detail}"
         );
         assert!(
-            detail.contains("source https://platform.claude.com/docs/en/about-claude/pricing"),
+            detail.contains("来源 https://platform.claude.com/docs/en/about-claude/pricing"),
             "{detail}"
         );
-        assert!(detail.contains("verified 2026-12-29"), "{detail}");
+        assert!(detail.contains("核验于 2026-12-29"), "{detail}");
         assert!(detail.contains("service_tier:standard"), "{detail}");
         let totals = super::totals_line(&snapshot);
-        assert!(totals.contains("cost $0.001929 USD"), "{totals}");
-        let footer = super::usage_footer_text(Some(&snapshot));
-        assert!(!footer.contains("cost"), "{footer}");
+        assert!(totals.contains("费用 $0.001929 USD"), "{totals}");
+        let footer = super::usage_line(snapshot.requests[0].usage.as_ref().expect("usage"));
+        assert!(!footer.contains("费用"), "{footer}");
     }
 
     fn question_request(
@@ -4608,28 +5772,29 @@ mod tests {
 
         let text = render_tui_text(&app, 80, 24);
         for expected in [
-            "Question 1/2",
+            "▌ 问题 1/2",
+            "问题 1/2",
             "Choose deployment target",
             "Production",
-            "(Recommended)",
-            "Other",
-            "Wait policy: wait_forever (no timeout active)",
-            "Answers are saved to the local session",
-            "Confirm",
-            "Cancel",
+            "（推荐）",
+            "其他：",
+            "等待策略：永久等待（未启用超时）",
+            "回答会保存到本地会话",
+            "确认",
+            "取消",
             "[ ]",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
-        assert!(!text.contains("Submit"));
+        assert!(!text.contains("提交"));
         // 推荐项只标记不预选。
-        assert!(text.contains("[ ] Production (Recommended)") || text.contains("[ ] Production"));
+        assert!(text.contains("[ ] Production（推荐）") || text.contains("[ ] Production"));
 
         send_question_keys(&mut app, &[KeyCode::Enter]);
         let text = render_tui_text(&app, 80, 24);
-        assert!(text.contains("Question 2/2"));
-        assert!(text.contains("Submit"));
-        assert!(!text.contains("Confirm"));
+        assert!(text.contains("问题 2/2"));
+        assert!(text.contains("提交"));
+        assert!(!text.contains("确认"));
     }
 
     #[test]
@@ -4647,9 +5812,8 @@ mod tests {
         let mut app = AppState::default();
         let _receiver = open_question(&mut app, request, timed_policy(5), Instant::now());
         let text = render_tui_text(&app, 80, 24);
-        assert!(text.contains("recommended_after_timeout"));
-        assert!(text.contains("time remaining:"));
-        assert!(text.contains("[ ] Alpha (Recommended)"));
+        assert!(text.contains("等待策略：超时后采用推荐项；剩余"));
+        assert!(text.contains("[ ] Alpha（推荐）"));
     }
 
     #[test]
@@ -4969,8 +6133,8 @@ mod tests {
         ));
         // 审批优先展示，问题面板隐藏。
         let text = render_tui_text(&app, 80, 24);
-        assert!(text.contains("Approval"));
-        assert!(!text.contains("Question 1/1"));
+        assert!(text.contains("批准"));
+        assert!(!text.contains("问题 1/1"));
 
         let (commands, _receiver) = mpsc::channel();
         super::route_key(
@@ -5187,7 +6351,7 @@ mod tests {
             receiver.try_recv().expect("cancel outcome"),
             UserQuestionOutcome::Cancelled
         );
-        assert!(app.status.contains("Ctrl+C again"));
+        assert!(app.status.contains("再按 Ctrl+C"));
         // 第二次 Ctrl+C 仍按既有两段式退出。
         super::route_key(
             &mut app,
@@ -5353,5 +6517,337 @@ mod tests {
             waiting.join().expect("first question"),
             UserQuestionOutcome::Cancelled
         );
+    }
+    #[test]
+    fn locale_resolution_and_language_commands_cover_system_override_and_aliases() {
+        use super::{LanguageCommand, Locale, parse_language_command};
+
+        assert_eq!(
+            Locale::resolve(Some("zh-CN"), Some("en_US.UTF-8")),
+            Locale::Zh
+        );
+        assert_eq!(Locale::resolve(Some("en-US"), Some("zh_CN")), Locale::En);
+        assert_eq!(Locale::resolve(None, Some("zh_CN")), Locale::Zh);
+        assert_eq!(Locale::resolve(None, Some("en_GB")), Locale::En);
+        assert_eq!(Locale::resolve(None, Some("C.UTF-8")), Locale::En);
+        assert_eq!(Locale::resolve(Some("auto"), Some("zh_CN")), Locale::Zh);
+        assert_eq!(
+            parse_language_command("/lang"),
+            Some(LanguageCommand::Toggle)
+        );
+        assert_eq!(
+            parse_language_command("  /LANGUAGE en  "),
+            Some(LanguageCommand::Set(Locale::En))
+        );
+        assert_eq!(
+            parse_language_command("/lang zh"),
+            Some(LanguageCommand::Set(Locale::Zh))
+        );
+        assert_eq!(
+            parse_language_command("/lang xx"),
+            Some(LanguageCommand::Invalid)
+        );
+        assert_eq!(
+            parse_language_command("/language en extra"),
+            Some(LanguageCommand::Invalid)
+        );
+        assert_eq!(parse_language_command("hello"), None);
+    }
+
+    #[test]
+    fn lang_command_switches_copy_without_dispatching_and_preserves_normal_messages() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::mpsc;
+
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState::default();
+        let locale = super::Locale::resolve(Some("zh"), None);
+        app.locale = locale;
+        app.status = "就绪".to_string();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &commands,
+        );
+        app.input.push_str("lang en");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.locale, super::Locale::En);
+        assert_eq!(app.status, "Ready");
+        assert_eq!(app.input, "");
+        assert!(receiver.try_recv().is_err());
+
+        app.input = "/lang".to_string();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.locale, super::Locale::Zh);
+        assert_eq!(app.status, "就绪");
+
+        app.input = "/lang xx".to_string();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.locale, super::Locale::Zh);
+        assert_eq!(app.status, "用法：/lang zh|en");
+        assert_eq!(app.input, "/lang xx");
+        assert!(receiver.try_recv().is_err());
+
+        app.input = "你好".to_string();
+        app.locale = super::Locale::En;
+        app.status = "Ready".to_string();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::Prompt(prompt)) if prompt == "你好"
+        ));
+        assert_eq!(app.status, "Working...");
+    }
+
+    #[test]
+    fn english_screen_covers_header_hero_composer_footer_and_approval_copy() {
+        let mut app = AppState {
+            locale: super::Locale::En,
+            status: "Ready".to_string(),
+            ..AppState::default()
+        };
+        let output = render_tui_text(&app, 100, 24);
+        for expected in [
+            "Ready",
+            "Terminal AI coding assistant",
+            "Type a message below to get started.",
+            "Type a message...",
+            "◆ not provided",
+        ] {
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
+        }
+        for unexpected in ["就绪", "终端 AI 编程助手", "输入消息", "Enter 发送"] {
+            assert!(
+                !output.contains(unexpected),
+                "unexpected {unexpected:?} in:\n{output}"
+            );
+        }
+
+        app.pending_approval = Some("write file".to_string());
+        let approval = render_tui_text(&app, 80, 12);
+        for expected in [
+            "Approval required",
+            "Deny",
+            "Approve",
+            "y approve · n / Esc deny",
+        ] {
+            assert!(
+                approval.contains(expected),
+                "missing {expected:?} in:\n{approval}"
+            );
+        }
+        assert!(!approval.contains("批准请求"));
+
+        let rect = super::question_control_rects_in(
+            ratatui::layout::Rect::new(0, 0, 80, 3),
+            true,
+            super::Locale::En,
+        );
+        let approve = super::approval_action_regions_in(
+            ratatui::layout::Rect::new(0, 0, 80, 1),
+            super::Locale::En,
+        );
+        assert!(
+            rect.0.width > 6,
+            "English Submit button width should include the longer label"
+        );
+        assert!(
+            approve.1.width > 7,
+            "English Approve button width should match its label"
+        );
+    }
+
+    #[test]
+    fn english_question_and_usage_panels_and_status_translations() {
+        let request = question_request(
+            serde_json::json!({
+                "questions": [{
+                    "question": "Pick one",
+                    "options": [{"id": "a", "label": "A"}],
+                    "recommended": ["a"]
+                }]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout,
+        );
+        let mut app = AppState {
+            locale: super::Locale::En,
+            ..AppState::default()
+        };
+        let _receiver = open_question(&mut app, request, timed_policy(300), Instant::now());
+        let output = render_tui_text(&app, 80, 24);
+        for expected in [
+            "Question 1/1",
+            "(recommended)",
+            "Other:",
+            "Wait policy: use recommended on timeout",
+            "Answers are saved to the local session",
+            "Submit",
+            "Cancel",
+        ] {
+            assert!(
+                output.contains(expected),
+                "missing {expected:?} in:\n{output}"
+            );
+        }
+        for unexpected in ["问题 1/1", "（推荐）", "其他：", "等待策略", "提交", "取消"]
+        {
+            assert!(
+                !output.contains(unexpected),
+                "unexpected {unexpected:?} in:\n{output}"
+            );
+        }
+        let (confirm, cancel) = super::question_control_rects_in(
+            super::layout_areas(ratatui::layout::Rect::new(0, 0, 80, 24), &app)[2],
+            true,
+            super::Locale::En,
+        );
+        assert_eq!(confirm.width, 8);
+        assert_eq!(cancel.width, 8);
+        assert!(super::point_in_rect(confirm, confirm.x, confirm.y));
+        assert!(super::point_in_rect(cancel, cancel.x, cancel.y));
+
+        let mut usage = AppState {
+            locale: super::Locale::En,
+            usage_panel_open: true,
+            ..AppState::default()
+        };
+        let panel = render_tui_text(&usage, 80, 12);
+        assert!(panel.contains("Usage"), "{panel}");
+        assert!(panel.contains("Ctrl+O / Esc close"), "{panel}");
+        assert!(
+            panel.contains("The current backend does not provide usage information."),
+            "{panel}"
+        );
+        assert!(!panel.contains("用量"));
+
+        usage.usage_panel_open = false;
+        usage.busy = true;
+        usage.status = "Working...".to_string();
+        usage.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "hi".to_string(),
+        });
+        let output = render_tui_text(&usage, 80, 12);
+        assert!(output.contains("hi"), "{output}");
+        assert!(output.contains("Working..."), "{output}");
+        assert!(!output.contains("助手"), "{output}");
+        assert!(!output.contains("Assistant"), "{output}");
+        assert_eq!(
+            super::translate_status("处理中...（2 条排队）", super::Locale::En, 2),
+            "Working... (2 queued)"
+        );
+        assert_eq!(
+            super::translate_status("Ready", super::Locale::Zh, 0),
+            "就绪"
+        );
+        assert_eq!(
+            super::translate_status("Working... (2 queued)", super::Locale::Zh, 2),
+            "处理中...（2 条排队）"
+        );
+    }
+
+    #[test]
+    fn branch_is_found_from_nested_workspace_directory() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        std::fs::create_dir_all(temp.path().join(".git")).expect("git dir");
+        std::fs::write(
+            temp.path().join(".git/HEAD"),
+            "ref: refs/heads/feature/nested\n",
+        )
+        .expect("git head");
+        let nested = temp.path().join("crates/dilu");
+        std::fs::create_dir_all(&nested).expect("nested dir");
+
+        assert_eq!(
+            super::read_git_branch(&nested, super::Locale::Zh).as_deref(),
+            Some("feature/nested")
+        );
+    }
+
+    #[test]
+    fn branch_is_found_through_relative_gitdir_file() {
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let workspace = temp.path().join("worktree");
+        let gitdir = temp.path().join("gitdir");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&gitdir).expect("gitdir");
+        std::fs::write(workspace.join(".git"), "gitdir: ../gitdir\n").expect("git file");
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/worktree\n").expect("git head");
+
+        assert_eq!(
+            super::read_git_branch(&workspace, super::Locale::Zh).as_deref(),
+            Some("worktree")
+        );
+    }
+
+    #[test]
+    fn usage_panel_scroll_reaches_wrapped_last_request() {
+        let store = Arc::new(UsageStore::new());
+        let model = format!("start-{}-END", "x".repeat(240));
+        send_usage_event(
+            &store,
+            "provider.openai",
+            &model,
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        let mut app = app_with_input("prompt");
+        app.usage_store = Some(store);
+        app.usage_panel_open = true;
+        app.usage_scroll = u16::MAX;
+
+        let output = render_tui_text(&app, 50, 12);
+        assert!(output.contains("-END"), "{output}");
+    }
+
+    #[test]
+    fn question_prompt_wrap_keeps_tail_visible() {
+        let prompt = format!("{}TAIL", "word ".repeat(80));
+        let request = question_request(
+            serde_json::json!({
+                "questions": [
+                    {
+                        "question": prompt,
+                        "options": [{"id": "ok", "label": "OK"}]
+                    }
+                ]
+            }),
+            dilu_core::user_question::UserQuestionWaitMode::WaitForever,
+        );
+        let mut app = AppState::default();
+        let _receiver = open_question(&mut app, request, wait_forever_policy(), Instant::now());
+
+        let output = render_tui_text(&app, 40, 20);
+        assert!(output.contains("TAIL"), "{output}");
+    }
+
+    #[test]
+    fn transcript_wrap_keeps_latest_message_tail_visible() {
+        let mut app = AppState::default();
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: format!("{}TAIL", "word ".repeat(80)),
+        });
+
+        let output = render_tui_text(&app, 30, 8);
+        assert!(output.contains("TAIL"), "{output}");
     }
 }

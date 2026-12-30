@@ -75,6 +75,7 @@ fn test_backend(
         project_instructions: None,
         skill_index: None,
         memory_index: None,
+        session_resources: crate::tui::SessionResources::default(),
         session_error: false,
         unpersisted_response: None,
         interrupt_flag: Mutex::new(None),

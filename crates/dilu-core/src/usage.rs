@@ -346,10 +346,86 @@ impl UsageTotals {
     }
 }
 
+/// 底栏与状态展示用的常量体积摘要；record 时增量维护，不随请求数增长。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageStatus {
+    pub request_count: usize,
+    pub unknown_requests: usize,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    /// 最近一次带耗时的已上报请求的整次请求平均输出速率。
+    pub latest_output_tokens_per_second: Option<f64>,
+    /// 最近一次请求可用的上下文窗口与输入占比；缺失保持 None。
+    pub latest_context_window: Option<u32>,
+    pub latest_input_window_ratio: Option<f64>,
+}
+
+#[derive(Default)]
+struct UsageStoreInner {
+    snapshot: UsageSnapshot,
+    status: UsageStatus,
+    input_acc: Option<Option<u64>>,
+    output_acc: Option<Option<u64>>,
+    total_acc: Option<Option<u64>>,
+    cache_read_acc: Option<Option<u64>>,
+    cache_write_acc: Option<Option<u64>>,
+    cache_write_1h_acc: Option<Option<u64>>,
+    reasoning_acc: Option<Option<u64>>,
+}
+
+impl UsageStoreInner {
+    fn record(&mut self, request: UsageRequest) {
+        fn add(slot: &mut Option<Option<u64>>, value: Option<u64>) {
+            let Some(value) = value else {
+                return;
+            };
+            *slot = match *slot {
+                None => Some(Some(value)),
+                Some(None) => Some(None),
+                Some(Some(current)) => Some(current.checked_add(value)),
+            };
+        }
+        self.status.request_count += 1;
+        if let Some(usage) = request.usage.as_ref() {
+            add(&mut self.input_acc, usage.input_tokens);
+            add(&mut self.output_acc, usage.output_tokens);
+            add(&mut self.total_acc, usage.total_tokens);
+            add(&mut self.cache_read_acc, usage.cache_read_tokens);
+            add(&mut self.cache_write_acc, usage.cache_write_tokens);
+            add(&mut self.cache_write_1h_acc, usage.cache_write_1h_tokens);
+            add(&mut self.reasoning_acc, usage.reasoning_tokens);
+            if usage.request_average_output_tokens_per_second.is_some() {
+                self.status.latest_output_tokens_per_second =
+                    usage.request_average_output_tokens_per_second;
+            }
+            self.status.latest_context_window = usage.context_window;
+            self.status.latest_input_window_ratio = usage.input_window_ratio;
+        } else {
+            self.status.unknown_requests += 1;
+            self.snapshot.unknown_requests += 1;
+            self.status.latest_context_window = None;
+            self.status.latest_input_window_ratio = None;
+        }
+        self.status.input_tokens = self.input_acc.flatten();
+        self.status.output_tokens = self.output_acc.flatten();
+        self.status.total_tokens = self.total_acc.flatten();
+        self.status.cache_read_tokens = self.cache_read_acc.flatten();
+        self.status.cache_write_tokens = self.cache_write_acc.flatten();
+        self.status.cache_write_1h_tokens = self.cache_write_1h_acc.flatten();
+        self.status.reasoning_tokens = self.reasoning_acc.flatten();
+        self.snapshot.requests.push(request);
+    }
+}
+
 /// 进程内用量存储：事件订阅者写入，TUI 读取；进程结束即消失。
 #[derive(Default)]
 pub struct UsageStore {
-    snapshot: Mutex<UsageSnapshot>,
+    inner: Mutex<UsageStoreInner>,
 }
 
 impl UsageStore {
@@ -358,18 +434,23 @@ impl UsageStore {
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
-        self.snapshot
+        self.inner
             .lock()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    /// 常量体积摘要，供 TUI 底栏逐帧读取，避免每帧克隆完整请求列表。
+    pub fn status(&self) -> UsageStatus {
+        self.inner
+            .lock()
+            .map(|guard| guard.status.clone())
             .unwrap_or_default()
     }
 
     fn record(&self, request: UsageRequest) {
-        if let Ok(mut guard) = self.snapshot.lock() {
-            if request.usage.is_none() {
-                guard.unknown_requests += 1;
-            }
-            guard.requests.push(request);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.record(request);
         }
     }
 

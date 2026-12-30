@@ -20,10 +20,10 @@ use crate::pair_rollback::{pair_rollback_notice, persist_file_anchor};
 use crate::question_gate::{InteractionState, QuestionChannel, QuestionGate};
 use crate::sandbox_setup::sandbox_startup_warnings;
 use crate::session_journal::{SessionJournal, journal_poisoned};
-use crate::tui::{BackendError, ConversationBackend};
-use dilu_core::instructions::collect_project_instructions;
+use crate::tui::{BackendError, ConversationBackend, SessionInfo, SessionResources};
+use dilu_core::instructions::collect_project_instructions_with_sources;
 use dilu_core::memory;
-use dilu_core::skills::collect_skill_index;
+use dilu_core::skills::collect_skill_index_with_names;
 
 /// 会话错误统一文案（C17）：runtime 与 tui 共用同一常量。
 pub(crate) use crate::SESSION_ERROR_TEXT;
@@ -142,6 +142,8 @@ pub struct RuntimeBackend {
     skill_index: Option<String>,
     /// 会话首条 system 快照的记忆索引（None = 无记忆目录或空白索引）。
     memory_index: Option<String>,
+    /// 启动摘要：只列实际加载的指令/技能/扩展，不包含正文。
+    session_resources: SessionResources,
     /// hooks：配置 + 信任闸已在 build 时裁决，这里是加载结果。
     /// trace：诊断订阅者（None = 未启用；启用时随总线挂载）。
     trace: Option<std::sync::Arc<dilu_core::trace::TraceSubscriber>>,
@@ -247,14 +249,48 @@ impl RuntimeBackend {
         dilu_core::trust::verify_trust_with_compat_env(&workspace, compat_env)
             .map_err(|error| RuntimeError::Trust(error.to_string()))?;
         // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
-        let project_instructions = collect_project_instructions(&workspace, compat_env)
+        // 摘要与正文同源，避免读失败时摘要仍列出文件。
+        let loaded_instructions = collect_project_instructions_with_sources(&workspace, compat_env)
             .ok()
-            .filter(|text| !text.is_empty());
-        let skill_index = collect_skill_index(&workspace)
+            .filter(|loaded| !loaded.text.is_empty());
+        let project_instructions = loaded_instructions
+            .as_ref()
+            .map(|loaded| loaded.text.clone());
+        let instruction_sources = loaded_instructions
+            .map(|loaded| loaded.sources)
+            .unwrap_or_default();
+        let skill_index = collect_skill_index_with_names(&workspace)
             .ok()
-            .filter(|text| !text.is_empty());
+            .filter(|index| !index.text.is_empty());
         // 记忆索引会话首条 system 快照一次（memory-files D3）；读失败降级为无记忆。
         let memory_index = memory::index_section(&workspace).ok().flatten();
+        // LSP 只有真正连接成功才算已加载；配置了但启动失败不能出现在摘要里。
+        let lsp_bridge = config.lsp_server_path().and_then(|server| {
+            dilu_lsp::LspSymbolBridge::connect(Path::new(server))
+                .map(|bridge| (server.to_owned(), bridge))
+        });
+        let lsp_name = lsp_bridge.as_ref().map(|(server, _)| {
+            Path::new(server)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| server.clone())
+        });
+        let symbol_enhancer = lsp_bridge.map(|(_, bridge)| {
+            let enhancer: Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer> = Arc::new(bridge);
+            enhancer
+        });
+        let mut session_resources = SessionResources {
+            project_instructions: instruction_sources,
+            skills: skill_index
+                .as_ref()
+                .map(|index| index.names.clone())
+                .unwrap_or_default(),
+            memory: memory_index.is_some(),
+            mcp_servers: mcp.servers.clone(),
+            hooks: hooks.hooks.len(),
+            lsp: lsp_name,
+            trace: false,
+        };
         // trace：默认关闭（无配置文件零行为）；损坏/越界配置只拒启用 trace 本身。
         let trace = {
             let dir = Dir::open_ambient_dir(&workspace, cap_std::ambient_authority())
@@ -270,6 +306,7 @@ impl RuntimeBackend {
                 Ok(_) | Err(_) => None,
             }
         };
+        session_resources.trace = trace.is_some();
         // 审计（audit-event-stream）：默认启用且不可配置关闭；配置损坏只告警不停用。
         // 创建失败显式告警（不静默降级），会话照常运行——审计缺失不阻断会话。
         let audit = {
@@ -415,18 +452,12 @@ impl RuntimeBackend {
                 code_mode_enabled: config.code_mode_enabled(),
                 background_tasks: dilu_core::tools::BackgroundTaskTable::new(),
                 syntax_validator: Arc::new(dilu_core::syntax::SyntaxValidator::new()),
-                symbol_enhancer: config
-                    .lsp_server_path()
-                    .and_then(|server| dilu_lsp::LspSymbolBridge::connect(Path::new(server)))
-                    .map(|bridge| {
-                        let enhancer: Arc<dyn dilu_core::symbol::SymbolNavigationEnhancer> =
-                            Arc::new(bridge);
-                        enhancer
-                    }),
+                symbol_enhancer,
                 sandbox,
                 project_instructions,
-                skill_index,
+                skill_index: skill_index.map(|index| index.text),
                 memory_index,
+                session_resources,
                 trace,
                 audit,
                 hook_subscriber,
@@ -550,6 +581,14 @@ impl RuntimeBackend {
 impl ConversationBackend for RuntimeBackend {
     fn usage_store(&self) -> Option<Arc<dilu_core::usage::UsageStore>> {
         Some(RuntimeBackend::usage_store(self))
+    }
+
+    fn session_info(&self) -> Option<SessionInfo> {
+        Some(SessionInfo {
+            model: self.model.clone(),
+            workspace: self.workspace.clone(),
+            resources: self.session_resources.clone(),
+        })
     }
 
     fn approval_channel(&self) -> Option<crate::runtime::ApprovalChannel> {

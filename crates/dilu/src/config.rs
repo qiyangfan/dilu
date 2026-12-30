@@ -444,17 +444,25 @@ impl RuntimeConfig {
     /// MCP 是增强面：连接失败不报错，降级为逐服务器警告（mcp-client D6）。
     pub fn connect_mcp_servers(&self) -> McpConnectOutcome {
         let mut tools = Vec::new();
+        let mut servers = Vec::new();
         let mut failures = Vec::new();
         for config in &self.mcp_servers {
             match McpBridge::for_server(config) {
-                Ok(bridges) => tools.extend(bridges),
+                Ok(bridges) => {
+                    servers.push(config.name.clone());
+                    tools.extend(bridges);
+                }
                 Err(error) => failures.push(McpConnectFailure {
                     server: config.name.clone(),
                     message: error.to_string(),
                 }),
             }
         }
-        McpConnectOutcome { tools, failures }
+        McpConnectOutcome {
+            tools,
+            servers,
+            failures,
+        }
     }
 
     /// 在 `build_registry` 结果上叠加 MCP 桥，并保留 provider 降级警告。
@@ -802,6 +810,8 @@ fn parse_mcp_servers(raw: &str) -> Result<Vec<McpServerConfig>, ConfigError> {
 #[derive(Debug, Default)]
 pub struct McpConnectOutcome {
     pub tools: Vec<McpBridge>,
+    /// 连接成功且完成工具枚举的服务器名（含零工具服务器）。
+    pub servers: Vec<String>,
     pub failures: Vec<McpConnectFailure>,
 }
 
@@ -1281,6 +1291,7 @@ mod tests {
 
         let outcome = config.connect_mcp_servers();
         assert_eq!(outcome.tools.len(), 2); // echo_word + fail_echo
+        assert_eq!(outcome.servers, vec!["echo".to_string()]);
         assert_eq!(outcome.failures.len(), 1);
         assert_eq!(outcome.failures[0].server, "broken");
         // 错误文本不泄漏命令路径。

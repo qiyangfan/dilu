@@ -24,15 +24,28 @@ const FRONTMATTER_LIMIT_BYTES: usize = 16 * 1024;
 /// 符号链接拒读（评审 P1）：路径组件或 SKILL.md 本身为 symlink 时按缺失跳过，
 /// 与 instructions::read_truncated 同口径——仓库可控的重定向不得把读取引到仓库外文件。
 pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
+    collect_skill_index_with_names(workspace).map(|index| index.text)
+}
+
+/// 技能索引正文与技能名来自同一次扫描；技能名可能含冒号，不能从渲染后的索引文本反解析。
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct SkillIndex {
+    pub text: String,
+    pub names: Vec<String>,
+}
+
+pub fn collect_skill_index_with_names(workspace: &Path) -> std::io::Result<SkillIndex> {
     let skills_root = workspace.join(".agents");
     let skills_dir = skills_root.join("skills");
     if is_symlink(&skills_root) || is_symlink(&skills_dir) {
-        return Ok(String::new());
+        return Ok(SkillIndex::default());
     }
     let entries = match std::fs::read_dir(&skills_dir) {
         Ok(entries) => entries,
         // 目录不存在：无技能面，不是错误。
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SkillIndex::default());
+        }
         Err(error) => return Err(error),
     };
 
@@ -62,9 +75,13 @@ pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
     }
 
     if skill_entries.is_empty() && invalid_count == 0 {
-        return Ok(String::new());
+        return Ok(SkillIndex::default());
     }
 
+    let names = skill_entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     let mut index = String::from("## 可用技能（.agents/skills）\n\n");
     index.push_str("正文不在此处；需要时按路径用只读工具读取对应 SKILL.md。\n\n");
     for entry in &skill_entries {
@@ -78,7 +95,7 @@ pub fn collect_skill_index(workspace: &Path) -> std::io::Result<String> {
     if invalid_count > 0 {
         index.push_str(&format!("\n（跳过 {invalid_count} 个无效技能条目）\n"));
     }
-    Ok(index)
+    Ok(SkillIndex { text: index, names })
 }
 
 /// 路径为符号链接时返回 true（不存在返回 false）。
@@ -285,6 +302,23 @@ mod tests {
         let index = collect_skill_index(&root)?;
         fs::remove_dir_all(&root).ok();
         assert!(index.contains("跳过 1 个无效技能条目"));
+        Ok(())
+    }
+
+    #[test]
+    fn skill_names_come_from_frontmatter_even_with_colons() -> std::io::Result<()> {
+        let root = temp_workspace()?;
+        write_skill(
+            &root,
+            "team",
+            "name: team:review\ndescription: Reviews changes\n",
+            "body",
+        )?;
+
+        let index = collect_skill_index_with_names(&root)?;
+        fs::remove_dir_all(&root).ok();
+        assert_eq!(index.names, vec!["team:review"]);
+        assert!(index.text.contains("- team:review: Reviews changes"));
         Ok(())
     }
 }
