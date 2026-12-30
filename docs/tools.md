@@ -203,7 +203,7 @@ Report message counts, overlay count, and estimated view tokens.
 
 ### delegate
 
-Delegate a self-contained subtask to a sandboxed subagent; returns only the final summary. Optional built-in roles via `profile`: research (read-only investigation, background allowed), review (read-only defect review), implement (write/edit/bash within parent permissions); unknown or empty ids are rejected before startup. Role prompts are embedded by default and overridable via DILU_AGENT_PROMPTS_DIR.
+Delegate a self-contained subtask to a sandboxed subagent; returns only the final summary. Optional built-in roles via `profile`: research (read-only investigation, background allowed), review (read-only defect review), implement (write/edit/bash within parent permissions); unknown or empty ids are rejected before startup. Role prompts are embedded by default and overridable via the configured prompt directory.
 
 ```json
 {

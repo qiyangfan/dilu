@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use crossterm::ExecutableCommand;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -858,7 +858,6 @@ impl TuiPreferences {
         }
     }
 }
-
 
 pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     run_tui_with_preferences(backend, TuiPreferences::default())
@@ -2210,7 +2209,7 @@ fn composer_height(area: Rect, app: &AppState) -> u16 {
     // 至少给对话区留一行，避免多行输入把转录内容完全挤掉。
     let max_height = area
         .height
-        .saturating_sub(footer_height(area, activity_line_visible(app)).saturating_add(1))
+        .saturating_sub(footer_height(area).saturating_add(1))
         .max(1);
     desired.min(max_height)
 }
@@ -2519,10 +2518,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
     if reserve_rule_row && has_assistant_response(app) {
         let rule = "─".repeat(usize::from(area.width));
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                rule,
-                Style::default().fg(Color::DarkGray),
-            )),
+            Paragraph::new(Span::styled(rule, Style::default().fg(Color::DarkGray))),
             Rect {
                 x: area.x,
                 y: area.y,
@@ -2586,10 +2582,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
         let summary = attachment_summary(&app.attachments, app.locale);
         let summary = truncate_to_width(&summary, usize::from(area.width));
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                summary,
-                Style::default().fg(Color::DarkGray),
-            )),
+            Paragraph::new(Span::styled(summary, Style::default().fg(Color::DarkGray))),
             Rect {
                 x: area.x,
                 y: field_y,
@@ -2753,10 +2746,7 @@ fn status_metric_spans_in(
 ) -> Vec<Span<'static>> {
     let metric = |label: &'static str, value: String| -> Vec<Span<'static>> {
         vec![
-            Span::styled(
-                format!("{label} "),
-                Style::default().fg(Color::DarkGray),
-            ),
+            Span::styled(format!("{label} "), Style::default().fg(Color::DarkGray)),
             Span::styled(value, Style::default().fg(Color::Gray)),
         ]
     };
@@ -2800,10 +2790,7 @@ fn status_metric_spans_in(
     let mut spans = Vec::new();
     for (index, piece) in pieces.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(
-                " · ",
-                Style::default().fg(Color::DarkGray),
-            ));
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
         }
         spans.extend(piece);
     }
@@ -2845,15 +2832,8 @@ fn status_left_spans_in(app: &AppState) -> Vec<Span<'static>> {
     let workspace = app
         .session_info
         .as_ref()
-        .map(|info| display_workspace(&info.workspace))
-        .unwrap_or_else(|| "—".to_string());
-    let branch = app.branch.clone().unwrap_or_else(|| "—".to_string());
-    let branch_color = if app.branch.is_some() {
-        Color::Green
-    } else {
-        Color::DarkGray
-    };
-    vec![
+        .map(|info| display_workspace(&info.workspace));
+    let mut spans = vec![
         Span::styled(dot, Style::default().fg(dot_color)),
         Span::raw(" "),
         Span::styled(
@@ -2862,11 +2842,16 @@ fn status_left_spans_in(app: &AppState) -> Vec<Span<'static>> {
                 .fg(if app.busy { Color::Yellow } else { Color::Gray })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(workspace, Style::default().fg(Color::Gray)),
-        Span::styled("  ·  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(branch, Style::default().fg(branch_color)),
-    ]
+    ];
+    if let Some(workspace) = workspace {
+        spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(workspace, Style::default().fg(Color::Gray)));
+    }
+    if let Some(branch) = app.branch.clone() {
+        spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(branch, Style::default().fg(Color::Green)));
+    }
+    spans
 }
 
 fn footer_hints_in(app: &AppState) -> &'static str {
@@ -2977,11 +2962,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
             Span::styled(
                 app.status.clone(),
                 Style::default()
-                    .fg(if app.busy {
-                        Color::Yellow
-                    } else {
-                        Color::Gray
-                    })
+                    .fg(if app.busy { Color::Yellow } else { Color::Gray })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
@@ -3002,10 +2983,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
                 taken.push(ch);
                 width += w;
             }
-            spans.push(Span::styled(
-                taken,
-                Style::default().fg(Color::DarkGray),
-            ));
+            spans.push(Span::styled(taken, Style::default().fg(Color::DarkGray)));
         }
         vec![Line::from(spans)]
     };
@@ -4851,7 +4829,7 @@ impl AppState {
                 self.status = self.locale.text("就绪", "Ready").to_string();
             }
             Err(error) => {
-                        if session_error {
+                if session_error {
                     self.backend_available = false;
                     self.queued.clear();
                     if let Some(response) = unpersisted_response {
@@ -4901,7 +4879,7 @@ impl AppState {
                     self.queued.pop_front();
                     self.remove_from_injection_queue(seq);
                     self.busy = true;
-                                self.status = self.locale.text("处理中...", "Working...").to_string();
+                    self.status = self.locale.text("处理中...", "Working...").to_string();
                     return Some(front);
                 }
                 self.queued.pop_front();
@@ -4910,7 +4888,7 @@ impl AppState {
         }
         if let Some((_, next)) = self.queued.pop_front() {
             self.busy = true;
-                self.status = self.locale.text("处理中...", "Working...").to_string();
+            self.status = self.locale.text("处理中...", "Working...").to_string();
             return Some(next);
         }
         None
@@ -5030,7 +5008,6 @@ impl Drop for TerminalSession {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::Color;
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::Arc;
@@ -5042,6 +5019,7 @@ mod tests {
     };
     use dilu_core::UserInput;
     use dilu_core::user_question::UserQuestionOutcome;
+    use ratatui::style::Color;
 
     use super::TUI_SESSION_ERROR_TEXT as SESSION_ERROR_TEXT;
     use super::{
@@ -5424,7 +5402,6 @@ mod tests {
             "终端 AI 编程助手",
             "在下方输入一条消息开始。",
             "❯",
-            "输入消息...",
             "◆ 未提供",
             "就绪",
         ] {
@@ -8348,6 +8325,7 @@ mod tests {
             receiver.try_recv(),
             Ok(super::BackendCommand::AskBtw(question)) if question == "what is happening?"
         ));
+    }
 
     #[test]
     fn english_screen_covers_header_hero_composer_footer_and_approval_copy() {
@@ -8361,7 +8339,6 @@ mod tests {
             "Ready",
             "Terminal AI coding assistant",
             "Type a message below to get started.",
-            "Type a message...",
             "◆ not provided",
         ] {
             assert!(
@@ -8794,11 +8771,6 @@ mod tests {
             Some("clipboard.png".to_string()),
             TINY_PNG.to_vec(),
         )
-    }
-
-    fn arm_slash_input(app: &mut AppState, input: &str) {
-        app.input = input.to_owned();
-        app.slash_execution_armed = true;
     }
 
     #[test]

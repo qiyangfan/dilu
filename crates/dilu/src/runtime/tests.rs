@@ -97,9 +97,9 @@ fn test_backend(
         audit: None,
         usage_store: Arc::new(dilu_core::usage::UsageStore::new()),
         summary_event_slot: Arc::new(Mutex::new(None)),
-    }
         image_input_supported: true,
         model_metadata_override: None,
+    }
     .apply_overrides(overrides))
 }
 
@@ -110,8 +110,8 @@ struct RuntimeBackendOverrides {
     skill_index: Option<String>,
     memory_index: Option<String>,
     approval: Option<std::sync::Arc<ApprovalGate>>,
-    trace: Option<Arc<dilu_core::trace::TraceSubscriber>>,
     hook_subscriber: Option<HookSubscriber>,
+    trace: Option<Arc<dilu_core::trace::TraceSubscriber>>,
     audit: Option<Arc<dilu_core::audit::AuditSubscriber>>,
 }
 
@@ -130,10 +130,10 @@ impl RuntimeBackend {
         if overrides.approval.is_some() {
             self.approval = overrides.approval;
         }
-        if overrides.trace.is_some() {
         if overrides.hook_subscriber.is_some() {
             self.hook_subscriber = overrides.hook_subscriber;
         }
+        if overrides.trace.is_some() {
             self.trace = overrides.trace;
         }
         if overrides.audit.is_some() {
@@ -143,7 +143,6 @@ impl RuntimeBackend {
     }
 }
 
-struct MockProvider(AtomicUsize);
 #[cfg(unix)]
 #[test]
 fn plugin_state_management_event_reaches_configured_hooks() -> Result<(), Box<dyn std::error::Error>>
@@ -180,6 +179,7 @@ fn plugin_state_management_event_reaches_configured_hooks() -> Result<(), Box<dy
     Ok(())
 }
 
+struct MockProvider(AtomicUsize);
 
 impl NativePlugin for MockProvider {
     fn descriptor(&self) -> PluginDescriptor {
@@ -236,15 +236,15 @@ fn session_messages() -> Vec<Message> {
             content: "system prompt".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
-        },
             attachments: Vec::new(),
+        },
         Message {
             role: Role::User,
             content: "inspect this workspace".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
-        },
             attachments: Vec::new(),
+        },
         Message {
             role: Role::Assistant,
             content: String::new(),
@@ -255,22 +255,22 @@ fn session_messages() -> Vec<Message> {
                 provider_metadata: None,
             }],
             tool_call_id: None,
-        },
             attachments: Vec::new(),
+        },
         Message {
             role: Role::Tool,
             content: "{\"content\":\"source\"}".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call-1".to_owned()),
-        },
             attachments: Vec::new(),
+        },
         Message {
             role: Role::Assistant,
             content: "The file contains source.".to_owned(),
             tool_calls: Vec::new(),
             tool_call_id: None,
-        },
             attachments: Vec::new(),
+        },
     ]
 }
 
@@ -300,8 +300,8 @@ fn session_messages_survive_reopen_and_existing_bytes_are_preserved()
         content: "continue".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
-    };
         attachments: Vec::new(),
+    };
     reopened
         .append_message(&follow_up)
         .map_err(|_| std::io::Error::other("session append failed"))?;
@@ -542,13 +542,14 @@ fn runtime_trust_check_uses_compatibility_instruction_mode()
     std::fs::write(claude_dir.join("CLAUDE.md"), "compat instructions")?;
     dilu_core::trust::verify_trust_with_compat_env(&directory.0, None)?;
     let variables = HashMap::from([
-        ("DILU_PROVIDER".to_owned(), "gemini".to_owned()),
+        ("protocol".to_owned(), "gemini".to_owned()),
+        ("compat_claude".to_owned(), "true".to_owned()),
         (
             "GEMINI_API_KEY".to_owned(),
             "very-secret-gemini-key".to_owned(),
         ),
         (
-            "DILU_SESSION_FILE".to_owned(),
+            "session_file".to_owned(),
             directory
                 .0
                 .join("session.jsonl")
@@ -556,8 +557,8 @@ fn runtime_trust_check_uses_compatibility_instruction_mode()
                 .into_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_env_map(&variables)?;
-    let result = RuntimeBackend::new_with_mcp(&config, &directory.0, Some("1"));
+    let config = RuntimeConfig::from_config_values(&variables, false)?;
+    let result = RuntimeBackend::new_with_mcp(&config, &directory.0);
     let error = match result {
         Ok(_) => return Err("compatibility instructions bypassed the trust gate".into()),
         Err(error) => error,
@@ -816,12 +817,14 @@ fn compression_end_to_end_offloads_overlays_and_keeps_originals_readable()
         content: "system prompt".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     journal.append_message(&Message {
         role: Role::User,
         content: "inspect this workspace".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     journal.append_message(&Message {
         role: Role::Assistant,
@@ -833,18 +836,17 @@ fn compression_end_to_end_offloads_overlays_and_keeps_originals_readable()
             provider_metadata: None,
         }],
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     journal.append_message(&tool_message)?;
 
     // 第二层：追加覆盖层后模型视图换入摘要，原始记录仍按原顺序可读。
-        attachments: Vec::new(),
     let snapshot = journal.load_context()?;
     let overlay = SummaryOverlay::new(
         snapshot.message_ids[1].clone(),
         snapshot.message_ids[3].clone(),
         "write exchange summarized",
     )?;
-        attachments: Vec::new(),
     journal.append_summary_overlay(&overlay)?;
     let raw_before = journal.load_messages()?;
     let after = journal.load_context()?;
@@ -856,7 +858,6 @@ fn compression_end_to_end_offloads_overlays_and_keeps_originals_readable()
         !view
             .iter()
             .any(|message| message.content == "inspect this workspace")
-        attachments: Vec::new(),
     );
     assert_eq!(journal.load_messages()?, raw_before);
 
@@ -1128,6 +1129,7 @@ fn reopen_without_branch_marker_falls_back_to_trunk() -> Result<(), Box<dyn std:
         content: "legacy turn".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     let expected = journal.load_messages()?;
     drop(journal);
@@ -1149,7 +1151,6 @@ fn backend_fork_and_export_round_trip_through_runtime() -> Result<(), Box<dyn st
                 id: "provider.mock",
                 permissions: &[],
             }
-        attachments: Vec::new(),
         }
         fn capability(&self) -> PluginCapability<'_> {
             PluginCapability::Provider(self)
@@ -1232,12 +1233,14 @@ fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn st
         content: "first question".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     };
     let answer = Message {
         role: Role::Assistant,
         content: "first answer".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     };
     journal.append_message(&user)?;
     journal.append_message(&answer)?;
@@ -1252,15 +1255,14 @@ fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn st
         content: "second take".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
-    };
         attachments: Vec::new(),
+    };
     journal.append_message(&follow_up)?;
     let view = journal.load_messages()?;
     assert_eq!(view.len(), 2);
     assert_eq!(view[0].content, "first question");
     assert_eq!(view[1].content, "second take");
     journal.mark_branch()?;
-        attachments: Vec::new(),
 
     // 重开落标记分支；导出纯读且带记录 ID。
     drop(journal);
@@ -1275,7 +1277,6 @@ fn fork_creates_sibling_branch_and_export_is_readonly() -> Result<(), Box<dyn st
     assert!(text.contains("second take"));
     assert!(!text.contains("first answer"));
     assert_eq!(std::fs::read(&session_path)?, bytes_before_export);
-        attachments: Vec::new(),
     Ok(())
 }
 
@@ -1675,18 +1676,21 @@ fn context_control_tools_compress_and_replay_overlays_across_restarts()
         content: "system prompt".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     journal.append_message(&Message {
         role: Role::User,
         content: "turn one mentions unique-alpha-detail".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     journal.append_message(&Message {
         role: Role::Assistant,
         content: "answer with unique-alpha-detail".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     let real_ids = journal.load_context()?.message_ids;
     drop(journal);
@@ -1696,21 +1700,18 @@ fn context_control_tools_compress_and_replay_overlays_across_restarts()
     registry.register(StubSummaryExecutor)?;
     registry.register(ContextCompressTool)?;
     registry.register(ContextStatusTool)?;
-        attachments: Vec::new(),
     let mut backend = test_backend(
         directory.0.as_path(),
         &session_path,
         registry,
         PermissionTier::ReadOnly,
         RuntimeBackendOverrides::default(),
-        attachments: Vec::new(),
     )?;
 
     // 第一回合：模型请求压缩上一轮区间，工具通过控制句柄改视图，overlay 对账进会话。
     let first = backend
         .respond("compress the earlier exchange".to_owned())
         .map_err(|_| std::io::Error::other("context e2e first turn failed"))?;
-        attachments: Vec::new(),
     assert_eq!(first, "Compressed.");
 
     drop(backend);
@@ -1922,6 +1923,7 @@ fn backend_injects_queued_prompt_at_tool_boundary() -> Result<(), Box<dyn std::e
         .push_back(dilu_core::agent::QueuedInjection {
             seq: 1,
             prompt: "focus on file A".to_owned(),
+            attachments: Vec::new(),
         });
 
     let answer = backend
@@ -1943,7 +1945,6 @@ fn backend_injects_queued_prompt_at_tool_boundary() -> Result<(), Box<dyn std::e
     );
     let injected = captured[1]
         .messages
-            attachments: Vec::new(),
         .iter()
         .rev()
         .find(|message| message.role == Role::User)
@@ -1983,6 +1984,7 @@ fn rewind_fixture(
         let message = Message {
             role,
             content: content.to_owned(),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
@@ -2004,7 +2006,6 @@ fn rewind_drops_last_exchange_from_view_but_not_file() -> Result<(), Box<dyn std
     journal.rewind_to(&ids[3])?;
     let view = journal.load_messages()?;
     assert_eq!(view.len(), 2);
-            attachments: Vec::new(),
     assert_eq!(view[0].role, Role::System);
     assert_eq!(view[1].role, Role::User);
     assert_eq!(view[1].content, "first question");
@@ -2032,6 +2033,7 @@ fn rewind_marks_branch_and_reopen_lands_on_it() -> Result<(), Box<dyn std::error
         content: "retry question".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     drop(journal);
 
@@ -2053,7 +2055,6 @@ fn rewind_marks_branch_and_reopen_lands_on_it() -> Result<(), Box<dyn std::error
 #[test]
 fn rewind_without_earlier_user_message_fails_without_appending()
 -> Result<(), Box<dyn std::error::Error>> {
-        attachments: Vec::new(),
     let directory = TempDirectory::new()?;
     let path = directory.0.join("rewind-short.jsonl");
     let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
@@ -2062,6 +2063,7 @@ fn rewind_without_earlier_user_message_fails_without_appending()
         content: "only question".to_owned(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+        attachments: Vec::new(),
     })?;
     let bytes_before = std::fs::read(&path)?;
     let tip = {
@@ -2083,7 +2085,6 @@ fn rewind_to_non_user_record_is_rejected() -> Result<(), Box<dyn std::error::Err
     let (mut journal, ids) = rewind_fixture(&path)?;
     let bytes_before = std::fs::read(&path)?;
 
-        attachments: Vec::new(),
     // ids[2] 是 assistant 记录。
     assert!(journal.rewind_to(&ids[2]).is_err());
     assert_eq!(std::fs::read(&path)?, bytes_before);
@@ -2149,27 +2150,6 @@ fn edit_appends_new_user_record_and_reopen_lands_on_it() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// D5-3：单条 user 不可撤回；空白编辑拒绝且不落盘。
-#[test]
-fn retract_single_user_and_blank_edit_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let directory = TempDirectory::new()?;
-    let path = directory.0.join("retract-short.jsonl");
-    let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
-    journal.append_message(&Message {
-        role: Role::User,
-        content: "only question".to_owned(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    })?;
-    let bytes_before = std::fs::read(&path)?;
-
-    assert!(journal.retract_last_user().is_err());
-    assert!(journal.edit_last_user("   ".to_owned()).is_err());
-    assert_eq!(std::fs::read(&path)?, bytes_before);
-    Ok(())
-}
-
-/// D5-4：busy 打断前置——interrupt handle 存在时包装方法先 trigger。
 /// 图片输入：编辑、回溯、分叉保留附件；导出摘要不泄露原始 base64 或文件名。
 #[test]
 fn image_attachments_survive_rewind_edit_fork_and_export_summary()
@@ -2260,6 +2240,28 @@ fn image_attachments_survive_rewind_edit_fork_and_export_summary()
     Ok(())
 }
 
+/// D5-3：单条 user 不可撤回；空白编辑拒绝且不落盘。
+#[test]
+fn retract_single_user_and_blank_edit_are_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TempDirectory::new()?;
+    let path = directory.0.join("retract-short.jsonl");
+    let mut journal = SessionJournal::open(&path, "provider.mock", "mock-model")?;
+    journal.append_message(&Message {
+        role: Role::User,
+        content: "only question".to_owned(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        attachments: Vec::new(),
+    })?;
+    let bytes_before = std::fs::read(&path)?;
+
+    assert!(journal.retract_last_user().is_err());
+    assert!(journal.edit_last_user("   ".to_owned()).is_err());
+    assert_eq!(std::fs::read(&path)?, bytes_before);
+    Ok(())
+}
+
+/// D5-4：busy 打断前置——interrupt handle 存在时包装方法先 trigger。
 #[test]
 fn retract_and_edit_trigger_interrupt_before_action() -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = btw_fixture(vec![
@@ -2271,7 +2273,6 @@ fn retract_and_edit_trigger_interrupt_before_action() -> Result<(), Box<dyn std:
         *slot = Some(handle.clone());
     }
     fixture
-        attachments: Vec::new(),
         .backend
         .respond("first question".to_owned())
         .map_err(|_| std::io::Error::other("turn failed"))?;

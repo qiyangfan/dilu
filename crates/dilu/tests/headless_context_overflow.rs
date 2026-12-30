@@ -22,22 +22,19 @@ use dilu::tui::BackendError;
 #[test]
 fn headless_overflow_terminates_with_verbatim_typed_error() {
     let mut variables = HashMap::new();
-    variables.insert("DILU_PROVIDER".to_owned(), "openai-compatible".to_owned());
-    variables.insert("DILU_MODEL".to_owned(), "overflow-e2e-dummy".to_owned());
+    variables.insert("protocol".to_owned(), "openai-compatible".to_owned());
+    variables.insert("model".to_owned(), "overflow-e2e-dummy".to_owned());
     // 本机拒绝端口：连接即拒，无 TLS/DNS 等待，测试确定性离线。
-    variables.insert(
-        "DILU_OPENAI_COMPATIBLE_BASE_URL".to_owned(),
-        "http://127.0.0.1:9".to_owned(),
-    );
+    variables.insert("base_url".to_owned(), "http://127.0.0.1:9".to_owned());
     // 极小硬窗：trigger = max(1, floor(1 * 0.9)) = 1；第二次调用视图估算必超线，
     // 且无完整工具轮次可移出 → 守护层类型化终止，不发请求（D4）。
-    variables.insert("DILU_CONTEXT_TOKEN_LIMIT".to_owned(), "1".to_owned());
+    variables.insert("context_token_limit".to_owned(), "1".to_owned());
     // 凭据校验读 variables 映射：哑键占位即可通过解析，永不出网。
     variables.insert(
         "OPENAI_API_KEY".to_owned(),
         "overflow-e2e-dummy-key".to_owned(),
     );
-    let config = RuntimeConfig::from_env_map(&variables).expect("config must parse");
+    let config = RuntimeConfig::from_config_values(&variables, false).expect("config must parse");
 
     let workspace = tempfile::tempdir().expect("workspace must create");
     let mut backend = RuntimeBackend::new(&config, workspace.path()).expect("backend must build");

@@ -4,11 +4,8 @@ use dilu::runtime::RuntimeBackend;
 use std::collections::HashMap;
 
 fn main() {
-    let mut variables = HashMap::new();
-    for (key, value) in std::env::vars() {
-        variables.insert(key, value);
-    }
-    let config = match RuntimeConfig::from_env_map(&variables) {
+    let variables: HashMap<String, String> = std::env::vars().collect();
+    let config = match RuntimeConfig::load_default(&variables, false) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("config error: {error}");

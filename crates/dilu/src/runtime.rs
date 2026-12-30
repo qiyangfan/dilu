@@ -181,10 +181,10 @@ pub struct RuntimeBackend {
     usage_store: Arc<dilu_core::usage::UsageStore>,
     /// 摘要 provider 通过此槽接入当前回合总线（与主循环/子代理同口径）。
     summary_event_slot: Arc<Mutex<Option<Arc<dilu_core::events::EventBus>>>>,
-}
-
     image_input_supported: bool,
     model_metadata_override: Option<dilu_core::ModelMetadataOverride>,
+}
+
 impl RuntimeBackend {
     fn build_context_control(&self) -> Option<Arc<ContextControl>> {
         let snapshot = self.journal.load_context().ok()?;
@@ -209,9 +209,9 @@ impl RuntimeBackend {
     ) -> Result<(Self, Vec<String>), RuntimeError> {
         let mcp = config.connect_mcp_servers_with_connections();
         let mut warnings = mcp
+            .outcome
             .failures
             .iter()
-            .outcome
             .map(|failure| {
                 format!(
                     "MCP server '{}' unavailable: {}",
@@ -241,9 +241,9 @@ impl RuntimeBackend {
         workspace: impl AsRef<Path>,
         mcp: McpRuntimeConnectionSet,
     ) -> Result<(Self, Vec<String>), RuntimeError> {
+        let compat_env = config.compat_claude().then_some("1");
         let authorizer = config.build_authorizer();
         let workspace = fs::canonicalize(workspace).map_err(RuntimeError::Workspace)?;
-        let compat_env = config.compat_claude().then_some("1");
         // hooks：加载 + 信任闸（fail closed：损坏/变更未确认 → 拒启；
         // 无配置文件 → 空 hooks，零行为变化）。
         let hooks = {
@@ -254,12 +254,12 @@ impl RuntimeBackend {
                 Err(error) => return Err(RuntimeError::Hooks(error.to_string())),
             }
         };
+        // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
         // 项目信任闸（project-trust）：在读 AGENTS.md/技能之前先校验——
         // 被篡改内容绝不进入模型上下文；无记录建基线（首用即信任）；
         // 不符/损坏 fail closed 拒启，重信任只能删 .dilu/trust.json。
         dilu_core::trust::verify_trust_with_compat_env(&workspace, compat_env)
             .map_err(|error| RuntimeError::Trust(error.to_string()))?;
-        // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
         // 摘要与正文同源，避免读失败时摘要仍列出文件。
         let loaded_instructions = collect_project_instructions_with_sources(&workspace, compat_env)
             .ok()
@@ -452,10 +452,10 @@ impl RuntimeBackend {
             interaction_state,
         ));
         Ok((
-                config: config.clone(),
             Self {
-                mcp_connections: mcp.connections,
+                config: config.clone(),
                 registry,
+                mcp_connections: mcp.connections,
                 authorizer: Arc::new(authorizer),
                 workspace,
                 journal,
@@ -886,6 +886,7 @@ impl ConversationBackend for RuntimeBackend {
             model: self.model.clone(),
             workspace: self.workspace.clone(),
             resources: self.session_resources.clone(),
+            image_input_supported: self.image_input_supported,
         })
     }
 
@@ -895,7 +896,6 @@ impl ConversationBackend for RuntimeBackend {
             .map(|gate| Arc::clone(gate).channel())
     }
 
-            image_input_supported: self.image_input_supported,
     fn question_channel(&self) -> Option<QuestionChannel> {
         Some(RuntimeBackend::question_channel(self))
     }
@@ -1006,6 +1006,10 @@ impl ConversationBackend for RuntimeBackend {
 
     /// 消息编辑（message-retract-edit D2/D4）：撤回 + 新 user 记录，先打断。
     fn edit_last_message(&mut self, new_content: String) -> Result<String, String> {
+        self.edit_last_message_input(UserInput::text(new_content))
+    }
+
+    fn edit_last_message_input(&mut self, input: UserInput) -> Result<String, String> {
         if let Some(handle) = self.interrupt_handle() {
             handle.trigger();
         }
@@ -1015,10 +1019,6 @@ impl ConversationBackend for RuntimeBackend {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        self.edit_last_message_input(UserInput::text(new_content))
-    }
-
-    fn edit_last_message_input(&mut self, input: UserInput) -> Result<String, String> {
         self.settle_session_mutation(
             |session| {
                 session.journal.edit_last_user_input(input).map(|()| {
@@ -1103,6 +1103,7 @@ impl ConversationBackend for RuntimeBackend {
             content: question.clone(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         });
         let provider = self
             .registry
@@ -1112,7 +1113,6 @@ impl ConversationBackend for RuntimeBackend {
         // 任务执行（design D1）。
         let response = dilu_core::complete_oneshot(provider, &self.model.clone(), view, None)
             .map_err(|error| format!("btw failed: {error}"))?;
-            attachments: Vec::new(),
         // 落盘为旁路记录（design D2）：问/答两条 agent.btw；毒化走 session_error
         // 面（收敛J：统一收尾 settle_session_mutation，clear_unpersisted=false
         // ——btw 响应 turn:false，TUI 不消费该字段，不动未持久化响应面）。
@@ -1145,6 +1145,7 @@ impl ConversationBackend for RuntimeBackend {
             .push_back(dilu_core::agent::QueuedInjection {
                 seq: 0,
                 prompt: text,
+                attachments: Vec::new(),
             });
         Ok(
             "Brought the latest btw answer back; it will join the conversation at the next tool boundary."
@@ -1154,7 +1155,6 @@ impl ConversationBackend for RuntimeBackend {
 }
 
 impl RuntimeBackend {
-                attachments: Vec::new(),
     /// 每回合执行体（headless-runner 2.2）：respond（TUI，带网关）与
     /// respond_headless（无网关）共享的完整装配与响应路径。
     fn run_prompt(&mut self, input: UserInput, interactive: bool) -> Result<String, BackendError> {
@@ -1186,6 +1186,10 @@ impl RuntimeBackend {
             Arc::clone(&self.authorizer) as Arc<dyn dilu_core::tools::ToolAuthorizer>,
         )
         .with_task_budget(Arc::clone(&round_budget));
+        let agent = match self.model_metadata_override.clone() {
+            Some(metadata_override) => agent.with_model_metadata_override(Some(metadata_override)),
+            None => agent,
+        };
         let agent = agent
             .with_context_policy(self.context_policy.clone())
             .with_background_tasks(self.background_tasks.clone())
@@ -1195,16 +1199,16 @@ impl RuntimeBackend {
             .with_sandbox_opt(self.sandbox.clone())
             .with_pending_injection(self.pending_injections.clone());
         // 项目指令会话首条 system 快照一次（design D0）。
-        let agent = match self.model_metadata_override.clone() {
-            Some(metadata_override) => agent.with_model_metadata_override(Some(metadata_override)),
-            None => agent,
-        };
         let agent = match self.project_instructions.as_ref() {
             Some(text) if !text.is_empty() => agent.with_project_instructions(text.clone()),
             _ => agent,
         };
         let agent = match self.skill_index.as_ref() {
             Some(index) => agent.with_skill_index(index.clone()),
+            None => agent,
+        };
+        let agent = match ephemeral_instruction {
+            Some(instruction) => agent.with_ephemeral_system_instruction(instruction),
             None => agent,
         };
         let agent = match self.memory_index.as_ref() {
@@ -1216,10 +1220,6 @@ impl RuntimeBackend {
             None => agent,
         };
         // code mode 渐进披露（D6）：开关在注册期已生效，视图按工具面自动决定。
-        let agent = match ephemeral_instruction {
-            Some(instruction) => agent.with_ephemeral_system_instruction(instruction),
-            None => agent,
-        };
         let agent = if self.code_mode_enabled {
             agent.with_visible_tools(dilu_core::agent::VisibleTools::CatalogWithSearch)
         } else {
