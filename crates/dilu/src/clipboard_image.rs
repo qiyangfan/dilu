@@ -17,6 +17,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "macos"))))]
 const POWERSHELL_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Windows.Forms.Clipboard]::GetImage(); if ($img -eq $null) { exit 2 }; $ms=New-Object System.IO.MemoryStream; $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray())";
 
+#[cfg(any(test, target_os = "macos"))]
 const APPLESCRIPT_PNG: &str = "on run\n  try\n    set pngData to the clipboard as «class PNGf»\n    return pngData\n  on error\n    return \"NOIMAGE\"\n  end try\nend run";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +93,7 @@ fn read_clipboard_image_with(runner: &dyn CommandRunner) -> Result<ClipboardImag
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn read_macos(runner: &dyn CommandRunner) -> Result<ClipboardImage, ClipboardError> {
     match runner.run("osascript", &["-e", APPLESCRIPT_PNG]) {
         CommandOutcome::Output(bytes) => {
@@ -193,6 +195,7 @@ fn finish_png(bytes: Vec<u8>) -> Result<ClipboardImage, ClipboardError> {
 }
 
 /// 解析 `osascript` 对 AppleScript data 值的文本输出：`«data PNGf<hex>»`。
+#[cfg(any(test, target_os = "macos"))]
 fn parse_applescript_hex(input: &str) -> Option<Vec<u8>> {
     let hex = input.strip_prefix("«data PNGf")?.strip_suffix('»')?.trim();
     if hex.is_empty() || !hex.len().is_multiple_of(2) {

@@ -472,24 +472,6 @@ pub(crate) fn enforce_action_approval(
     }
 }
 
-#[cfg(test)]
-mod target_audit_tests {
-    use super::ApprovalAuditName;
-    use crate::tools::ToolAction;
-
-    #[test]
-    fn fixed_management_audit_name_keeps_the_target_digest() {
-        let target = "mcp-start:local";
-        let action = ToolAction::ManagePlugins;
-        let digest = crate::events::digest_prefix(target);
-
-        assert_eq!(
-            ApprovalAuditName::FixedTarget("manage_plugins", digest.clone()).resolve(&action),
-            ("manage_plugins", Some(digest))
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 授权缓存拦截器：命中免询问；未命中透传内层；批准后落盘。
 // ---------------------------------------------------------------------------
@@ -736,5 +718,23 @@ pub struct AlwaysAskInterceptor;
 impl ApprovalInterceptor for AlwaysAskInterceptor {
     fn decide(&self, _action: &ToolAction, _tier: PermissionTier) -> ApprovalDecision {
         ApprovalDecision::Ask(None)
+    }
+}
+
+#[cfg(test)]
+mod target_audit_tests {
+    use super::ApprovalAuditName;
+    use crate::tools::ToolAction;
+
+    #[test]
+    fn fixed_management_audit_name_keeps_the_target_digest() {
+        let target = "mcp-start:local";
+        let action = ToolAction::ManagePlugins;
+        let digest = crate::events::digest_prefix(target);
+
+        assert_eq!(
+            ApprovalAuditName::FixedTarget("manage_plugins", digest.clone()).resolve(&action),
+            ("manage_plugins", Some(digest))
+        );
     }
 }
