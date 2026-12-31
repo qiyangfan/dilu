@@ -83,7 +83,7 @@
 
 #### Scenario: 当前模型没有可靠上限
 - **WHEN** 厂商资料没有当前 provider/model 的可靠上限
-- **THEN** 上限和比例显示未知，即使配置了 `DILU_CONTEXT_TOKEN_LIMIT`
+- **THEN** 上限和比例显示未知，即使配置了 `context_token_limit`
 
 #### Scenario: 请求输入超过厂商上限
 - **WHEN** 可比较的请求输入 token 数超过厂商公布的上限
@@ -98,7 +98,7 @@
 - **THEN** 上限照常显示并标 `unspecified` 口径，比例显示未知，不靠经验猜成仅输入或输入输出合计
 
 #### Scenario: 本地守护阈值已设置
-- **WHEN** 会话配置了 `DILU_CONTEXT_TOKEN_LIMIT`
+- **WHEN** 会话配置了 `context_token_limit`
 - **THEN** 该值仍只控制本地压缩守护，不会被标作厂商上下文窗口
 
 ### Requirement: 请求时长和输出速率标明计时口径

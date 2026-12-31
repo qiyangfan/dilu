@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod agent;
 pub mod approval;
 pub mod audit;
@@ -16,7 +17,6 @@ pub mod syntax;
 pub mod task_budget;
 pub mod tools;
 pub mod trace;
-pub mod trust;
 pub mod usage;
 pub mod user_question;
 pub(crate) mod virtual_tools;
@@ -353,15 +353,224 @@ pub struct ModelResponse {
     pub usage: Option<TokenUsage>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub enum ProviderId {
+/// 供应商标识：规范化小写 slug（例如 `openai`、`google`、`qwen`、自定义 `my-gateway`）。
+/// 协议与供应商解耦，供应商不再用封闭枚举表达。
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
+pub struct VendorId(String);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidVendorId;
+
+impl std::fmt::Display for InvalidVendorId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("vendor must match [a-z0-9][a-z0-9_-]*")
+    }
+}
+impl std::error::Error for InvalidVendorId {}
+
+/// 把旧配置/旧事件中的供应商别名规范化为规范 slug。
+pub fn canonical_vendor_alias(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "gemini" => "google".to_owned(),
+        "dashscope" => "qwen".to_owned(),
+        "zai" | "glm" => "zhipu".to_owned(),
+        "kimi" => "moonshot".to_owned(),
+        "ark" => "volcengine".to_owned(),
+        "openai-compatible" | "openai_compatible" | "custom" => "custom".to_owned(),
+        "google-vertex" | "google_vertex" => "vertex".to_owned(),
+        "bedrock" => "aws_bedrock".to_owned(),
+        _ => normalized,
+    }
+}
+
+impl VendorId {
+    /// 校验并规范化供应商 slug（含旧别名映射）。
+    pub fn parse(raw: &str) -> Result<Self, InvalidVendorId> {
+        let raw = raw.trim().to_ascii_lowercase();
+        if !valid_vendor_slug(&raw) {
+            return Err(InvalidVendorId);
+        }
+        Ok(Self(canonical_vendor_alias(&raw)))
+    }
+
+    /// 仅用于内部可信常量；仍需满足 slug 形状，非法时退回 `custom` 以免 panic。
+    pub fn from_static(slug: &'static str) -> Self {
+        let normalized = canonical_vendor_alias(slug);
+        if valid_vendor_slug(&normalized) {
+            Self(normalized)
+        } else {
+            Self("custom".to_owned())
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for VendorId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+fn valid_vendor_slug(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes.all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+    })
+}
+
+/// 线协议身份（有限枚举），与供应商解耦。
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolId {
     Anthropic,
     OpenAiChat,
     OpenAiResponses,
     Gemini,
-    OpenAiCompatible,
-    DeepSeek,
+    BedrockConverse,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownProtocol;
+
+impl std::fmt::Display for UnknownProtocol {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("unknown provider protocol")
+    }
+}
+impl std::error::Error for UnknownProtocol {}
+
+impl ProtocolId {
+    pub fn parse(raw: &str) -> Result<Self, UnknownProtocol> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "anthropic-messages" | "anthropic_messages" => Ok(Self::Anthropic),
+            "openai_chat" | "openai-chat" | "openai-compatible" | "openai_compatible" => {
+                Ok(Self::OpenAiChat)
+            }
+            "openai_responses" | "openai-responses" => Ok(Self::OpenAiResponses),
+            "gemini" => Ok(Self::Gemini),
+            "bedrock_converse" | "bedrock-converse" => Ok(Self::BedrockConverse),
+            _ => Err(UnknownProtocol),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiChat => "openai_chat",
+            Self::OpenAiResponses => "openai_responses",
+            Self::Gemini => "gemini",
+            Self::BedrockConverse => "bedrock_converse",
+        }
+    }
+
+    /// 协议默认认证模式（显式配置或预设可覆盖）。
+    #[must_use]
+    pub const fn default_auth(self) -> AuthMode {
+        match self {
+            Self::Anthropic => AuthMode::XApiKey,
+            Self::OpenAiChat | Self::OpenAiResponses => AuthMode::Bearer,
+            Self::Gemini => AuthMode::XGoogApiKey,
+            Self::BedrockConverse => AuthMode::BedrockSigv4,
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// 认证模式：认证头形状固定，由适配器/HTTP 层统一生成。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Bearer,
+    XApiKey,
+    ApiKey,
+    XGoogApiKey,
+    BedrockSigv4,
+    BedrockBearer,
+    None,
+}
+
+impl AuthMode {
+    pub fn parse(raw: &str) -> Result<Self, UnknownAuthMode> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bearer" => Ok(Self::Bearer),
+            "x_api_key" | "x-api-key" => Ok(Self::XApiKey),
+            "api_key" | "api-key" => Ok(Self::ApiKey),
+            "x_goog_api_key" | "x-goog-api-key" => Ok(Self::XGoogApiKey),
+            "bedrock_sigv4" | "bedrock-sigv4" => Ok(Self::BedrockSigv4),
+            "bedrock_bearer" | "bedrock-bearer" => Ok(Self::BedrockBearer),
+            "none" => Ok(Self::None),
+            _ => Err(UnknownAuthMode),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::XApiKey => "x_api_key",
+            Self::ApiKey => "api_key",
+            Self::XGoogApiKey => "x_goog_api_key",
+            Self::BedrockSigv4 => "bedrock_sigv4",
+            Self::BedrockBearer => "bedrock_bearer",
+            Self::None => "none",
+        }
+    }
+
+    /// 该认证模式是否可与给定协议搭配。
+    #[must_use]
+    pub const fn supports_protocol(self, protocol: ProtocolId) -> bool {
+        match self {
+            Self::Bearer | Self::None => !matches!(protocol, ProtocolId::BedrockConverse),
+            Self::XApiKey => matches!(protocol, ProtocolId::Anthropic),
+            Self::ApiKey => matches!(
+                protocol,
+                ProtocolId::OpenAiChat | ProtocolId::OpenAiResponses
+            ),
+            Self::XGoogApiKey => matches!(protocol, ProtocolId::Gemini),
+            Self::BedrockSigv4 | Self::BedrockBearer => {
+                matches!(protocol, ProtocolId::BedrockConverse)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for AuthMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnknownAuthMode;
+
+impl std::fmt::Display for UnknownAuthMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("unknown authentication mode")
+    }
+}
+impl std::error::Error for UnknownAuthMode {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ModelCapability {
@@ -409,26 +618,27 @@ pub struct ModelMetadata {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModelRegistry {
-    models: BTreeMap<(ProviderId, String), ModelMetadata>,
+    models: BTreeMap<(VendorId, String), ModelMetadata>,
 }
 
 impl ModelRegistry {
     pub fn register(
         &mut self,
-        provider: ProviderId,
+        provider: &VendorId,
         model: impl Into<String>,
         metadata: ModelMetadata,
     ) -> Option<ModelMetadata> {
-        self.models.insert((provider, model.into()), metadata)
+        self.models
+            .insert((provider.clone(), model.into()), metadata)
     }
 
-    pub fn get(&self, provider: ProviderId, model: &str) -> Option<&ModelMetadata> {
-        self.models.get(&(provider, model.to_owned()))
+    pub fn get(&self, provider: &VendorId, model: &str) -> Option<&ModelMetadata> {
+        self.models.get(&(provider.clone(), model.to_owned()))
     }
 
     pub fn validate_request(
         &self,
-        provider: ProviderId,
+        provider: &VendorId,
         request: &ModelRequest,
     ) -> Result<(), ProviderError> {
         let has_images = request
@@ -548,40 +758,16 @@ pub fn complete_oneshot(
 }
 
 pub trait Provider: NativePlugin + Send + Sync {
-    fn id(&self) -> ProviderId;
+    /// 规范供应商 slug；协议与供应商独立，不能把协议当供应商展示。
+    fn vendor(&self) -> &VendorId;
+    /// 实际使用的线协议适配器身份。
+    fn protocol(&self) -> ProtocolId;
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError>;
     fn metadata(&self, model: &str) -> ModelMetadata;
 
-    /// 供应商名称，与协议解耦；例如 DeepSeek 与自定义端点的协议都是 openai_chat。
-    fn vendor(&self) -> &'static str {
-        match self.id() {
-            ProviderId::Anthropic => "anthropic",
-            ProviderId::OpenAiChat | ProviderId::OpenAiResponses => "openai",
-            ProviderId::Gemini => "gemini",
-            ProviderId::DeepSeek => "deepseek",
-            ProviderId::OpenAiCompatible => "custom",
-        }
-    }
-
-    /// 通信协议名称，与供应商解耦。
-    fn protocol(&self) -> &'static str {
-        match self.id() {
-            ProviderId::Anthropic => "anthropic",
-            ProviderId::OpenAiChat | ProviderId::OpenAiCompatible | ProviderId::DeepSeek => {
-                "openai_chat"
-            }
-            ProviderId::OpenAiResponses => "openai_responses",
-            ProviderId::Gemini => "gemini",
-        }
-    }
-
     /// 供应商内置默认模型；没有默认模型时返回 None，由配置显式指定。
     fn default_model(&self) -> Option<&'static str> {
-        match self.id() {
-            ProviderId::Gemini => Some("gemini-3.5-flash-lite"),
-            ProviderId::DeepSeek => Some("deepseek-flash"),
-            _ => None,
-        }
+        None
     }
 
     /// 基于请求实际计费条件与 provider usage 返回费用；默认未知。
@@ -628,10 +814,14 @@ mod tests {
     fn model_registry_keeps_registered_metadata() {
         let metadata = ModelMetadata::default();
         let mut registry = ModelRegistry::default();
-        registry.register(ProviderId::Anthropic, "model-x", metadata.clone());
+        registry.register(
+            &VendorId::from_static("anthropic"),
+            "model-x",
+            metadata.clone(),
+        );
 
         assert_eq!(
-            registry.get(ProviderId::Anthropic, "model-x"),
+            registry.get(&VendorId::from_static("anthropic"), "model-x"),
             Some(&metadata)
         );
     }
@@ -643,9 +833,10 @@ mod tests {
             ..ModelMetadata::default()
         };
         let mut registry = ModelRegistry::default();
-        registry.register(ProviderId::Anthropic, "model-x", metadata);
+        registry.register(&VendorId::from_static("anthropic"), "model-x", metadata);
 
-        let result = registry.validate_request(ProviderId::Anthropic, &request_with_tool());
+        let result =
+            registry.validate_request(&VendorId::from_static("anthropic"), &request_with_tool());
 
         assert!(matches!(
             result,
@@ -656,11 +847,15 @@ mod tests {
     #[test]
     fn unknown_capabilities_are_not_reported_as_unsupported() {
         let mut registry = ModelRegistry::default();
-        registry.register(ProviderId::Anthropic, "model-x", ModelMetadata::default());
+        registry.register(
+            &VendorId::from_static("anthropic"),
+            "model-x",
+            ModelMetadata::default(),
+        );
 
         assert!(
             registry
-                .validate_request(ProviderId::Anthropic, &request_with_tool())
+                .validate_request(&VendorId::from_static("anthropic"), &request_with_tool())
                 .is_ok()
         );
     }
@@ -784,15 +979,19 @@ mod tests {
     fn image_request_requires_explicit_image_capability() {
         let request = request_with_image();
         let mut unknown = ModelRegistry::default();
-        unknown.register(ProviderId::Anthropic, "model-x", ModelMetadata::default());
+        unknown.register(
+            &VendorId::from_static("anthropic"),
+            "model-x",
+            ModelMetadata::default(),
+        );
         assert!(matches!(
-            unknown.validate_request(ProviderId::Anthropic, &request),
+            unknown.validate_request(&VendorId::from_static("anthropic"), &request),
             Err(error) if error.kind == ProviderErrorKind::UnsupportedCapability
         ));
 
         let mut without = ModelRegistry::default();
         without.register(
-            ProviderId::Anthropic,
+            &VendorId::from_static("anthropic"),
             "model-x",
             ModelMetadata {
                 capabilities: Some(BTreeSet::new()),
@@ -800,7 +999,7 @@ mod tests {
             },
         );
         assert!(matches!(
-            without.validate_request(ProviderId::Anthropic, &request),
+            without.validate_request(&VendorId::from_static("anthropic"), &request),
             Err(error) if error.kind == ProviderErrorKind::UnsupportedCapability
         ));
 
@@ -808,7 +1007,7 @@ mod tests {
         let mut capabilities = BTreeSet::new();
         capabilities.insert(ModelCapability::ImageInput);
         with.register(
-            ProviderId::Anthropic,
+            &VendorId::from_static("anthropic"),
             "model-x",
             ModelMetadata {
                 capabilities: Some(capabilities),
@@ -816,7 +1015,7 @@ mod tests {
             },
         );
         assert!(
-            with.validate_request(ProviderId::Anthropic, &request)
+            with.validate_request(&VendorId::from_static("anthropic"), &request)
                 .is_ok()
         );
     }
@@ -834,10 +1033,14 @@ mod tests {
             ..request_with_tool()
         };
         let mut registry = ModelRegistry::default();
-        registry.register(ProviderId::Anthropic, "model-x", ModelMetadata::default());
+        registry.register(
+            &VendorId::from_static("anthropic"),
+            "model-x",
+            ModelMetadata::default(),
+        );
         assert!(
             registry
-                .validate_request(ProviderId::Anthropic, &request)
+                .validate_request(&VendorId::from_static("anthropic"), &request)
                 .is_ok()
         );
     }

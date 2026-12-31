@@ -132,8 +132,9 @@ impl SummaryExecutor for ProviderSummaryExecutor {
                 && let Ok(guard) = slot.lock()
                 && let Some(bus) = guard.as_ref()
             {
-                bus.emit(&LifecycleEvent::provider_completed(
-                    crate::config::provider_plugin_id(self.provider.id()),
+                bus.emit(&LifecycleEvent::provider_completed_with_protocol(
+                    self.provider.vendor().as_str(),
+                    Some(self.provider.protocol().as_str()),
                     &self.model,
                     duration_ms,
                     usage_summary,
@@ -156,8 +157,13 @@ impl SummaryExecutor for ProviderSummaryExecutor {
 mod tests {
     use super::*;
     use dilu_core::{
-        ModelMetadata, ModelResponse, ProviderError, ProviderErrorKind, ProviderId, TokenUsage,
+        ModelMetadata, ModelResponse, ProtocolId, ProviderError, ProviderErrorKind, TokenUsage,
+        VendorId,
     };
+    use std::sync::LazyLock;
+
+    static TEST_CUSTOM_VENDOR: LazyLock<VendorId> =
+        LazyLock::new(|| VendorId::from_static("custom"));
 
     struct MockProvider {
         fail: bool,
@@ -178,8 +184,12 @@ mod tests {
     }
 
     impl Provider for MockProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiCompatible
+        fn vendor(&self) -> &VendorId {
+            &TEST_CUSTOM_VENDOR
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::OpenAiChat
         }
 
         fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -264,8 +274,12 @@ mod tests {
             }
         }
         impl Provider for EmptyProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiCompatible
+            fn vendor(&self) -> &VendorId {
+                &TEST_CUSTOM_VENDOR
+            }
+
+            fn protocol(&self) -> ProtocolId {
+                ProtocolId::OpenAiChat
             }
             fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 Ok(ModelResponse {
@@ -308,7 +322,7 @@ mod tests {
             .filter(|row| row["event"] == "provider_completed")
             .collect();
         assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0]["provider_id"], "provider.openai_compatible");
+        assert_eq!(completed[0]["provider_id"], "custom");
         assert_eq!(completed[0]["model"], "test-model");
         assert_eq!(completed[0]["usage_summary"]["total_tokens"], 6);
         drop(rows);

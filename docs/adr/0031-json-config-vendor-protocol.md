@@ -1,13 +1,13 @@
 # ADR-0031：运行配置改为 JSON 配置文件，拆开供应商与协议
 
-- 状态：已接受（2026-12-30）
+- 状态：已接受（2026-12-30）；固定供应商枚举与自定义端点仅回环条款由 ADR-0032 取代
 - 依据：宪法 Article 1（配置驱动、模型中立）、Article 3（密钥只从环境变量读取，不写入配置文件）、Article 8（诚实，不猜测配置）；ADR-0004（四协议对等）；配置系统调研（2026-12-30，见 `openspec/changes/add-config-system/proposal.md`）
 
 ## 决策
 
 **运行配置只从 JSON 配置文件读取。** 默认路径为 macOS 的 `~/Library/Application Support/dilu/config.json`、Linux 的 `$XDG_CONFIG_HOME/dilu/config.json`（未设置时为 `~/.config/dilu/config.json`）、Windows 的 `%APPDATA%\dilu\config.json`；`--config PATH` 可覆盖路径，`DILU_CONFIG` 不再生效。配置文件不存在时按空配置处理，仍必须配置 `vendor` 或 `protocol`，其余字段使用默认值；读取失败、JSON 非法、未知顶层或 section 字段均拒绝启动。
 
-**模型接入拆成“供应商”和“协议”两个独立字段。** `vendor` 表示模型供应商（`anthropic`、`openai`、`gemini`、`deepseek`、`custom`），`protocol` 表示通信协议（`anthropic`、`openai_chat`、`openai_responses`、`gemini`）。同时设置时协议必须属于该供应商支持的协议；只设置 `vendor` 时使用该供应商的默认协议；只设置 `protocol` 时按协议推导供应商并可使用官方端点或本机回环 `base_url`。`Provider` 契约提供 `vendor`、`protocol`、`default_model`，不再要求每个供应商实现绑定一个固定协议。
+**模型接入拆成“供应商”和“协议”两个独立字段（供应商枚举范围与端点规则已被 ADR-0032 取代）。** `vendor` 表示模型供应商（`anthropic`、`openai`、`gemini`、`deepseek`、`custom`），`protocol` 表示通信协议（`anthropic`、`openai_chat`、`openai_responses`、`gemini`）。同时设置时协议必须属于该供应商支持的协议；只设置 `vendor` 时使用该供应商的默认协议；只设置 `protocol` 时按协议推导供应商并可使用官方端点或本机回环 `base_url`。`Provider` 契约提供 `vendor`、`protocol`、`default_model`，不再要求每个供应商实现绑定一个固定协议。
 
 **普通 `DILU_*` 配置环境变量全部移除，环境只保留凭据和少量放行项。** 凭据通过供应商默认环境变量（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`）或配置的 `credential_env` 读取；`DILU_TUI_STATUS`、`DILU_LANG`、`DILU_USER_QUESTION_*`、`DILU_COMPAT_CLAUDE`、`DILU_SANDBOX`、`DILU_EGRESS_ALLOW`、`DILU_CODE_MODE`、`DILU_CONTEXT_*`、`DILU_SUMMARY_EXECUTOR`、`DILU_GUARD_*`、`DILU_LSP_SERVER`、`DILU_SESSION_FILE`、`DILU_APPROVAL_*`、`DILU_REVIEW_*`、`DILU_MCP_*`、`DILU_AGENT_PROMPTS_DIR` 均不再被读取。`DILU_LANG` 改为配置 `tui.language` 与命令行 `--lang`，状态栏密度改为配置 `tui.status_mode` 与命令行 `--status`；TUI 只接受注入的偏好，不直接读取环境。
 

@@ -112,7 +112,7 @@
 
 ### Requirement: Question wait policy is configured globally
 
-交互式运行 SHALL 支持 `DILU_USER_QUESTION_WAIT_MODE=wait_forever|recommended_after_timeout`，默认值 SHALL 为 `wait_forever`。`DILU_USER_QUESTION_TIMEOUT_SECS` SHALL 默认 `300`，只控制 `recommended_after_timeout` 的计时，且仅接受 `1..=3600` 的整数；该变量出现时即使模式为 `wait_forever` 也 SHALL 做语法校验，非法模式或越界值 SHALL 在启动时失败而不是静默回落。模型 SHALL NOT 通过单次工具请求切换等待策略。
+交互式运行 SHALL 支持配置 `user_question.wait_mode` 为 `wait_forever` 或 `recommended_after_timeout`，默认值 SHALL 为 `wait_forever`。配置 `user_question.timeout_secs` SHALL 默认 `300`，只控制 `recommended_after_timeout` 的计时，且仅接受 `1..=3600` 的整数；该字段出现时即使模式为 `wait_forever` 也 SHALL 做语法校验，非法模式或越界值 SHALL 在启动时失败而不是静默回落。模型 SHALL NOT 通过单次工具请求切换等待策略。
 
 #### Scenario: Wait indefinitely by default
 - **GIVEN** 用户没有设置等待模式

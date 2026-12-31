@@ -1,11 +1,14 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
-    ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-    ProviderId, Role, TokenUsage, ToolCall, base64_encode_image,
+    ModelMetadata, ModelRequest, ModelResponse, ProtocolId, Provider, ProviderError,
+    ProviderErrorKind, Role, TokenUsage, ToolCall, VendorId, base64_encode_image,
 };
 use serde_json::{Value, json};
 
-use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
+use std::collections::BTreeMap;
+
+use crate::auth::{ProviderAuth, post_json_authenticated};
+use crate::http::{ProviderHttpClient, validate_provider_endpoint};
 use crate::util::{
     invalid_response, is_empty_assistant, nested_optional_u64, optional_u64, require_api_key,
     required_string, required_u64, validate_usage,
@@ -14,7 +17,9 @@ use crate::util::{
 pub struct AnthropicProvider {
     client: ProviderHttpClient,
     endpoint: String,
-    api_key: String,
+    auth: ProviderAuth,
+    headers: BTreeMap<String, String>,
+    vendor: VendorId,
 }
 
 /// Anthropic API 的 max_tokens 必填；缺省 1024 是防超长输出计费的既定
@@ -34,17 +39,32 @@ impl AnthropicProvider {
         api_key: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         let endpoint = endpoint.into();
-        validate_loopback_endpoint(&endpoint)?;
+        validate_provider_endpoint(&endpoint)?;
         Self::build(endpoint, api_key.into())
     }
 
     fn build(endpoint: String, api_key: String) -> Result<Self, ProviderError> {
         let api_key = require_api_key(api_key)?;
+        Self::build_configured(
+            endpoint,
+            ProviderAuth::x_api_key(api_key),
+            BTreeMap::new(),
+            VendorId::from_static("anthropic"),
+        )
+    }
 
+    pub(crate) fn build_configured(
+        endpoint: String,
+        auth: ProviderAuth,
+        headers: BTreeMap<String, String>,
+        vendor: VendorId,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: ProviderHttpClient::new()?,
             endpoint,
-            api_key,
+            auth,
+            headers,
+            vendor,
         })
     }
 }
@@ -63,8 +83,12 @@ impl NativePlugin for AnthropicProvider {
 }
 
 impl Provider for AnthropicProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Anthropic
+    fn vendor(&self) -> &VendorId {
+        &self.vendor
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Anthropic
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -159,19 +183,20 @@ impl Provider for AnthropicProvider {
             );
         }
 
-        let response = self.client.post_json(
-            &self.endpoint,
-            &[
-                ("x-api-key", &self.api_key),
-                ("anthropic-version", "2023-06-01"),
-            ],
-            &body,
-        )?;
+        let mut headers = self.headers.clone();
+        if !headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("anthropic-version"))
+        {
+            headers.insert("anthropic-version".to_owned(), "2023-06-01".to_owned());
+        }
+        let response =
+            post_json_authenticated(&self.client, &self.endpoint, &self.auth, &headers, &body)?;
         parse_response(response)
     }
 
     fn metadata(&self, model: &str) -> ModelMetadata {
-        crate::catalog::metadata(self.id(), model)
+        crate::catalog::metadata(self.vendor(), model)
     }
 
     fn cost_summary(
@@ -180,7 +205,7 @@ impl Provider for AnthropicProvider {
         usage: Option<&dilu_core::usage::UsageRecord>,
         conditions: &dilu_core::usage::BillingConditions,
     ) -> Option<dilu_core::usage::CostSummary> {
-        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
+        crate::pricing::estimate_cost(self.vendor(), model, usage, conditions)
     }
 }
 

@@ -86,6 +86,8 @@ pub enum EventPayload {
     /// provider 回合：路由身份、模型与可选用量/费用摘要。
     ProviderTurn {
         provider: String,
+        /// 线协议身份；旧事件可能没有该字段。
+        protocol: Option<String>,
         model: String,
         output_tokens: Option<u64>,
         usage_summary: Option<Box<crate::usage::UsageSummary>>,
@@ -108,11 +110,15 @@ impl EventPayload {
             }
             EventPayload::ProviderTurn {
                 provider,
+                protocol,
                 model,
                 output_tokens,
                 usage_summary,
             } => {
                 object.insert("provider_id".to_owned(), json!(provider));
+                if let Some(protocol) = protocol {
+                    object.insert("protocol".to_owned(), json!(protocol));
+                }
                 object.insert("model".to_owned(), json!(model));
                 if let Some(tokens) = output_tokens {
                     object.insert("output_tokens".to_owned(), json!(tokens));
@@ -219,6 +225,17 @@ impl LifecycleEvent {
         duration_ms: u64,
         usage_summary: Option<crate::usage::UsageSummary>,
     ) -> Self {
+        Self::provider_completed_with_protocol(provider_id, None, model, duration_ms, usage_summary)
+    }
+
+    /// 带线协议身份的 provider 回合完成事件；协议与供应商分开记录。
+    pub fn provider_completed_with_protocol(
+        provider_id: &str,
+        protocol: Option<&str>,
+        model: &str,
+        duration_ms: u64,
+        usage_summary: Option<crate::usage::UsageSummary>,
+    ) -> Self {
         let output_tokens = usage_summary.as_ref().and_then(|usage| usage.output_tokens);
         Self {
             kind: EventKind::ProviderCompleted,
@@ -230,6 +247,7 @@ impl LifecycleEvent {
             decision_source: None,
             detail: Some(EventPayload::ProviderTurn {
                 provider: provider_id.to_owned(),
+                protocol: protocol.map(str::to_owned),
                 model: model.to_owned(),
                 output_tokens,
                 usage_summary: usage_summary.map(Box::new),
@@ -545,6 +563,19 @@ mod tests {
         assert_eq!(provider_json["usage_summary"]["output_tokens"], 64);
         assert!(provider_json["usage_summary"].get("input_tokens").is_none());
         assert!(provider_json.get("prompt").is_none());
+        assert!(provider_json.get("protocol").is_none());
+
+        let with_protocol = LifecycleEvent::provider_completed_with_protocol(
+            "deepseek",
+            Some("openai_chat"),
+            "deepseek-chat",
+            120,
+            None,
+        );
+        let with_protocol_json = with_protocol.to_json();
+        assert_eq!(with_protocol_json["provider_id"], "deepseek");
+        assert_eq!(with_protocol_json["protocol"], "openai_chat");
+        assert_eq!(with_protocol_json["model"], "deepseek-chat");
 
         let session = LifecycleEvent::session_start().to_json();
         assert!(session.get("decision").is_none());

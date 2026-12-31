@@ -1,7 +1,7 @@
 mod support;
 
 use dilu_core::{
-    ImageAttachment, Message, ModelRequest, Provider, ProviderId, Role, TokenUsage, ToolDefinition,
+    ImageAttachment, Message, ModelRequest, Provider, Role, TokenUsage, ToolDefinition,
 };
 use serde_json::{Value, json};
 
@@ -94,7 +94,7 @@ fn local_compatible_endpoint_allows_missing_key_without_fallback()
     let (endpoint, worker) =
         support::serve_once("200 OK", r#"{"choices":[{"message":{"content":"local"}}]}"#)?;
     let provider = OpenAiCompatibleProvider::new(&endpoint, None)?;
-    assert_eq!(provider.id(), ProviderId::OpenAiCompatible);
+    assert_eq!(provider.vendor().as_str(), "custom");
     assert_eq!(provider.complete(&request())?.text, "local");
     let raw_request = worker.join().map_err(|_| "mock server panicked")??;
     assert!(!raw_request.to_ascii_lowercase().contains("authorization:"));

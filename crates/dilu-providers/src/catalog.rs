@@ -3,7 +3,7 @@
 //! 返回 unknown，绝不从名称猜窗口。
 
 use dilu_core::usage::ContextWindowScope;
-use dilu_core::{ModelCapability, ModelMetadata, ProviderId};
+use dilu_core::{ModelCapability, ModelMetadata, VendorId};
 use std::collections::BTreeSet;
 
 const ANTHROPIC_SOURCE: &str =
@@ -13,7 +13,7 @@ const GEMINI_SOURCE: &str = "https://ai.google.dev/gemini-api/docs/models";
 const VERIFIED_AT: &str = "2026-12-29";
 
 struct CatalogEntry {
-    provider: ProviderId,
+    provider: &'static str,
     model: &'static str,
     context_window: u32,
     scope: ContextWindowScope,
@@ -23,7 +23,7 @@ struct CatalogEntry {
 
 const CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
-        provider: ProviderId::Anthropic,
+        provider: "anthropic",
         model: "claude-sonnet-4-5-20250929",
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
@@ -31,7 +31,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::Anthropic,
+        provider: "anthropic",
         model: "claude-opus-4-1-20250805",
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
@@ -39,7 +39,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::Anthropic,
+        provider: "anthropic",
         model: "claude-haiku-4-5-20251001",
         context_window: 200_000,
         scope: ContextWindowScope::InputOnly,
@@ -47,7 +47,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiChat,
+        provider: "openai",
         model: "gpt-5",
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
@@ -55,7 +55,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiChat,
+        provider: "openai",
         model: "gpt-5-mini",
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
@@ -63,7 +63,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiChat,
+        provider: "openai",
         model: "gpt-4.1",
         context_window: 1_047_576,
         scope: ContextWindowScope::Unspecified,
@@ -71,7 +71,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiChat,
+        provider: "openai",
         model: "gpt-4o",
         context_window: 128_000,
         scope: ContextWindowScope::Unspecified,
@@ -79,7 +79,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiResponses,
+        provider: "openai",
         model: "gpt-5",
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
@@ -87,7 +87,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiResponses,
+        provider: "openai",
         model: "gpt-5-mini",
         context_window: 400_000,
         scope: ContextWindowScope::Unspecified,
@@ -95,7 +95,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiResponses,
+        provider: "openai",
         model: "gpt-4.1",
         context_window: 1_047_576,
         scope: ContextWindowScope::Unspecified,
@@ -103,7 +103,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::OpenAiResponses,
+        provider: "openai",
         model: "gpt-4o",
         context_window: 128_000,
         scope: ContextWindowScope::Unspecified,
@@ -111,7 +111,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::Gemini,
+        provider: "google",
         model: "gemini-3.1-pro-preview",
         context_window: 1_048_576,
         scope: ContextWindowScope::InputOnly,
@@ -119,7 +119,7 @@ const CATALOG: &[CatalogEntry] = &[
         image_input: true,
     },
     CatalogEntry {
-        provider: ProviderId::Gemini,
+        provider: "google",
         model: "gemini-3.5-flash-lite",
         context_window: 1_048_576,
         scope: ContextWindowScope::InputOnly,
@@ -128,10 +128,10 @@ const CATALOG: &[CatalogEntry] = &[
     },
 ];
 
-pub fn metadata(provider: ProviderId, model: &str) -> ModelMetadata {
+pub fn metadata(vendor: &VendorId, model: &str) -> ModelMetadata {
     CATALOG
         .iter()
-        .find(|entry| entry.provider == provider && entry.model == model)
+        .find(|entry| entry.provider == vendor.as_str() && entry.model == model)
         .map(|entry| ModelMetadata {
             capabilities: Some(
                 [ModelCapability::ToolCalls]
@@ -155,7 +155,10 @@ mod tests {
 
     #[test]
     fn exact_match_returns_window_scope_and_source() {
-        let meta = metadata(ProviderId::Anthropic, "claude-sonnet-4-5-20250929");
+        let meta = metadata(
+            &VendorId::from_static("anthropic"),
+            "claude-sonnet-4-5-20250929",
+        );
         assert_eq!(meta.context_window, Some(200_000));
         assert_eq!(
             meta.context_window_scope,
@@ -168,13 +171,13 @@ mod tests {
                 && caps.contains(&ModelCapability::ImageInput)
         }));
 
-        let gemini = metadata(ProviderId::Gemini, "gemini-3.1-pro-preview");
+        let gemini = metadata(&VendorId::from_static("google"), "gemini-3.1-pro-preview");
         assert_eq!(gemini.context_window, Some(1_048_576));
         assert_eq!(
             gemini.context_window_scope,
             Some(ContextWindowScope::InputOnly)
         );
-        let openai = metadata(ProviderId::OpenAiResponses, "gpt-5");
+        let openai = metadata(&VendorId::from_static("openai"), "gpt-5");
         assert_eq!(
             openai.context_window_scope,
             Some(ContextWindowScope::Unspecified)
@@ -184,15 +187,15 @@ mod tests {
     #[test]
     fn aliases_unregistered_and_custom_endpoints_stay_unknown() {
         assert_eq!(
-            metadata(ProviderId::Anthropic, "claude-sonnet-latest").context_window,
+            metadata(&VendorId::from_static("anthropic"), "claude-sonnet-latest").context_window,
             None
         );
         assert_eq!(
-            metadata(ProviderId::OpenAiCompatible, "gpt-5").context_window,
+            metadata(&VendorId::from_static("custom"), "gpt-5").context_window,
             None
         );
         assert_eq!(
-            metadata(ProviderId::Gemini, "gemini-unknown").context_window,
+            metadata(&VendorId::from_static("google"), "gemini-unknown").context_window,
             None
         );
     }

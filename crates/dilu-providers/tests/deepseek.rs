@@ -1,6 +1,6 @@
 mod support;
 
-use dilu_core::{Message, ModelRequest, Provider, ProviderId, Role, TokenUsage, ToolDefinition};
+use dilu_core::{Message, ModelRequest, Provider, Role, TokenUsage, ToolDefinition};
 use serde_json::{Value, json};
 
 use dilu_providers::DeepSeekProvider;
@@ -134,7 +134,7 @@ fn deepseek_rejects_incomplete_or_overflowing_cache_usage() -> Result<(), Box<dy
 fn deepseek_official_endpoint_keeps_credential_in_header() -> Result<(), Box<dyn std::error::Error>>
 {
     let provider = DeepSeekProvider::new("test-key")?;
-    assert_eq!(provider.id(), ProviderId::DeepSeek);
+    assert_eq!(provider.vendor().as_str(), "deepseek");
     Ok(())
 }
 

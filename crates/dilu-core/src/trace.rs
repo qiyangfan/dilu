@@ -156,12 +156,16 @@ impl TraceSubscriber {
         }
         if let Some(crate::events::EventPayload::ProviderTurn {
             provider,
+            protocol,
             model,
             usage_summary,
             ..
         }) = &event.detail
         {
             object.insert("provider_id".to_owned(), json!(provider));
+            if let Some(protocol) = protocol {
+                object.insert("protocol".to_owned(), json!(protocol));
+            }
             object.insert("model".to_owned(), json!(model));
             if let Some(usage) = usage_summary {
                 object.insert("usage_summary".to_owned(), json!(usage));

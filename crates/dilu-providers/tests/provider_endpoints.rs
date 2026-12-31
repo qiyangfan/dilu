@@ -1,5 +1,5 @@
 use dilu_core::plugins::{PluginPermission, PluginRegistry};
-use dilu_core::{Provider, ProviderError, ProviderErrorKind};
+use dilu_core::{ProviderError, ProviderErrorKind};
 use dilu_providers::{
     AnthropicProvider, DeepSeekProvider, GeminiProvider, GeminiWebSearchProvider,
     OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiResponsesProvider,
@@ -28,32 +28,40 @@ fn all_model_adapters_register_with_the_shared_native_registry()
     registry.register(GeminiWebSearchProvider::new("test-key", "gemini-test")?)?;
 
     assert_eq!(
-        registry.provider("provider.anthropic").map(Provider::id),
-        Some(dilu_core::ProviderId::Anthropic)
+        registry
+            .provider("provider.anthropic")
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("anthropic".to_owned())
     );
     assert_eq!(
-        registry.provider("provider.openai_chat").map(Provider::id),
-        Some(dilu_core::ProviderId::OpenAiChat)
+        registry
+            .provider("provider.openai_chat")
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("openai".to_owned())
     );
     assert_eq!(
         registry
             .provider("provider.openai_responses")
-            .map(Provider::id),
-        Some(dilu_core::ProviderId::OpenAiResponses)
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("openai".to_owned())
     );
     assert_eq!(
-        registry.provider("provider.gemini").map(Provider::id),
-        Some(dilu_core::ProviderId::Gemini)
+        registry
+            .provider("provider.gemini")
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("google".to_owned())
     );
     assert_eq!(
         registry
             .provider("provider.openai_compatible")
-            .map(Provider::id),
-        Some(dilu_core::ProviderId::OpenAiCompatible)
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("custom".to_owned())
     );
     assert_eq!(
-        registry.provider("provider.deepseek").map(Provider::id),
-        Some(dilu_core::ProviderId::DeepSeek)
+        registry
+            .provider("provider.deepseek")
+            .map(|provider| provider.vendor().as_str().to_owned()),
+        Some("deepseek".to_owned())
     );
     assert!(
         registry
@@ -70,33 +78,41 @@ fn all_model_adapters_register_with_the_shared_native_registry()
 }
 
 #[test]
-fn custom_credentialed_endpoints_reject_remote_hosts() {
-    for endpoint in [
-        "http://model-attacker.example/v1",
-        "https://model-attacker.example/v1",
-    ] {
-        assert!(is_invalid_endpoint(AnthropicProvider::with_endpoint(
-            endpoint, "test-key"
-        )));
-        assert!(is_invalid_endpoint(OpenAiChatProvider::with_endpoint(
-            endpoint, "test-key"
-        )));
-        assert!(is_invalid_endpoint(OpenAiCompatibleProvider::new(
-            endpoint,
-            Some("test-key")
-        )));
-        assert!(is_invalid_endpoint(OpenAiResponsesProvider::with_endpoint(
-            endpoint, "test-key"
-        )));
-        assert!(is_invalid_endpoint(GeminiProvider::with_base_url(
-            endpoint, "test-key"
-        )));
-        assert!(is_invalid_endpoint(GeminiWebSearchProvider::with_endpoint(
-            endpoint,
-            "test-key",
-            "gemini-test"
-        )));
-    }
+fn custom_credentialed_endpoints_reject_remote_http_hosts() {
+    let endpoint = "http://model-attacker.example/v1";
+    assert!(is_invalid_endpoint(AnthropicProvider::with_endpoint(
+        endpoint, "test-key"
+    )));
+    assert!(is_invalid_endpoint(OpenAiChatProvider::with_endpoint(
+        endpoint, "test-key"
+    )));
+    assert!(is_invalid_endpoint(OpenAiCompatibleProvider::new(
+        endpoint,
+        Some("test-key")
+    )));
+    assert!(is_invalid_endpoint(OpenAiResponsesProvider::with_endpoint(
+        endpoint, "test-key"
+    )));
+    assert!(is_invalid_endpoint(GeminiProvider::with_base_url(
+        endpoint, "test-key"
+    )));
+    assert!(is_invalid_endpoint(GeminiWebSearchProvider::with_endpoint(
+        endpoint,
+        "test-key",
+        "gemini-test"
+    )));
+}
+
+#[test]
+fn explicit_https_remote_endpoints_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
+    let endpoint = "https://gateway.example.com/v1";
+    AnthropicProvider::with_endpoint(endpoint, "test-key")?;
+    OpenAiChatProvider::with_endpoint(endpoint, "test-key")?;
+    OpenAiCompatibleProvider::new(endpoint, Some("test-key"))?;
+    OpenAiResponsesProvider::with_endpoint(endpoint, "test-key")?;
+    GeminiProvider::with_base_url(endpoint, "test-key")?;
+    GeminiWebSearchProvider::with_endpoint(endpoint, "test-key", "gemini-test")?;
+    Ok(())
 }
 
 #[test]

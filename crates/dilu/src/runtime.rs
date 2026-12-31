@@ -179,6 +179,8 @@ pub struct RuntimeBackend {
     task_budget: Option<std::sync::Arc<dilu_core::agent::TaskBudget>>,
     /// 当前进程用量账本（只含已回报用量；不落会话记录）。
     usage_store: Arc<dilu_core::usage::UsageStore>,
+    /// 运行中工具活动摘要（TUI 底栏显示当前工具/耗时；不落盘）。
+    activity_store: Arc<dilu_core::activity::ToolActivityStore>,
     /// 摘要 provider 通过此槽接入当前回合总线（与主循环/子代理同口径）。
     summary_event_slot: Arc<Mutex<Option<Arc<dilu_core::events::EventBus>>>>,
     image_input_supported: bool,
@@ -255,11 +257,7 @@ impl RuntimeBackend {
             }
         };
         // 项目指令会话首条 system 快照一次（design D0）；读失败降级为无指令。
-        // 项目信任闸（project-trust）：在读 AGENTS.md/技能之前先校验——
-        // 被篡改内容绝不进入模型上下文；无记录建基线（首用即信任）；
-        // 不符/损坏 fail closed 拒启，重信任只能删 .dilu/trust.json。
-        dilu_core::trust::verify_trust_with_compat_env(&workspace, compat_env)
-            .map_err(|error| RuntimeError::Trust(error.to_string()))?;
+        // 项目指令与技能是上下文内容，不做内容哈希审批（ADR-0029）。
         // 摘要与正文同源，避免读失败时摘要仍列出文件。
         let loaded_instructions = collect_project_instructions_with_sources(&workspace, compat_env)
             .ok()
@@ -341,6 +339,7 @@ impl RuntimeBackend {
             }
         };
         let usage_store = Arc::new(dilu_core::usage::UsageStore::new());
+        let activity_store = Arc::new(dilu_core::activity::ToolActivityStore::new());
         let summary_event_slot = Arc::new(Mutex::new(None));
         let (mut registry, mut warnings) = config
             .build_registry_with_mcp_and_warnings_with_events(
@@ -391,9 +390,12 @@ impl RuntimeBackend {
         }
         let session_path = resolve_session_file(config.session_file().map(Path::to_path_buf))
             .map_err(RuntimeError::SessionPath)?;
-        let journal =
-            SessionJournal::open(session_path, config.provider_plugin_id(), config.model())
-                .map_err(RuntimeError::Session)?;
+        let journal = SessionJournal::open(
+            session_path,
+            config.provider_vendor().as_str(),
+            config.model(),
+        )
+        .map_err(RuntimeError::Session)?;
         let sandbox_enabled = config.sandbox_enabled();
         let egress_configured = !config.egress_allow().is_empty();
         for warning in sandbox_startup_warnings(std::env::consts::OS, sandbox_enabled) {
@@ -484,10 +486,11 @@ impl RuntimeBackend {
                 headless_event_sink: None,
                 task_budget: None,
                 usage_store,
+                activity_store,
                 summary_event_slot,
                 image_input_supported: config.image_input_supported(),
                 model_metadata_override: config
-                    .model_metadata_override(config.provider_id(), config.model()),
+                    .model_metadata_override(config.provider_vendor(), config.model()),
             },
             warnings,
         ))
@@ -787,6 +790,11 @@ impl RuntimeBackend {
         Arc::clone(&self.usage_store)
     }
 
+    /// 运行中工具活动摘要句柄（TUI 启动时取一次）。
+    pub fn activity_store(&self) -> Arc<dilu_core::activity::ToolActivityStore> {
+        Arc::clone(&self.activity_store)
+    }
+
     /// 审批问答桥句柄（approval-engine 3.3）：run_tui 启动时取一次（拿走请求端）；
     /// None = off 模式，UI 不需接审批循环。
     pub fn approval_channel(self: &Arc<Self>) -> Option<ApprovalChannel> {
@@ -879,6 +887,10 @@ impl RuntimeBackend {
 impl ConversationBackend for RuntimeBackend {
     fn usage_store(&self) -> Option<Arc<dilu_core::usage::UsageStore>> {
         Some(RuntimeBackend::usage_store(self))
+    }
+
+    fn activity_store(&self) -> Option<Arc<dilu_core::activity::ToolActivityStore>> {
+        Some(RuntimeBackend::activity_store(self))
     }
 
     fn session_info(&self) -> Option<SessionInfo> {
@@ -1279,6 +1291,9 @@ impl RuntimeBackend {
         bus.subscribe(Box::new(ForwardEventSubscriber(
             Arc::clone(&self.usage_store) as Arc<dyn dilu_core::events::EventSubscriber>,
         )));
+        bus.subscribe(Box::new(ForwardEventSubscriber(
+            Arc::clone(&self.activity_store) as Arc<dyn dilu_core::events::EventSubscriber>,
+        )));
         let bus = Arc::new(bus);
         if let Ok(mut slot) = self.summary_event_slot.lock() {
             *slot = Some(Arc::clone(&bus));
@@ -1343,8 +1358,6 @@ pub enum RuntimeError {
     Session(SessionError),
     /// hooks 配置损坏或信任闸拒载（fail closed：带 hooks 配置就拒启）。
     Hooks(String),
-    /// 项目信任闸拒启（project-trust：篡改/损坏/重放，fail closed）。
-    Trust(String),
     /// 出口代理/桥接启动失败（egress-proxy：已配置出口但组件不可用，fail closed）。
     Egress(String),
 }
@@ -1359,7 +1372,6 @@ impl std::fmt::Display for RuntimeError {
             }
             Self::Session(error) => write!(formatter, "session could not be opened: {error}"),
             Self::Hooks(detail) => write!(formatter, "hooks config rejected: {detail}"),
-            Self::Trust(detail) => write!(formatter, "project trust rejected: {detail}"),
             Self::Egress(detail) => {
                 write!(
                     formatter,
@@ -1376,7 +1388,7 @@ impl std::error::Error for RuntimeError {
             Self::Registry(error) => Some(error),
             Self::Workspace(error) | Self::SessionPath(error) => Some(error),
             Self::Session(error) => Some(error),
-            Self::Hooks(_) | Self::Trust(_) | Self::Egress(_) => None,
+            Self::Hooks(_) | Self::Egress(_) => None,
         }
     }
 }

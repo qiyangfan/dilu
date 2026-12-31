@@ -15,6 +15,11 @@ When the interface is ready, a non-empty submitted prompt SHALL be passed unchan
 - **WHEN** the user presses Enter
 - **THEN** the original input is shown in the transcript and sent once to the backend
 
+#### Scenario: Insert a newline without submitting
+- **GIVEN** the interface is ready and the input contains text
+- **WHEN** the user presses Shift+Enter
+- **THEN** a newline is inserted into the input and no request is sent
+
 #### Scenario: Reject a prompt while a response is pending
 - **GIVEN** the backend is processing a prompt
 - **WHEN** the user presses Enter again

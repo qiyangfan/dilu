@@ -2,7 +2,7 @@ use crate::session_journal::MESSAGE_KIND;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use dilu_core::agent::{AgentError, AgentJournal};
 use dilu_core::compression::{SummaryOverlay, ToolResultOffloader, apply_summary_overlays};
@@ -15,9 +15,11 @@ use dilu_core::tools::{
     ReadFileTool, Tool, ToolContext, WriteFileTool,
 };
 use dilu_core::{
-    Message, ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError,
-    ProviderErrorKind, ProviderId, Role, ToolCall,
+    Message, ModelMetadata, ModelRequest, ModelResponse, ProtocolId, Provider, ProviderError,
+    ProviderErrorKind, Role, ToolCall, VendorId,
 };
+
+static TEST_GEMINI_VENDOR: LazyLock<VendorId> = LazyLock::new(|| VendorId::from_static("google"));
 
 use serde_json::{Value, json};
 
@@ -96,6 +98,7 @@ fn test_backend(
         trace: None,
         audit: None,
         usage_store: Arc::new(dilu_core::usage::UsageStore::new()),
+        activity_store: Arc::new(dilu_core::activity::ToolActivityStore::new()),
         summary_event_slot: Arc::new(Mutex::new(None)),
         image_input_supported: true,
         model_metadata_override: None,
@@ -195,8 +198,12 @@ impl NativePlugin for MockProvider {
 }
 
 impl Provider for MockProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -533,14 +540,23 @@ fn summary_fallback_warning_reaches_runtime_startup() -> Result<(), Box<dyn std:
     Ok(())
 }
 
+/// 项目上下文不设内容哈希闸：旧 trust.json 不阻断，兼容指令与技能照常收集（ADR-0029）。
 #[test]
-fn runtime_trust_check_uses_compatibility_instruction_mode()
--> Result<(), Box<dyn std::error::Error>> {
+fn project_context_loads_without_trust_gate() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TempDirectory::new()?;
     let claude_dir = directory.0.join(".claude");
     std::fs::create_dir_all(&claude_dir)?;
     std::fs::write(claude_dir.join("CLAUDE.md"), "compat instructions")?;
-    dilu_core::trust::verify_trust_with_compat_env(&directory.0, None)?;
+    let skill_dir = directory.0.join(".agents").join("skills").join("demo");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n",
+    )?;
+    let trust_dir = directory.0.join(".dilu");
+    std::fs::create_dir_all(&trust_dir)?;
+    let legacy_trust = trust_dir.join("trust.json");
+    std::fs::write(&legacy_trust, "{\"version\":1}")?;
     let variables = HashMap::from([
         ("protocol".to_owned(), "gemini".to_owned()),
         ("compat_claude".to_owned(), "true".to_owned()),
@@ -558,12 +574,22 @@ fn runtime_trust_check_uses_compatibility_instruction_mode()
         ),
     ]);
     let config = RuntimeConfig::from_config_values(&variables, false)?;
-    let result = RuntimeBackend::new_with_mcp(&config, &directory.0);
-    let error = match result {
-        Ok(_) => return Err("compatibility instructions bypassed the trust gate".into()),
-        Err(error) => error,
-    };
-    assert!(matches!(error, super::RuntimeError::Trust(_)));
+    let (backend, _warnings) = RuntimeBackend::new_with_mcp(&config, &directory.0)?;
+    let instructions = backend.project_instructions.as_deref().unwrap_or_default();
+    assert!(
+        instructions.contains("compat instructions"),
+        "compat instructions must load without a trust gate: {instructions:?}"
+    );
+    let skills = backend.skill_index.as_deref().unwrap_or_default();
+    assert!(
+        skills.contains("demo: Demo skill"),
+        "skill index must load without a trust gate: {skills:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_trust)?,
+        "{\"version\":1}",
+        "legacy trust file must be ignored and left untouched"
+    );
     Ok(())
 }
 
@@ -749,28 +775,26 @@ fn runtime_backend_starts_with_configured_provider_without_storing_credentials()
 #[test]
 fn startup_errors_are_clear_without_echoing_provider_credentials()
 -> Result<(), Box<dyn std::error::Error>> {
-    let directory = TempDirectory::new()?;
     let variables = HashMap::from([
         ("protocol".to_owned(), "openai-compatible".to_owned()),
         ("model".to_owned(), "test-model".to_owned()),
         (
             "base_url".to_owned(),
-            "https://provider.example/v1".to_owned(),
+            "http://provider.example/v1".to_owned(),
         ),
         (
             "OPENAI_API_KEY".to_owned(),
             "startup-secret-value".to_owned(),
         ),
     ]);
-    let config = RuntimeConfig::from_config_values(&variables, false)?;
-    let error = RuntimeBackend::new(&config, &directory.0)
+    let error = RuntimeConfig::from_config_values(&variables, false)
         .err()
-        .ok_or_else(|| std::io::Error::other("remote endpoint was accepted"))?;
+        .ok_or_else(|| std::io::Error::other("remote http endpoint was accepted"))?;
 
     assert!(
         error
             .to_string()
-            .contains("provider endpoint is not permitted")
+            .contains("endpoint must use https unless it targets loopback")
     );
     assert!(!error.to_string().contains("startup-secret-value"));
     Ok(())
@@ -888,8 +912,12 @@ impl NativePlugin for CompressionE2EProvider {
 }
 
 impl Provider for CompressionE2EProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn metadata(&self, _: &str) -> ModelMetadata {
@@ -1157,8 +1185,12 @@ fn backend_fork_and_export_round_trip_through_runtime() -> Result<(), Box<dyn st
         }
     }
     impl Provider for PlainProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::Gemini
+        fn vendor(&self) -> &VendorId {
+            &TEST_GEMINI_VENDOR
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::Gemini
         }
         fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
             Ok(ModelResponse {
@@ -1339,8 +1371,12 @@ fn backend_delegates_in_execute_tier_and_lands_summary() -> Result<(), Box<dyn s
         }
     }
     impl Provider for DelegateScriptProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::Gemini
+        fn vendor(&self) -> &VendorId {
+            &TEST_GEMINI_VENDOR
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::Gemini
         }
         fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
             let mut queue = match self.0.lock() {
@@ -1600,8 +1636,12 @@ impl NativePlugin for BackgroundE2EProvider {
 }
 
 impl Provider for BackgroundE2EProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn metadata(&self, _: &str) -> ModelMetadata {
@@ -1764,8 +1804,12 @@ impl NativePlugin for ContextE2EProvider {
 }
 
 impl Provider for ContextE2EProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn metadata(&self, _: &str) -> ModelMetadata {
@@ -1850,8 +1894,12 @@ impl NativePlugin for ScriptProvider {
     }
 }
 impl Provider for ScriptProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
         if let Ok(mut captured) = self.requests.lock() {
@@ -2575,8 +2623,12 @@ impl NativePlugin for RollbackScriptProvider {
 }
 
 impl Provider for RollbackScriptProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -3420,8 +3472,12 @@ impl NativePlugin for QuestionScriptProvider {
 }
 
 impl Provider for QuestionScriptProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &TEST_GEMINI_VENDOR
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {

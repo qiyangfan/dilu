@@ -3,7 +3,7 @@
 //! 只消费 provider 回报的计费单元与可观察的请求条件；任一会改变价格的
 //! 条件、token 拆分或条目有效期无法确认时返回 None（未知），绝不套默认档位。
 
-use dilu_core::ProviderId;
+use dilu_core::VendorId;
 use dilu_core::usage::{
     BillingConditions, CacheMode, CostKind, CostSummary, ServiceTier, UsageRecord,
 };
@@ -18,7 +18,7 @@ const DEEPSEEK_SOURCE: &str = "https://api-docs.deepseek.com/quick_start/pricing
 /// 一个精确 `(provider, model)` 条目的价格元数据与适用规则。
 #[derive(Debug)]
 pub struct PricingEntry {
-    pub provider: ProviderId,
+    pub provider: &'static str,
     pub model: &'static str,
     pub currency: &'static str,
     pub source: &'static str,
@@ -349,118 +349,73 @@ macro_rules! entry {
 
 static PRICING: &[PricingEntry] = &[
     entry!(
-        ProviderId::Anthropic,
+        "anthropic",
         "claude-sonnet-4-5-20250929",
         ANTHROPIC_SOURCE,
         ANTHROPIC_SONNET_RULES
     ),
     entry!(
-        ProviderId::Anthropic,
+        "anthropic",
         "claude-opus-4-1-20250805",
         ANTHROPIC_SOURCE,
         ANTHROPIC_OPUS_RULES
     ),
     entry!(
-        ProviderId::Anthropic,
+        "anthropic",
         "claude-haiku-4-5-20251001",
         ANTHROPIC_SOURCE,
         ANTHROPIC_HAIKU_RULES
     ),
+    entry!("openai", "gpt-5", OPENAI_SOURCE, OPENAI_GPT5_RULES),
     entry!(
-        ProviderId::OpenAiChat,
-        "gpt-5",
-        OPENAI_SOURCE,
-        OPENAI_GPT5_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiResponses,
-        "gpt-5",
-        OPENAI_SOURCE,
-        OPENAI_GPT5_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiChat,
+        "openai",
         "gpt-5-mini",
         OPENAI_SOURCE,
         OPENAI_GPT5_MINI_RULES
     ),
+    entry!("openai", "gpt-4.1", OPENAI_SOURCE, OPENAI_GPT41_RULES),
+    entry!("openai", "gpt-4o", OPENAI_SOURCE, OPENAI_GPT4O_RULES),
     entry!(
-        ProviderId::OpenAiResponses,
-        "gpt-5-mini",
-        OPENAI_SOURCE,
-        OPENAI_GPT5_MINI_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiChat,
-        "gpt-4.1",
-        OPENAI_SOURCE,
-        OPENAI_GPT41_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiResponses,
-        "gpt-4.1",
-        OPENAI_SOURCE,
-        OPENAI_GPT41_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiChat,
-        "gpt-4o",
-        OPENAI_SOURCE,
-        OPENAI_GPT4O_RULES
-    ),
-    entry!(
-        ProviderId::OpenAiResponses,
-        "gpt-4o",
-        OPENAI_SOURCE,
-        OPENAI_GPT4O_RULES
-    ),
-    entry!(
-        ProviderId::Gemini,
+        "google",
         "gemini-3.1-pro-preview",
         GEMINI_SOURCE,
         GEMINI_IMPLICIT_RULES
     ),
     entry!(
-        ProviderId::Gemini,
+        "google",
         "gemini-3.5-flash-lite",
         GEMINI_SOURCE,
         GEMINI_FLASH_LITE_RULES
     ),
     entry!(
-        ProviderId::DeepSeek,
+        "deepseek",
         "deepseek-flash",
         DEEPSEEK_SOURCE,
         DEEPSEEK_FLASH_RULES
     ),
     entry!(
-        ProviderId::DeepSeek,
+        "deepseek",
         "deepseek-v4-pro",
         DEEPSEEK_SOURCE,
         DEEPSEEK_V4_PRO_RULES
     ),
 ];
 
-fn provider_label(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Anthropic => "anthropic",
-        ProviderId::OpenAiChat => "openai_chat",
-        ProviderId::OpenAiResponses => "openai_responses",
-        ProviderId::Gemini => "gemini",
-        ProviderId::OpenAiCompatible => "openai_compatible",
-        ProviderId::DeepSeek => "deepseek",
-    }
+/// 按精确 `(vendor, model)` 查询价格元数据；协议切换共享条目，模型 alias 与
+/// 自定义供应商/端点返回 None。
+pub fn lookup(vendor: &VendorId, model: &str) -> Option<&'static PricingEntry> {
+    lookup_slug(vendor.as_str(), model)
 }
 
-/// 按精确 `(provider, model)` 查询价格元数据；alias 与 custom endpoint 返回 None。
-pub fn lookup(provider: ProviderId, model: &str) -> Option<&'static PricingEntry> {
+fn lookup_slug(vendor: &str, model: &str) -> Option<&'static PricingEntry> {
     PRICING
         .iter()
-        .find(|entry| entry.provider == provider && entry.model == model)
+        .find(|entry| entry.provider == vendor && entry.model == model)
 }
 
 /// 计算单次请求费用；provider 实际费用优先，否则本地估算，无法确认则 None。
 pub fn estimate_cost(
-    provider: ProviderId,
+    vendor: &VendorId,
     model: &str,
     usage: Option<&UsageRecord>,
     conditions: &BillingConditions,
@@ -471,12 +426,12 @@ pub fn estimate_cost(
             amount_microusd,
             currency: "USD".to_owned(),
             kind: CostKind::ProviderReported,
-            source: format!("{} response usage cost", provider_label(provider)),
+            source: format!("{} response usage cost", vendor),
             verified_at: None,
             conditions: Vec::new(),
         });
     }
-    let entry = lookup(provider, model)?;
+    let entry = lookup(vendor, model)?;
     if entry.currency != "USD" {
         return None;
     }
@@ -776,6 +731,10 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
 #[cfg(test)]
 #[cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod tests {
+    fn vendor(slug: &str) -> VendorId {
+        VendorId::parse(slug).expect("test vendor slug")
+    }
+
     use super::*;
 
     fn base_conditions(unix: u64) -> BillingConditions {
@@ -802,24 +761,43 @@ mod tests {
 
     #[test]
     fn exact_lookup_and_expiry() {
-        assert!(lookup(ProviderId::Anthropic, "claude-sonnet-4-5-20250929").is_some());
-        assert!(lookup(ProviderId::OpenAiCompatible, "gpt-5").is_none());
-        assert!(lookup(ProviderId::Anthropic, "claude-sonnet-latest").is_none());
-        assert!(lookup(ProviderId::DeepSeek, "deepseek-chat").is_none());
-        assert!(lookup(ProviderId::DeepSeek, "deepseek-flash").is_some());
-        assert!(lookup(ProviderId::Gemini, "gemini-2.5-pro").is_none());
-        assert!(lookup(ProviderId::Gemini, "gemini-3.1-pro-preview").is_some());
+        assert!(
+            lookup(
+                &VendorId::from_static("anthropic"),
+                "claude-sonnet-4-5-20250929"
+            )
+            .is_some()
+        );
+        assert!(lookup(&VendorId::from_static("custom"), "gpt-5").is_none());
+        assert!(lookup(&VendorId::from_static("anthropic"), "claude-sonnet-latest").is_none());
+        assert!(lookup(&VendorId::from_static("deepseek"), "deepseek-chat").is_none());
+        assert!(lookup(&VendorId::from_static("deepseek"), "deepseek-flash").is_some());
+        assert!(lookup(&VendorId::from_static("google"), "gemini-2.5-pro").is_none());
+        assert!(lookup(&VendorId::from_static("google"), "gemini-3.1-pro-preview").is_some());
         let usage = record(1_000_000, 0, 0, 0, 0);
         let expired = 1_798_502_400 + 31 * 86_400;
         assert!(
             estimate_cost(
-                ProviderId::Anthropic,
+                &vendor("anthropic"),
                 "claude-sonnet-4-5-20250929",
                 Some(&usage),
                 &base_conditions(expired)
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn pricing_entries_are_unique() {
+        let mut keys = std::collections::BTreeSet::new();
+        for entry in PRICING {
+            assert!(
+                keys.insert((entry.provider, entry.model)),
+                "duplicate pricing entry: {} {}",
+                entry.provider,
+                entry.model
+            );
+        }
     }
 
     #[test]
@@ -839,7 +817,7 @@ mod tests {
         missing.service_tier = None;
         assert!(
             estimate_cost(
-                ProviderId::Anthropic,
+                &vendor("anthropic"),
                 "claude-sonnet-4-5-20250929",
                 Some(&usage),
                 &missing
@@ -851,7 +829,7 @@ mod tests {
             ..UsageRecord::default()
         };
         let cost = estimate_cost(
-            ProviderId::OpenAiCompatible,
+            &vendor("custom"),
             "custom",
             Some(&zero),
             &BillingConditions::default(),
@@ -869,7 +847,7 @@ mod tests {
     fn anthropic_split_and_missing_ttl() {
         let usage = record(1_000_000, 0, 0, 0, 0);
         let cost = estimate_cost(
-            ProviderId::Anthropic,
+            &vendor("anthropic"),
             "claude-sonnet-4-5-20250929",
             Some(&usage),
             &fresh_conditions(),
@@ -882,7 +860,7 @@ mod tests {
 
         let mixed = record(1_000_000, 0, 100_000, 200_000, 50_000);
         let cost = estimate_cost(
-            ProviderId::Anthropic,
+            &vendor("anthropic"),
             "claude-sonnet-4-5-20250929",
             Some(&mixed),
             &fresh_conditions(),
@@ -894,7 +872,7 @@ mod tests {
         no_split.cache_write_1h_tokens = None;
         assert!(
             estimate_cost(
-                ProviderId::Anthropic,
+                &vendor("anthropic"),
                 "claude-sonnet-4-5-20250929",
                 Some(&no_split),
                 &fresh_conditions()
@@ -906,7 +884,7 @@ mod tests {
         conflicting.cache_write_1h_tokens = Some(100_001);
         assert!(
             estimate_cost(
-                ProviderId::Anthropic,
+                &vendor("anthropic"),
                 "claude-sonnet-4-5-20250929",
                 Some(&conflicting),
                 &fresh_conditions()
@@ -919,7 +897,7 @@ mod tests {
     fn openai_long_context_threshold_is_strict_and_reasoning_is_not_double_billed() {
         let at_threshold = record(272_000, 0, 0, 0, 0);
         let cost = estimate_cost(
-            ProviderId::OpenAiChat,
+            &vendor("openai"),
             "gpt-5",
             Some(&at_threshold),
             &fresh_conditions(),
@@ -930,7 +908,7 @@ mod tests {
 
         let above = record(272_001, 1_000_000, 0, 0, 0);
         let cost = estimate_cost(
-            ProviderId::OpenAiResponses,
+            &vendor("openai"),
             "gpt-5",
             Some(&above),
             &fresh_conditions(),
@@ -946,7 +924,7 @@ mod tests {
         let mut reasoned = record(100_000, 1_000_000, 0, 0, 0);
         reasoned.reasoning_tokens = Some(500_000);
         let cost = estimate_cost(
-            ProviderId::OpenAiChat,
+            &vendor("openai"),
             "gpt-5",
             Some(&reasoned),
             &fresh_conditions(),
@@ -962,7 +940,7 @@ mod tests {
         conditions.explicit_cache_storage_seconds = Some(3_600);
         let usage = record(1_000_000, 0, 0, 100_000, 0);
         let cost = estimate_cost(
-            ProviderId::Gemini,
+            &vendor("google"),
             "gemini-3.1-pro-preview",
             Some(&usage),
             &conditions,
@@ -979,7 +957,7 @@ mod tests {
         missing_duration.explicit_cache_storage_seconds = None;
         assert!(
             estimate_cost(
-                ProviderId::Gemini,
+                &vendor("google"),
                 "gemini-3.1-pro-preview",
                 Some(&usage),
                 &missing_duration
@@ -991,7 +969,7 @@ mod tests {
         missing_write.cache_write_tokens = None;
         assert!(
             estimate_cost(
-                ProviderId::Gemini,
+                &vendor("google"),
                 "gemini-3.1-pro-preview",
                 Some(&missing_write),
                 &conditions
@@ -1006,7 +984,7 @@ mod tests {
         usage.cache_write_tokens = None;
         usage.cache_write_1h_tokens = None;
         let cost = estimate_cost(
-            ProviderId::Gemini,
+            &vendor("google"),
             "gemini-3.1-pro-preview",
             Some(&usage),
             &fresh_conditions(),
@@ -1028,13 +1006,13 @@ mod tests {
         // 2027-01-04（周一）02:00 UTC，处于 01:00-04:00 高峰窗口。
         let peak = base_conditions(1_799_028_000);
         let cost =
-            estimate_cost(ProviderId::DeepSeek, "deepseek-flash", Some(&usage), &peak).unwrap();
+            estimate_cost(&vendor("deepseek"), "deepseek-flash", Some(&usage), &peak).unwrap();
         assert_eq!(cost.amount_microusd, 300_000);
 
         // 同一周一 12:00 UTC 为优惠时段（高峰价 50%）。
         let off_peak = base_conditions(1_799_064_000);
         let cost = estimate_cost(
-            ProviderId::DeepSeek,
+            &vendor("deepseek"),
             "deepseek-v4-pro",
             Some(&usage),
             &off_peak,
@@ -1050,7 +1028,7 @@ mod tests {
         // 周日 02:00 UTC 虽落在高峰钟点内，仍按优惠时段计费。
         let weekend = base_conditions(1_798_941_600);
         let cost = estimate_cost(
-            ProviderId::DeepSeek,
+            &vendor("deepseek"),
             "deepseek-flash",
             Some(&usage),
             &weekend,
@@ -1062,7 +1040,7 @@ mod tests {
         missing_start.request_start_unix_seconds = None;
         assert!(
             estimate_cost(
-                ProviderId::DeepSeek,
+                &vendor("deepseek"),
                 "deepseek-flash",
                 Some(&usage),
                 &missing_start
@@ -1078,7 +1056,7 @@ mod tests {
         let mut holiday = base_conditions(1_771_293_600);
         holiday.evaluation_unix_seconds = Some(1_798_545_600);
         let cost = estimate_cost(
-            ProviderId::DeepSeek,
+            &vendor("deepseek"),
             "deepseek-flash",
             Some(&usage),
             &holiday,
@@ -1094,7 +1072,7 @@ mod tests {
         // 2027-01-04（周一）仍在高峰窗口，恢复标准价。
         let peak = base_conditions(1_799_028_000);
         let cost =
-            estimate_cost(ProviderId::DeepSeek, "deepseek-flash", Some(&usage), &peak).unwrap();
+            estimate_cost(&vendor("deepseek"), "deepseek-flash", Some(&usage), &peak).unwrap();
         assert_eq!(cost.amount_microusd, 300_000);
 
         // 2028 年官方安排尚未公布：高峰窗口返回未知，非高峰时段仍可按优惠价确认。
@@ -1102,7 +1080,7 @@ mod tests {
         uncovered_peak.evaluation_unix_seconds = Some(1_798_545_600);
         assert!(
             estimate_cost(
-                ProviderId::DeepSeek,
+                &vendor("deepseek"),
                 "deepseek-flash",
                 Some(&usage),
                 &uncovered_peak
@@ -1112,7 +1090,7 @@ mod tests {
         let mut uncovered_off_peak = base_conditions(1_830_513_600);
         uncovered_off_peak.evaluation_unix_seconds = Some(1_798_545_600);
         let cost = estimate_cost(
-            ProviderId::DeepSeek,
+            &vendor("deepseek"),
             "deepseek-flash",
             Some(&usage),
             &uncovered_off_peak,
@@ -1126,16 +1104,16 @@ mod tests {
         let usage = record(100_000, 10_000, 0, 0, 0);
         let mut no_tier = fresh_conditions();
         no_tier.service_tier = None;
-        assert!(estimate_cost(ProviderId::OpenAiChat, "gpt-5", Some(&usage), &no_tier).is_none());
+        assert!(estimate_cost(&vendor("openai"), "gpt-5", Some(&usage), &no_tier).is_none());
         let mut no_mode = fresh_conditions();
         no_mode.cache_mode = None;
-        assert!(estimate_cost(ProviderId::OpenAiChat, "gpt-5", Some(&usage), &no_mode).is_none());
+        assert!(estimate_cost(&vendor("openai"), "gpt-5", Some(&usage), &no_mode).is_none());
 
         let mut no_read = record(100_000, 10_000, 0, 0, 0);
         no_read.cache_read_tokens = None;
         assert!(
             estimate_cost(
-                ProviderId::OpenAiChat,
+                &vendor("openai"),
                 "gpt-5",
                 Some(&no_read),
                 &fresh_conditions()
@@ -1147,7 +1125,7 @@ mod tests {
         missing_input.input_tokens = None;
         assert!(
             estimate_cost(
-                ProviderId::OpenAiChat,
+                &vendor("openai"),
                 "gpt-5",
                 Some(&missing_input),
                 &fresh_conditions()
@@ -1159,7 +1137,7 @@ mod tests {
         bad_reasoning.reasoning_tokens = Some(11);
         assert!(
             estimate_cost(
-                ProviderId::OpenAiChat,
+                &vendor("openai"),
                 "gpt-5",
                 Some(&bad_reasoning),
                 &fresh_conditions()
@@ -1167,12 +1145,10 @@ mod tests {
             .is_none()
         );
 
-        assert!(
-            estimate_cost(ProviderId::OpenAiChat, "gpt-5", None, &fresh_conditions()).is_none()
-        );
+        assert!(estimate_cost(&vendor("openai"), "gpt-5", None, &fresh_conditions()).is_none());
         assert!(
             estimate_cost(
-                ProviderId::OpenAiChat,
+                &vendor("openai"),
                 "gpt-5-latest",
                 Some(&usage),
                 &fresh_conditions()
@@ -1185,7 +1161,7 @@ mod tests {
     fn zero_token_and_zero_cost_are_known_values() {
         let zero_tokens = record(0, 0, 0, 0, 0);
         let cost = estimate_cost(
-            ProviderId::OpenAiChat,
+            &vendor("openai"),
             "gpt-5",
             Some(&zero_tokens),
             &fresh_conditions(),
@@ -1201,7 +1177,7 @@ mod tests {
             ..UsageRecord::default()
         };
         let cost = estimate_cost(
-            ProviderId::OpenAiCompatible,
+            &vendor("custom"),
             "custom-endpoint-model",
             Some(&reported_zero),
             &BillingConditions::default(),
@@ -1219,7 +1195,7 @@ mod tests {
             ..UsageRecord::default()
         };
         let cost = estimate_cost(
-            ProviderId::OpenAiCompatible,
+            &vendor("custom"),
             "custom-endpoint-model",
             Some(&reported),
             &BillingConditions::default(),
@@ -1227,7 +1203,7 @@ mod tests {
         .unwrap();
         assert_eq!(cost.amount_microusd, 123_456);
         assert_eq!(cost.kind, CostKind::ProviderReported);
-        assert_eq!(cost.source, "openai_compatible response usage cost");
+        assert_eq!(cost.source, "custom response usage cost");
         assert!(cost.verified_at.is_none());
         assert!(cost.conditions.is_empty());
 
@@ -1238,7 +1214,7 @@ mod tests {
             ..UsageRecord::default()
         };
         let cost = estimate_cost(
-            ProviderId::Anthropic,
+            &vendor("anthropic"),
             "claude-sonnet-4-5-20250929",
             Some(&known),
             &fresh_conditions(),
@@ -1254,7 +1230,7 @@ mod tests {
         usage.cache_write_tokens = None;
         assert!(
             estimate_cost(
-                ProviderId::Anthropic,
+                &vendor("anthropic"),
                 "claude-sonnet-4-5-20250929",
                 Some(&usage),
                 &fresh_conditions()
@@ -1267,7 +1243,7 @@ mod tests {
         openai.cache_write_tokens = None;
         openai.cache_write_1h_tokens = None;
         let cost = estimate_cost(
-            ProviderId::OpenAiChat,
+            &vendor("openai"),
             "gpt-5",
             Some(&openai),
             &fresh_conditions(),

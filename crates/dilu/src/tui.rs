@@ -1,6 +1,7 @@
 use std::io::{self, Read, Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -9,7 +10,8 @@ use crossterm::ExecutableCommand;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -21,6 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use dilu_core::activity::{ToolActivityStatus, ToolActivityStore};
 use dilu_core::agent::InterruptFlag;
 use dilu_core::usage::{
     ContextWindowScope, CostKind, CostSummary, UsageRequest, UsageSnapshot, UsageStatus,
@@ -775,6 +778,11 @@ pub trait ConversationBackend: Send + 'static {
         None
     }
 
+    /// 运行中工具活动摘要；None 表示后端不提供。
+    fn activity_store(&self) -> Option<Arc<ToolActivityStore>> {
+        None
+    }
+
     /// 当前模型与工作区；None 表示后端不提供会话元信息。
     fn session_info(&self) -> Option<SessionInfo> {
         None
@@ -814,6 +822,24 @@ struct BackendResponse {
     session_error: bool,
     unpersisted_response: Option<String>,
     interrupt_handle: Option<InterruptFlag>,
+}
+
+/// NO_COLOR 兼容：设置后所有前景/背景色退回终端默认色，状态仍靠文字与符号区分。
+static NO_COLOR: AtomicBool = AtomicBool::new(false);
+
+fn paint_with(no_color: bool, color: Color) -> Color {
+    if no_color { Color::Reset } else { color }
+}
+
+fn paint(color: Color) -> Color {
+    paint_with(NO_COLOR.load(Ordering::Relaxed), color)
+}
+
+fn configure_no_color() {
+    NO_COLOR.store(
+        std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
+        Ordering::Relaxed,
+    );
 }
 
 /// 底栏信息密度：full 默认，compact 省掉精确 token 数，minimal 只留模型与上下文。
@@ -859,6 +885,85 @@ impl TuiPreferences {
     }
 }
 
+/// 工作区 Git 状态；由后台线程读取，避免每次按键或每帧同步启动 git 进程。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct GitStatus {
+    branch: Option<String>,
+    dirty: bool,
+    ahead: u32,
+    behind: u32,
+}
+
+fn parse_git_status_output(output: &str) -> Option<GitStatus> {
+    let mut lines = output.lines();
+    let header = lines.next()?.strip_prefix("## ")?.trim();
+    let branch = if let Some(rest) = header.strip_prefix("No commits yet on ") {
+        Some(rest.trim().to_owned()).filter(|value| !value.is_empty())
+    } else if header.starts_with("HEAD (no branch)") {
+        None
+    } else {
+        header
+            .split_once("...")
+            .map(|(branch, _)| branch)
+            .or_else(|| header.split_whitespace().next())
+            .map(str::trim)
+            .filter(|branch| !branch.is_empty())
+            .map(str::to_owned)
+    };
+    let (mut ahead, mut behind) = (0u32, 0u32);
+    if let Some(start) = header.find('[')
+        && let Some(end) = header[start..].find(']')
+    {
+        for part in header[start + 1..start + end].split(',') {
+            let part = part.trim();
+            if let Some(value) = part.strip_prefix("ahead ") {
+                ahead = value.trim().parse().unwrap_or(0);
+            } else if let Some(value) = part.strip_prefix("behind ") {
+                behind = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let dirty = lines.any(|line| !line.trim().is_empty());
+    Some(GitStatus {
+        branch,
+        dirty,
+        ahead,
+        behind,
+    })
+}
+
+fn read_git_status(workspace: &Path) -> Option<GitStatus> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain=v1", "-b"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_git_status_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 单个后台线程串行执行 git status 请求；请求队列满/退出时自然结束。
+fn spawn_git_status_worker() -> io::Result<(Sender<PathBuf>, Receiver<GitStatus>, JoinHandle<()>)> {
+    let (request_sender, request_receiver) = mpsc::channel::<PathBuf>();
+    let (status_sender, status_receiver) = mpsc::channel::<GitStatus>();
+    let handle = thread::Builder::new()
+        .name("dilu-git-status".to_string())
+        .spawn(move || {
+            while let Ok(workspace) = request_receiver.recv() {
+                if let Some(status) = read_git_status(&workspace)
+                    && status_sender.send(status).is_err()
+                {
+                    break;
+                }
+            }
+        })?;
+    Ok((request_sender, status_receiver, handle))
+}
+
 pub fn run_tui<B: ConversationBackend>(backend: B) -> io::Result<()> {
     run_tui_with_preferences(backend, TuiPreferences::default())
 }
@@ -867,6 +972,7 @@ pub fn run_tui_with_preferences<B: ConversationBackend>(
     backend: B,
     preferences: TuiPreferences,
 ) -> io::Result<()> {
+    configure_no_color();
     let mut terminal_session = TerminalSession::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let (command_sender, command_receiver) = mpsc::channel();
@@ -879,6 +985,7 @@ pub fn run_tui_with_preferences<B: ConversationBackend>(
     let approval_channel = backend.approval_channel();
     let question_channel = backend.question_channel();
     let usage_store = backend.usage_store();
+    let activity_store = backend.activity_store();
     let session_info = backend.session_info();
     let locale = Locale::detect(preferences.language.map(|locale| match locale {
         Locale::Zh => "zh",
@@ -888,6 +995,11 @@ pub fn run_tui_with_preferences<B: ConversationBackend>(
         .as_ref()
         .and_then(|info| read_git_branch(&info.workspace, locale));
     let worker = spawn_backend(backend, command_receiver, result_sender)?;
+    let git_worker = spawn_git_status_worker().ok();
+    let (git_request_sender, git_status_receiver, git_worker_handle) = match git_worker {
+        Some((sender, receiver, handle)) => (Some(sender), Some(receiver), Some(handle)),
+        None => (None, None, None),
+    };
     let mut app = AppState {
         locale,
         status: locale.text("就绪", "Ready").to_string(),
@@ -896,20 +1008,27 @@ pub fn run_tui_with_preferences<B: ConversationBackend>(
         injection_queue,
         pending_approval: None,
         usage_store,
+        activity_store,
+        activity: ToolActivityStatus::default(),
+        git_request_sender,
+        git_status_receiver,
         session_info,
         branch,
         status_mode: preferences.status_mode,
         ..AppState::default()
     };
+    app.request_git_status(true);
 
     loop {
         let now = Instant::now();
         drain_backend_results(&mut app, &result_receiver, &command_sender);
-        app.poll_clipboard();
         // 审批到达优先：问题被冻结隐藏，计时暂停；随后才判断问题请求与超时。
         drain_approval_requests(&mut app, approval_channel.as_ref(), now);
         drain_question_requests(&mut app, question_channel.as_ref(), now);
         tick_question_timeout(&mut app, now);
+        app.poll_activity();
+        app.poll_clipboard();
+        app.poll_git_status();
         if app.should_quit {
             break;
         }
@@ -940,6 +1059,10 @@ pub fn run_tui_with_preferences<B: ConversationBackend>(
         drop(worker);
     } else {
         join_backend(worker)?;
+    }
+    drop(app.git_request_sender.take());
+    if let Some(handle) = git_worker_handle {
+        let _ = handle.join();
     }
     terminal_session.restore()?;
     Ok(())
@@ -1082,6 +1205,7 @@ fn drain_one_response(
         // 回合结果已到而问题仍待答，说明应答通道已不可用：立即取消结算，不悬挂面板。
         settle_question(app, UserQuestionOutcome::Cancelled);
         app.refresh_branch();
+        app.request_git_status(true);
     }
     if let Some(notice) = response.notice {
         let content = match notice {
@@ -1633,14 +1757,15 @@ fn layout_areas(area: Rect, app: &AppState) -> [Rect; 5] {
         .then_some(app.pending_question.as_ref())
         .flatten();
     let decision_visible = approval_request.is_some() || question.is_some();
-    let footer_height = footer_height(area);
+    let show_activity = activity_line_visible(app);
+    let footer_height = footer_height(area, show_activity);
     let input_height = composer_height(area, app);
     // 去掉常驻顶栏：品牌只出现在空态，目录/分支/模型收进底栏。
     let header_height = 0;
     let decision_height = if approval_request.is_some() {
-        approval_panel_height(area, input_height, approval_request)
+        approval_panel_height(area, input_height, approval_request, show_activity)
     } else if let Some(form) = question {
-        question_panel_height(area, input_height, form, app.locale)
+        question_panel_height(area, input_height, form, app.locale, show_activity)
     } else {
         0
     };
@@ -1664,9 +1789,17 @@ fn question_notice(locale: Locale) -> &'static str {
     )
 }
 
-fn footer_height(area: Rect) -> u16 {
+fn activity_line_visible(app: &AppState) -> bool {
+    app.busy && app.activity.current.is_some()
+}
+
+fn footer_height(area: Rect, show_activity: bool) -> u16 {
     if area.height >= 10 && area.width >= 40 {
-        2
+        if show_activity && area.height >= 12 {
+            3
+        } else {
+            2
+        }
     } else if area.height >= 6 && area.width >= 18 {
         1
     } else {
@@ -1699,10 +1832,11 @@ fn question_panel_height(
     input_height: u16,
     form: &QuestionForm,
     locale: Locale,
+    show_activity: bool,
 ) -> u16 {
     let available = area
         .height
-        .saturating_sub(input_height.saturating_add(footer_height(area)));
+        .saturating_sub(input_height.saturating_add(footer_height(area, show_activity)));
     let content_rows = question_content_rows(content_width(area.width), form, locale);
     let required = u16::try_from(content_rows.saturating_add(2)).unwrap_or(u16::MAX); // 标题 + 控制行
     required.min(available)
@@ -1764,7 +1898,7 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
             Span::styled(
                 "▌ ",
                 Style::default()
-                    .fg(BRAND_ACCENT)
+                    .fg(paint(BRAND_ACCENT))
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -1773,7 +1907,7 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
                     Locale::En => format!("Question {}/{}", form.current + 1, total),
                 },
                 Style::default()
-                    .fg(BRAND_ACCENT)
+                    .fg(paint(BRAND_ACCENT))
                     .add_modifier(Modifier::BOLD),
             ),
         ])),
@@ -1789,7 +1923,7 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
     let content = geometry.content;
     let content_bottom = content.y.saturating_add(content.height);
     let focused_style = Style::default()
-        .fg(BRAND_ACCENT)
+        .fg(paint(BRAND_ACCENT))
         .add_modifier(Modifier::BOLD);
     let normal_style = Style::default();
 
@@ -1867,7 +2001,12 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
     if meta_start < content_bottom {
         let policy: Vec<Line<'_>> = wrap_to_width(&policy_text, usize::from(content.width.max(1)))
             .into_iter()
-            .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::DarkGray))))
+            .map(|row| {
+                Line::from(Span::styled(
+                    row,
+                    Style::default().fg(paint(Color::DarkGray)),
+                ))
+            })
             .collect();
         frame.render_widget(
             Paragraph::new(policy),
@@ -1886,7 +2025,12 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
         let notice: Vec<Line<'_>> =
             wrap_to_width(question_notice(locale), usize::from(content.width.max(1)))
                 .into_iter()
-                .map(|row| Line::from(Span::styled(row, Style::default().fg(Color::DarkGray))))
+                .map(|row| {
+                    Line::from(Span::styled(
+                        row,
+                        Style::default().fg(paint(Color::DarkGray)),
+                    ))
+                })
                 .collect();
         frame.render_widget(
             Paragraph::new(notice),
@@ -1906,12 +2050,12 @@ fn render_question_panel(frame: &mut Frame<'_>, area: Rect, form: &QuestionForm,
         let confirm_style = if form.focus == QuestionFocus::Confirm {
             focused_style
         } else {
-            Style::default().fg(BRAND_ACCENT)
+            Style::default().fg(paint(BRAND_ACCENT))
         };
         let cancel_style = if form.focus == QuestionFocus::Cancel {
             focused_style
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(paint(Color::Gray))
         };
         let confirm_text = format!(
             "{}{confirm_label}",
@@ -1946,13 +2090,18 @@ fn request_row_count(request: &str, width: u16) -> usize {
     wrapped_rows(request, width)
 }
 
-fn approval_panel_height(area: Rect, input_height: u16, request: Option<&str>) -> u16 {
+fn approval_panel_height(
+    area: Rect,
+    input_height: u16,
+    request: Option<&str>,
+    show_activity: bool,
+) -> u16 {
     let Some(request) = request else {
         return 0;
     };
     let available = area
         .height
-        .saturating_sub(input_height.saturating_add(footer_height(area)));
+        .saturating_sub(input_height.saturating_add(footer_height(area, show_activity)));
     let request_rows = request_row_count(request, content_width(area.width));
     let required_height = u16::try_from(request_rows.saturating_add(2)).unwrap_or(u16::MAX);
     required_height.min(available)
@@ -2026,13 +2175,13 @@ fn render_approval_panel_in(
             Span::styled(
                 "▌ ",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(paint(Color::Yellow))
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 locale.text("批准请求", "Approval required"),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(paint(Color::Yellow))
                     .add_modifier(Modifier::BOLD),
             ),
         ])),
@@ -2063,10 +2212,10 @@ fn render_approval_panel_in(
     }
     if let Some(action_area) = action_area {
         let focused_style = Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
+            .fg(paint(Color::Black))
+            .bg(paint(Color::Yellow))
             .add_modifier(Modifier::BOLD);
-        let normal_style = Style::default().fg(Color::Yellow);
+        let normal_style = Style::default().fg(paint(Color::Yellow));
         let deny_label = locale.text("拒绝", "Deny");
         let approve_label = locale.text("批准", "Approve");
         let deny = format!(
@@ -2209,7 +2358,7 @@ fn composer_height(area: Rect, app: &AppState) -> u16 {
     // 至少给对话区留一行，避免多行输入把转录内容完全挤掉。
     let max_height = area
         .height
-        .saturating_sub(footer_height(area).saturating_add(1))
+        .saturating_sub(footer_height(area, activity_line_visible(app)).saturating_add(1))
         .max(1);
     desired.min(max_height)
 }
@@ -2247,7 +2396,9 @@ const USER_MESSAGE_FG: Color = Color::Rgb(228, 236, 246);
 const MAX_SLASH_MENU_ROWS: usize = 3;
 
 fn user_message_style() -> Style {
-    Style::default().fg(USER_MESSAGE_FG).bg(USER_MESSAGE_BG)
+    Style::default()
+        .fg(paint(USER_MESSAGE_FG))
+        .bg(paint(USER_MESSAGE_BG))
 }
 
 fn section_line_in(label: &'static str, value: String, width: usize) -> Vec<Line<'static>> {
@@ -2259,13 +2410,13 @@ fn section_line_in(label: &'static str, value: String, width: usize) -> Vec<Line
     for (index, row) in rows.into_iter().enumerate() {
         if index == 0 {
             lines.push(Line::from(vec![
-                Span::styled(prefix.clone(), Style::default().fg(Color::DarkGray)),
-                Span::styled(row, Style::default().fg(Color::Gray)),
+                Span::styled(prefix.clone(), Style::default().fg(paint(Color::DarkGray))),
+                Span::styled(row, Style::default().fg(paint(Color::Gray))),
             ]));
         } else {
             lines.push(Line::from(Span::styled(
                 format!("{}{row}", " ".repeat(prefix_width)),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(paint(Color::Gray)),
             )));
         }
     }
@@ -2378,7 +2529,7 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                     transcript.extend(wrap_to_width(&summary, inner).into_iter().map(|line| {
                         Line::from(Span::styled(
                             format!("   {line}"),
-                            Style::default().fg(Color::DarkGray),
+                            Style::default().fg(paint(Color::DarkGray)),
                         ))
                     }));
                 }
@@ -2390,6 +2541,18 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
             }
         }
     }
+    if let Some(summary) = app.turn_summary.as_deref()
+        && !app.messages.is_empty()
+    {
+        transcript.push(Line::from(""));
+        let inner = width.saturating_sub(4).max(1);
+        for row in wrap_to_width(summary, inner) {
+            transcript.push(Line::from(Span::styled(
+                format!("  · {row}"),
+                Style::default().fg(paint(Color::DarkGray)),
+            )));
+        }
+    }
     if app.messages.is_empty() {
         if area.height >= 6 {
             let mut hero = vec![
@@ -2397,44 +2560,30 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, app: &AppState) {
                     Span::styled(
                         "  ◆ ",
                         Style::default()
-                            .fg(BRAND_ACCENT)
+                            .fg(paint(BRAND_ACCENT))
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         "dilu",
                         Style::default()
-                            .fg(Color::White)
+                            .fg(paint(Color::White))
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(Span::styled(
                     app.locale
                         .text("    终端 AI 编程助手", "    Terminal AI coding assistant"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(paint(Color::DarkGray)),
                 )),
-                Line::from(""),
             ];
             let resources = resource_summary_lines(app, width);
             if !resources.is_empty() {
-                hero.extend(resources);
                 hero.push(Line::from(""));
+                hero.extend(resources);
             }
-            hero.push(Line::from(Span::styled(
-                app.locale.text(
-                    "  在下方输入一条消息开始。",
-                    "  Type a message below to get started.",
-                ),
-                Style::default().fg(Color::Gray),
-            )));
             transcript = hero;
         } else {
-            transcript = vec![Line::from(Span::styled(
-                app.locale.text(
-                    "在下方输入消息开始。",
-                    "Type a message below to get started.",
-                ),
-                Style::default().fg(Color::DarkGray),
-            ))];
+            transcript = Vec::new();
         }
     }
     let content_height = usize::from(area.height);
@@ -2510,15 +2659,18 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
         return;
     }
     let accent = if app.busy || app.pending_approval.is_some() {
-        Color::Yellow
+        paint(Color::Yellow)
     } else {
-        BRAND_ACCENT
+        paint(BRAND_ACCENT)
     };
     let field_offset = u16::from(reserve_rule_row);
     if reserve_rule_row && has_assistant_response(app) {
         let rule = "─".repeat(usize::from(area.width));
         frame.render_widget(
-            Paragraph::new(Span::styled(rule, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Span::styled(
+                rule,
+                Style::default().fg(paint(Color::DarkGray)),
+            )),
             Rect {
                 x: area.x,
                 y: area.y,
@@ -2559,10 +2711,10 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
             );
             let style = if selected {
                 Style::default()
-                    .fg(BRAND_ACCENT)
+                    .fg(paint(BRAND_ACCENT))
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(paint(Color::DarkGray))
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(text, style)),
@@ -2582,7 +2734,10 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
         let summary = attachment_summary(&app.attachments, app.locale);
         let summary = truncate_to_width(&summary, usize::from(area.width));
         frame.render_widget(
-            Paragraph::new(Span::styled(summary, Style::default().fg(Color::DarkGray))),
+            Paragraph::new(Span::styled(
+                summary,
+                Style::default().fg(paint(Color::DarkGray)),
+            )),
             Rect {
                 x: area.x,
                 y: field_y,
@@ -2617,7 +2772,7 @@ fn render_input(frame: &mut Frame<'_>, area: Rect, app: &AppState, reserve_rule_
     let visible = usize::from(field_height);
     let start = lines.len().saturating_sub(visible);
     let input_style = if app.input.is_empty() {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(paint(Color::DarkGray))
     } else {
         Style::default()
     };
@@ -2667,6 +2822,16 @@ fn compact_count(value: u64) -> String {
     }
 }
 
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let total = elapsed.as_secs();
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
 fn format_context_percent(ratio: f64) -> String {
     let percent = ratio.max(0.0) * 100.0;
     if percent >= 10.0 {
@@ -2680,11 +2845,11 @@ fn context_bar(ratio: f64) -> (String, Color) {
     let clamped = ratio.clamp(0.0, 1.0);
     let filled = ((clamped * 5.0).round() as usize).min(5);
     let color = if ratio >= 0.9 {
-        Color::Red
+        paint(Color::Red)
     } else if ratio >= 0.7 {
-        Color::Yellow
+        paint(Color::Yellow)
     } else {
-        Color::Green
+        paint(Color::Green)
     };
     (
         format!("{}{}", "█".repeat(filled), "░".repeat(5 - filled)),
@@ -2706,7 +2871,7 @@ fn context_metric_spans(
     let label = locale.text("上下文", "Ctx");
     let mut spans = vec![Span::styled(
         format!("{label} "),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(paint(Color::DarkGray)),
     )];
     if let Some(ratio) = status.latest_input_window_ratio {
         let (bar, color) = context_bar(ratio);
@@ -2726,13 +2891,13 @@ fn context_metric_spans(
                     compact_count(used),
                     compact_count(u64::from(window))
                 ),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(paint(Color::Gray)),
             ));
         }
     } else if let Some(window) = status.latest_context_window {
         spans.push(Span::styled(
             compact_count(u64::from(window)),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(paint(Color::Gray)),
         ));
     }
     spans
@@ -2746,8 +2911,11 @@ fn status_metric_spans_in(
 ) -> Vec<Span<'static>> {
     let metric = |label: &'static str, value: String| -> Vec<Span<'static>> {
         vec![
-            Span::styled(format!("{label} "), Style::default().fg(Color::DarkGray)),
-            Span::styled(value, Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!("{label} "),
+                Style::default().fg(paint(Color::DarkGray)),
+            ),
+            Span::styled(value, Style::default().fg(paint(Color::Gray))),
         ]
     };
     let mut pieces: Vec<Vec<Span<'static>>> = Vec::new();
@@ -2790,7 +2958,10 @@ fn status_metric_spans_in(
     let mut spans = Vec::new();
     for (index, piece) in pieces.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(paint(Color::DarkGray)),
+            ));
         }
         spans.extend(piece);
     }
@@ -2807,13 +2978,13 @@ fn status_model_spans_in(app: &AppState) -> Vec<Span<'static>> {
         Span::styled(
             "◆ ",
             Style::default()
-                .fg(BRAND_ACCENT)
+                .fg(paint(BRAND_ACCENT))
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             model,
             Style::default()
-                .fg(Color::White)
+                .fg(paint(Color::White))
                 .add_modifier(Modifier::BOLD),
         ),
     ]
@@ -2821,13 +2992,13 @@ fn status_model_spans_in(app: &AppState) -> Vec<Span<'static>> {
 
 fn status_left_spans_in(app: &AppState) -> Vec<Span<'static>> {
     let (dot, dot_color) = if app.exit_requested {
-        ("○", Color::DarkGray)
+        ("○", paint(Color::DarkGray))
     } else if !app.backend_available {
-        ("●", Color::Red)
+        ("●", paint(Color::Red))
     } else if app.pending_approval.is_some() || app.busy {
-        ("●", Color::Yellow)
+        ("●", paint(Color::Yellow))
     } else {
-        ("●", Color::Green)
+        ("●", paint(Color::Green))
     };
     let workspace = app
         .session_info
@@ -2839,17 +3010,56 @@ fn status_left_spans_in(app: &AppState) -> Vec<Span<'static>> {
         Span::styled(
             app.status.clone(),
             Style::default()
-                .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                .fg(if app.busy {
+                    paint(Color::Yellow)
+                } else {
+                    paint(Color::Gray)
+                })
                 .add_modifier(Modifier::BOLD),
         ),
     ];
+    if app.busy
+        && let Some(started) = app.turn_started_at
+    {
+        spans.push(Span::styled(
+            format!(" {}", format_elapsed(started.elapsed())),
+            Style::default().fg(paint(Color::DarkGray)),
+        ));
+    }
     if let Some(workspace) = workspace {
-        spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(workspace, Style::default().fg(Color::Gray)));
+        spans.push(Span::styled(
+            "  ·  ",
+            Style::default().fg(paint(Color::DarkGray)),
+        ));
+        spans.push(Span::styled(
+            workspace,
+            Style::default().fg(paint(Color::Gray)),
+        ));
     }
     if let Some(branch) = app.branch.clone() {
-        spans.push(Span::styled("  ·  ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(branch, Style::default().fg(Color::Green)));
+        spans.push(Span::styled(
+            "  ·  ",
+            Style::default().fg(paint(Color::DarkGray)),
+        ));
+        spans.push(Span::styled(
+            branch,
+            Style::default().fg(paint(Color::Green)),
+        ));
+        if app.git_state.dirty {
+            spans.push(Span::styled("*", Style::default().fg(paint(Color::Yellow))));
+        }
+        if app.git_state.ahead > 0 {
+            spans.push(Span::styled(
+                format!(" ↑{}", app.git_state.ahead),
+                Style::default().fg(paint(Color::Cyan)),
+            ));
+        }
+        if app.git_state.behind > 0 {
+            spans.push(Span::styled(
+                format!(" ↓{}", app.git_state.behind),
+                Style::default().fg(paint(Color::Cyan)),
+            ));
+        }
     }
     spans
 }
@@ -2905,6 +3115,29 @@ fn footer_hints_visible(app: &AppState) -> bool {
     app.exit_requested || app.pending_approval.is_some() || app.usage_panel_open || app.busy
 }
 
+fn activity_spans_in(app: &AppState) -> Vec<Span<'static>> {
+    let Some(current) = app.activity.current.as_ref() else {
+        return Vec::new();
+    };
+    vec![
+        Span::styled("  ▸ ", Style::default().fg(paint(Color::Yellow))),
+        Span::styled(
+            app.locale.text("工具 ", "Tool "),
+            Style::default().fg(paint(Color::DarkGray)),
+        ),
+        Span::styled(
+            current.name.clone(),
+            Style::default()
+                .fg(paint(Color::White))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}", format_elapsed(current.started_at.elapsed())),
+            Style::default().fg(paint(Color::DarkGray)),
+        ),
+    ]
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Option<&UsageStatus>) {
     if area.height == 0 {
         return;
@@ -2932,6 +3165,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
         };
         let hints_visible = footer_hints_visible(app);
         let mut lines = vec![Line::from(first)];
+        if area.height >= 3 && activity_line_visible(app) {
+            lines.push(Line::from(activity_spans_in(app)));
+        }
         if !metrics.is_empty() || hints_visible {
             let mut second = vec![Span::raw("  ")];
             second.extend(metrics);
@@ -2939,7 +3175,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
                 second.push(Span::raw("   "));
                 second.push(Span::styled(
                     footer_hints_in(app),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(paint(Color::DarkGray)),
                 ));
             }
             lines.push(Line::from(second));
@@ -2947,13 +3183,13 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
         lines
     } else {
         let (dot, dot_color) = if app.exit_requested {
-            ("○", Color::DarkGray)
+            ("○", paint(Color::DarkGray))
         } else if !app.backend_available {
-            ("●", Color::Red)
+            ("●", paint(Color::Red))
         } else if app.pending_approval.is_some() || app.busy {
-            ("●", Color::Yellow)
+            ("●", paint(Color::Yellow))
         } else {
-            ("●", Color::Green)
+            ("●", paint(Color::Green))
         };
         let mut spans = vec![
             Span::raw(" "),
@@ -2962,7 +3198,11 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
             Span::styled(
                 app.status.clone(),
                 Style::default()
-                    .fg(if app.busy { Color::Yellow } else { Color::Gray })
+                    .fg(if app.busy {
+                        paint(Color::Yellow)
+                    } else {
+                        paint(Color::Gray)
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
@@ -2983,7 +3223,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &AppState, status: Opti
                 taken.push(ch);
                 width += w;
             }
-            spans.push(Span::styled(taken, Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                taken,
+                Style::default().fg(paint(Color::DarkGray)),
+            ));
         }
         vec![Line::from(spans)]
     };
@@ -3372,16 +3615,19 @@ fn render_usage_panel_in(
                 Span::styled(
                     "▌ ",
                     Style::default()
-                        .fg(BRAND_ACCENT)
+                        .fg(paint(BRAND_ACCENT))
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     locale.text("用量", "Usage"),
                     Style::default()
-                        .fg(BRAND_ACCENT)
+                        .fg(paint(BRAND_ACCENT))
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("  ·  {hint}"), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("  ·  {hint}"),
+                    Style::default().fg(paint(Color::DarkGray)),
+                ),
             ])),
             Rect {
                 x: area.x,
@@ -3443,22 +3689,22 @@ impl MessageRole {
         }
     }
 
-    const fn color(self) -> Color {
+    fn color(self) -> Color {
         match self {
-            Self::User => BRAND_ACCENT,
-            Self::Queued => Color::Yellow,
-            Self::BtwQuestion => Color::Yellow,
-            Self::Assistant => BRAND_ACCENT,
-            Self::System => Color::DarkGray,
-            Self::Approval => Color::Yellow,
-            Self::Error => Color::Red,
+            Self::User => paint(BRAND_ACCENT),
+            Self::Queued => paint(Color::Yellow),
+            Self::BtwQuestion => paint(Color::Yellow),
+            Self::Assistant => paint(BRAND_ACCENT),
+            Self::System => paint(Color::DarkGray),
+            Self::Approval => paint(Color::Yellow),
+            Self::Error => paint(Color::Red),
         }
     }
 
     fn content_style(self) -> Style {
         match self {
-            Self::Approval => Style::default().fg(Color::Yellow),
-            Self::Error => Style::default().fg(Color::Red),
+            Self::Approval => Style::default().fg(paint(Color::Yellow)),
+            Self::Error => Style::default().fg(paint(Color::Red)),
             Self::User | Self::Queued | Self::BtwQuestion | Self::Assistant | Self::System => {
                 Style::default()
             }
@@ -3514,9 +3760,18 @@ struct AppState {
     /// 待答问题表单（ask-user-question）：审批到达时原地冻结隐藏，结算后恢复。
     pending_question: Option<QuestionForm>,
     usage_store: Option<Arc<UsageStore>>,
-    status_mode: TuiStatusMode,
     usage_panel_open: bool,
     usage_scroll: u16,
+    activity_store: Option<Arc<ToolActivityStore>>,
+    activity: ToolActivityStatus,
+    last_activity_completed: u64,
+    git_state: GitStatus,
+    git_request_sender: Option<Sender<PathBuf>>,
+    git_status_receiver: Option<Receiver<GitStatus>>,
+    last_git_request: Option<Instant>,
+    turn_started_at: Option<Instant>,
+    turn_summary: Option<String>,
+    status_mode: TuiStatusMode,
     session_info: Option<SessionInfo>,
     branch: Option<String>,
     /// 待写入终端剪贴板的文本（OSC 52）；由事件循环统一写出，不保存到磁盘。
@@ -3550,9 +3805,18 @@ impl Default for AppState {
             approval_focus: ApprovalFocus::Deny,
             pending_question: None,
             usage_store: None,
-            status_mode: TuiStatusMode::default(),
             usage_panel_open: false,
             usage_scroll: 0,
+            activity_store: None,
+            activity: ToolActivityStatus::default(),
+            last_activity_completed: 0,
+            git_state: GitStatus::default(),
+            git_request_sender: None,
+            git_status_receiver: None,
+            last_git_request: None,
+            turn_started_at: None,
+            turn_summary: None,
+            status_mode: TuiStatusMode::default(),
             session_info: None,
             branch: None,
             pending_clipboard: None,
@@ -4574,6 +4838,85 @@ impl AppState {
             .and_then(|info| read_git_branch(&info.workspace, locale));
     }
 
+    fn request_git_status(&mut self, force: bool) {
+        if !force
+            && self
+                .last_git_request
+                .is_some_and(|requested| requested.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
+        let (Some(sender), Some(workspace)) = (
+            self.git_request_sender.as_ref(),
+            self.session_info
+                .as_ref()
+                .map(|info| info.workspace.clone()),
+        ) else {
+            return;
+        };
+        if sender.send(workspace).is_ok() {
+            self.last_git_request = Some(Instant::now());
+        }
+    }
+
+    fn poll_git_status(&mut self) {
+        let Some(receiver) = self.git_status_receiver.as_ref() else {
+            return;
+        };
+        while let Ok(status) = receiver.try_recv() {
+            if let Some(branch) = status.branch.clone() {
+                self.branch = Some(branch);
+            }
+            self.git_state = status;
+        }
+    }
+
+    fn poll_activity(&mut self) {
+        let Some(store) = self.activity_store.as_ref() else {
+            return;
+        };
+        let status = store.status();
+        let completed_changed = status.completed_count != self.last_activity_completed;
+        self.last_activity_completed = status.completed_count;
+        self.activity = status;
+        if completed_changed {
+            self.request_git_status(false);
+        }
+    }
+
+    fn turn_summary_text(&self, elapsed: Duration) -> String {
+        let locale = self.locale;
+        let mut parts = vec![format!(
+            "{} {}",
+            locale.text("耗时", "elapsed"),
+            format_elapsed(elapsed)
+        )];
+        if let Some(status) = self.usage_store.as_ref().map(|store| store.status()) {
+            if let Some(output) = status.latest_output_tokens {
+                parts.push(format!(
+                    "{} {}",
+                    locale.text("输出", "out"),
+                    compact_count(output)
+                ));
+            }
+            if let Some(speed) = status.latest_output_tokens_per_second {
+                parts.push(format!(
+                    "{} {speed:.1} tok/s",
+                    locale.text("请求均速", "avg")
+                ));
+            }
+            if let Some(cost) = status.latest_usd_cost_microusd {
+                parts.push(format!(
+                    "{} ${}.{:06} USD",
+                    locale.text("费用", "cost"),
+                    cost / 1_000_000,
+                    cost % 1_000_000
+                ));
+            }
+        }
+        format!("{} · {}", locale.text("完成", "Done"), parts.join(" · "))
+    }
+
     fn copy_last_assistant(&mut self) {
         let last = self
             .messages
@@ -4802,6 +5145,9 @@ impl AppState {
         });
         self.busy = true;
         self.ctrl_c_armed = false;
+        self.turn_started_at = Some(Instant::now());
+        self.turn_summary = None;
+        self.request_git_status(false);
         self.status = self.locale.text("处理中...", "Working...").to_string();
         Some(input)
     }
@@ -4819,6 +5165,7 @@ impl AppState {
 
         self.busy = false;
         self.ctrl_c_armed = false;
+        let elapsed = self.turn_started_at.take().map(|started| started.elapsed());
         match result {
             Ok(response) => {
                 self.messages.push(UiMessage {
@@ -4826,9 +5173,11 @@ impl AppState {
                     content: response,
                     attachments: Vec::new(),
                 });
+                self.turn_summary = elapsed.map(|elapsed| self.turn_summary_text(elapsed));
                 self.status = self.locale.text("就绪", "Ready").to_string();
             }
             Err(error) => {
+                self.turn_summary = None;
                 if session_error {
                     self.backend_available = false;
                     self.queued.clear();
@@ -4879,6 +5228,7 @@ impl AppState {
                     self.queued.pop_front();
                     self.remove_from_injection_queue(seq);
                     self.busy = true;
+                    self.turn_started_at = Some(Instant::now());
                     self.status = self.locale.text("处理中...", "Working...").to_string();
                     return Some(front);
                 }
@@ -4888,6 +5238,7 @@ impl AppState {
         }
         if let Some((_, next)) = self.queued.pop_front() {
             self.busy = true;
+            self.turn_started_at = Some(Instant::now());
             self.status = self.locale.text("处理中...", "Working...").to_string();
             return Some(next);
         }
@@ -4919,6 +5270,7 @@ struct TerminalSession {
     cursor_hidden: bool,
     mouse_capture_enabled: bool,
     bracketed_paste_enabled: bool,
+    keyboard_enhancement_enabled: bool,
 }
 
 impl TerminalSession {
@@ -4929,6 +5281,7 @@ impl TerminalSession {
             cursor_hidden: false,
             mouse_capture_enabled: false,
             bracketed_paste_enabled: false,
+            keyboard_enhancement_enabled: false,
         };
         enable_raw_mode()?;
         session.raw_mode_enabled = true;
@@ -4940,6 +5293,16 @@ impl TerminalSession {
         // 开启括号粘贴：多行粘贴作为一次事件送达，不触发 Enter 直接发送。
         if stdout.execute(EnableBracketedPaste).is_ok() {
             session.bracketed_paste_enabled = true;
+        }
+        // 让支持 Kitty 键盘协议的终端把 Shift+Enter 与普通 Enter 区分开；
+        // 不支持的终端会忽略该序列，此时退化为普通 Enter，不能阻断启动。
+        if stdout
+            .execute(PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            ))
+            .is_ok()
+        {
+            session.keyboard_enhancement_enabled = true;
         }
         Ok(session)
     }
@@ -4971,6 +5334,13 @@ impl TerminalSession {
         if self.bracketed_paste_enabled {
             match stdout.execute(DisableBracketedPaste) {
                 Ok(_) => self.bracketed_paste_enabled = false,
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        if self.keyboard_enhancement_enabled {
+            match stdout.execute(PopKeyboardEnhancementFlags) {
+                Ok(_) => self.keyboard_enhancement_enabled = false,
                 Err(error) if first_error.is_none() => first_error = Some(error),
                 Err(_) => {}
             }
@@ -5022,6 +5392,7 @@ mod tests {
     use ratatui::style::Color;
 
     use super::TUI_SESSION_ERROR_TEXT as SESSION_ERROR_TEXT;
+    use super::paint;
     use super::{
         AppState, BackendError, ContextWindowScope, CostKind, CostSummary, MessageRole, UsageStore,
         UsageSummary,
@@ -5378,6 +5749,33 @@ mod tests {
     }
 
     #[test]
+    fn empty_session_hides_composer_rule_and_metrics_until_first_reply() {
+        let mut app = AppState::default();
+        let empty = render_tui_text(&app, 80, 24);
+        assert!(!empty.contains('─'), "{empty}");
+        assert!(!empty.contains('—'), "{empty}");
+        assert!(!empty.contains("输入 "), "{empty}");
+
+        app.messages.push(super::UiMessage {
+            role: MessageRole::User,
+            content: "hello".to_string(),
+            attachments: Vec::new(),
+        });
+        let waiting = render_tui_text(&app, 80, 24);
+        assert!(!waiting.contains('─'), "{waiting}");
+        assert!(!waiting.contains("输入 "), "{waiting}");
+
+        app.messages.push(super::UiMessage {
+            role: MessageRole::Assistant,
+            content: "hi".to_string(),
+            attachments: Vec::new(),
+        });
+        let replied = render_tui_text(&app, 80, 24);
+        assert!(replied.contains('─'), "{replied}");
+        assert!(!replied.contains('—'), "{replied}");
+    }
+
+    #[test]
     fn renders_input_transcript_and_status() {
         let mut app = app_with_input("next step");
         app.submit();
@@ -5397,17 +5795,19 @@ mod tests {
         let app = AppState::default();
         let text = render_tui_text(&app, 80, 24);
 
-        for expected in [
-            "◆ dilu",
-            "终端 AI 编程助手",
-            "在下方输入一条消息开始。",
-            "❯",
-            "◆ 未提供",
-            "就绪",
-        ] {
+        for expected in ["◆ dilu", "终端 AI 编程助手", "❯", "▏", "◆ 未提供", "就绪"]
+        {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
-        for absent in ["╭", "╰", "对话", "❯ 输入"] {
+        for absent in [
+            "╭",
+            "╰",
+            "对话",
+            "❯ 输入",
+            "在下方输入一条消息开始。",
+            "在下方输入消息开始。",
+            "输入消息...",
+        ] {
             assert!(!text.contains(absent), "unexpected {absent:?} in {text:?}");
         }
     }
@@ -5503,7 +5903,7 @@ mod tests {
         assert!(
             assistant_row
                 .iter()
-                .all(|cell| cell.bg == ratatui::style::Color::Reset)
+                .all(|cell| cell.bg == paint(Color::Reset))
         );
     }
 
@@ -5961,11 +6361,11 @@ mod tests {
         }
         assert_eq!(
             MessageRole::Approval.content_style(),
-            ratatui::style::Style::default().fg(ratatui::style::Color::Yellow)
+            ratatui::style::Style::default().fg(paint(Color::Yellow))
         );
         assert_eq!(
             MessageRole::Error.content_style(),
-            ratatui::style::Style::default().fg(ratatui::style::Color::Red)
+            ratatui::style::Style::default().fg(paint(Color::Red))
         );
     }
 
@@ -7298,7 +7698,7 @@ mod tests {
 
     #[test]
     fn cost_rule_flow_reaches_event_jsonl_trace_and_tui() {
-        use dilu_core::ProviderId;
+        use dilu_core::VendorId;
         use dilu_core::usage::{BillingConditions, CacheMode, ServiceTier, UsageRecord};
 
         let token_usage = dilu_core::TokenUsage {
@@ -7319,7 +7719,7 @@ mod tests {
             ..BillingConditions::default()
         };
         let cost = dilu_providers::pricing::estimate_cost(
-            ProviderId::Anthropic,
+            &VendorId::from_static("anthropic"),
             "claude-sonnet-4-5-20250929",
             Some(&record),
             &conditions,
@@ -8325,6 +8725,196 @@ mod tests {
             receiver.try_recv(),
             Ok(super::BackendCommand::AskBtw(question)) if question == "what is happening?"
         ));
+
+        let mut app = AppState::default();
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            &commands,
+        );
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.input, "/");
+        assert!(!app.slash_menu_open);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn slash_actions_dispatch_existing_usage_btw_and_session_operations() {
+        let (commands, receiver) = mpsc::channel();
+        let mut app = AppState {
+            ..AppState::default()
+        };
+        arm_slash_input(&mut app, "/usage");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(app.usage_panel_open);
+        assert!(receiver.try_recv().is_err());
+
+        app.usage_panel_open = false;
+        app.busy = true;
+        arm_slash_input(&mut app, "/btw check this");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::AskBtw(question)) if question == "check this"
+        ));
+
+        arm_slash_input(&mut app, "/btw back");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(receiver.try_recv(), Ok(super::BackendCommand::BringBackBtw));
+
+        app.busy = false;
+        app.session_actions = Some(super::SessionActions);
+        for (input, expected) in [
+            ("/fork", super::BackendCommand::ForkLastUser),
+            ("/export", super::BackendCommand::ExportTranscript),
+            ("/rewind", super::BackendCommand::Rewind),
+        ] {
+            arm_slash_input(&mut app, input);
+            super::handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &commands,
+            );
+            assert_eq!(receiver.try_recv(), Ok(expected));
+        }
+
+        arm_slash_input(&mut app, "/unsupported");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::Prompt(prompt)) if prompt.text == "/unsupported"
+        ));
+    }
+
+    #[test]
+    fn slash_commands_preserve_pending_attachments_and_reject_btw_images() {
+        let (commands, receiver) = mpsc::channel();
+        let mut app = image_app(true);
+        app.locale = super::Locale::En;
+        app.attachments.push(tiny_png_attachment());
+        arm_slash_input(&mut app, "/mcp");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert!(app.input.is_empty());
+        assert_eq!(app.attachments.len(), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::Management(
+                super::ManagementAction::McpList
+            ))
+        ));
+
+        arm_slash_input(&mut app, "/btw describe this");
+        super::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &commands,
+        );
+        assert_eq!(app.input, "/btw describe this");
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.status.contains("remove images first"));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn skill_slash_starts_a_turn_and_preserves_unsupported_image_draft() {
+        let (commands, receiver) = mpsc::channel();
+        let mut app = image_app(true);
+        app.session_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .skills
+            .push("team:review".to_owned());
+        app.input = "/skill team:review summarize".to_owned();
+        app.attachments.push(tiny_png_attachment());
+
+        super::run_slash_command(
+            &mut app,
+            &commands,
+            super::SlashCommand::SkillInvoke {
+                name: "team:review".to_owned(),
+                request: "summarize".to_owned(),
+            },
+        );
+
+        assert!(app.busy);
+        assert!(app.input.is_empty());
+        assert!(app.attachments.is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(super::BackendCommand::PromptWithSkill { name, input })
+                if name == "team:review" && input.text == "summarize" && input.attachments.len() == 1
+        ));
+        app.finish(Ok("done".to_owned()), false, None);
+        assert_eq!(app.messages.last().unwrap().content, "done");
+
+        let mut unsupported = image_app(false);
+        unsupported.locale = super::Locale::En;
+        unsupported
+            .session_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .skills
+            .push("team:review".to_owned());
+        unsupported.input = "/skill team:review summarize".to_owned();
+        unsupported.attachments.push(tiny_png_attachment());
+        super::run_slash_command(
+            &mut unsupported,
+            &commands,
+            super::SlashCommand::SkillInvoke {
+                name: "team:review".to_owned(),
+                request: "summarize".to_owned(),
+            },
+        );
+        assert!(!unsupported.busy);
+        assert_eq!(unsupported.input, "/skill team:review summarize");
+        assert_eq!(unsupported.attachments.len(), 1);
+        assert!(unsupported.status.contains("does not support image input"));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn slash_suggestions_render_localized_and_fit_narrow_composers() {
+        let app = AppState {
+            input: "/".to_string(),
+            slash_menu_open: true,
+            ..AppState::default()
+        };
+        let output = render_tui_text(&app, 100, 20);
+        assert!(output.contains("/usage"));
+        assert!(output.contains("查看请求用量明细"));
+        let narrow = render_tui_text(&app, 20, 8);
+        assert!(narrow.contains("/usage"));
+
+        let mut english = app;
+        english.locale = super::Locale::En;
+        let output = render_tui_text(&english, 100, 20);
+        assert!(output.contains("View request usage details"));
     }
 
     #[test]
@@ -8338,7 +8928,7 @@ mod tests {
         for expected in [
             "Ready",
             "Terminal AI coding assistant",
-            "Type a message below to get started.",
+            "▏",
             "◆ not provided",
         ] {
             assert!(
@@ -8346,7 +8936,14 @@ mod tests {
                 "missing {expected:?} in:\n{output}"
             );
         }
-        for unexpected in ["就绪", "终端 AI 编程助手", "输入消息", "Enter 发送"] {
+        for unexpected in [
+            "就绪",
+            "终端 AI 编程助手",
+            "输入消息",
+            "Enter 发送",
+            "Type a message below to get started.",
+            "Type a message...",
+        ] {
             assert!(
                 !output.contains(unexpected),
                 "unexpected {unexpected:?} in:\n{output}"
@@ -8551,6 +9148,25 @@ mod tests {
         let output = render_tui_text(&app, 30, 8);
         assert!(output.contains("TAIL"), "{output}");
     }
+    #[test]
+    fn git_status_parser_handles_dirty_ahead_behind_and_detached_head() {
+        let status = super::parse_git_status_output(
+            "## main...origin/main [ahead 2, behind 1]\n M src/lib.rs\n?? notes.txt\n",
+        )
+        .expect("parse status");
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert!(status.dirty);
+        assert_eq!((status.ahead, status.behind), (2, 1));
+
+        let clean = super::parse_git_status_output("## feature/x...origin/feature/x\n")
+            .expect("parse clean");
+        assert_eq!(clean.branch.as_deref(), Some("feature/x"));
+        assert!(!clean.dirty);
+
+        let detached =
+            super::parse_git_status_output("## HEAD (no branch)\n").expect("parse detached");
+        assert!(detached.branch.is_none());
+    }
 
     #[test]
     fn context_bar_tracks_thresholds_and_fills() {
@@ -8583,6 +9199,12 @@ mod tests {
     }
 
     #[test]
+    fn paint_with_respects_no_color() {
+        assert_eq!(super::paint_with(false, Color::Cyan), Color::Cyan);
+        assert_eq!(super::paint_with(true, Color::Cyan), Color::Reset);
+    }
+
+    #[test]
     fn minimal_status_hides_secondary_metrics_but_keeps_context() {
         let mut app = app_with_input("hi");
         let store = Arc::new(UsageStore::new());
@@ -8601,6 +9223,43 @@ mod tests {
         assert!(output.contains("上下文"), "{output}");
         assert!(!output.contains("缓存命中"), "{output}");
         assert!(!output.contains("思考"), "{output}");
+    }
+
+    #[test]
+    fn busy_footer_shows_active_tool_activity() {
+        use dilu_core::events::{EventSubscriber, LifecycleEvent};
+
+        let mut app = app_with_input("hi");
+        app.submit();
+        let store = Arc::new(dilu_core::activity::ToolActivityStore::new());
+        store.on_event(&LifecycleEvent::pre_tool_use("bash", None));
+        app.activity = store.status();
+        app.activity_store = Some(store);
+
+        let output = render_tui_text(&app, 60, 14);
+        assert!(output.contains("工具 bash"), "{output}");
+    }
+
+    #[test]
+    fn turn_summary_appears_in_transcript_and_is_not_persisted() {
+        let mut app = app_with_input("hi");
+        let store = Arc::new(UsageStore::new());
+        send_usage_event(
+            &store,
+            "p",
+            "m",
+            Some(known_usage(ContextWindowScope::InputOnly)),
+        );
+        app.usage_store = Some(store);
+        app.submit();
+        app.finish(Ok("done".to_string()), false, None);
+
+        assert_eq!(app.messages.len(), 2);
+        let summary = app.turn_summary.clone().expect("turn summary");
+        assert!(summary.contains("完成"), "{summary}");
+        assert!(summary.contains("输出"), "{summary}");
+        let output = render_tui_text(&app, 100, 20);
+        assert!(output.contains("完成"), "{output}");
     }
 
     #[test]
@@ -8771,6 +9430,11 @@ mod tests {
             Some("clipboard.png".to_string()),
             TINY_PNG.to_vec(),
         )
+    }
+
+    fn arm_slash_input(app: &mut AppState, input: &str) {
+        app.input = input.to_owned();
+        app.slash_execution_armed = true;
     }
 
     #[test]

@@ -39,16 +39,47 @@ export GEMINI_API_KEY='你的 API key'
 dilu
 ```
 
-- `vendor` 表示模型供应商（`anthropic`、`openai`、`gemini`、`deepseek`、`custom`），`protocol` 表示通信协议（`anthropic`、`openai_chat`、`openai_responses`、`gemini`、`openai_compatible`）。两者同时设置时协议必须属于该供应商支持的协议；只写 `vendor` 时使用默认协议，只写 `protocol` 时按协议使用官方端点（自定义地址需同时配置 `base_url`，仅允许本机回环地址）。
-- 不写 `model` 时，内置目录有默认模型的供应商会使用默认值，其他供应商必须显式配置。
-- 凭据通过环境变量提供：默认 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`；自定义端点可在配置里用 `vendor: "custom"`、`protocol: "openai_chat"`、`base_url` 和可选的 `credential_env` 指定地址和凭据变量名。
+- `vendor` 是模型供应商标识（小写 slug，如 `anthropic`、`openai`、`deepseek`、`azure_openai`、`aws_bedrock`，也可自定义），`protocol` 是显式通信协议（`anthropic`、`openai_chat`、`openai_responses`、`gemini`、`bedrock_converse`）。二者解耦：供应商决定端点规则、默认协议、凭据变量、云选项与模型元数据，协议决定请求序列化与认证方式。旧配置中的供应商与协议别名（如 `gemini`、`openai-compatible`、`dashscope`、`ark`、`bedrock`）仍会规范化读取。
+- 内置 22 个供应商预设：`anthropic`、`openai`、`google`、`deepseek`、`qwen`、`zhipu`、`moonshot`、`minimax`、`volcengine`、`stepfun`、`xai`、`mistral`、`groq`、`openrouter`、`together`、`fireworks`、`siliconflow`、`azure_openai`、`vertex`、`aws_bedrock`、`ollama`、`lmstudio`。只写 `vendor` 时使用其默认协议与官方端点；自定义供应商可写 `vendor` + `protocol` + `base_url`，也可只写已知 `protocol` 推导标准供应商。端点允许远程 HTTPS，或仅指向本机回环地址的 HTTP；拒绝 URL 内凭据、查询串、片段和非法字符。HTTP 请求禁用重定向、限制 16 MiB 响应与 60 秒超时，并使用系统 TLS 校验。
+- 不写 `model` 时，内置目录有默认模型的供应商会使用默认值，其他供应商必须显式配置。模型目录、价格与能力按 `(vendor, model)` 匹配；未知能力保持未知。
+- 凭据只从环境变量读取，配置里只写变量名 `credential_env`（默认按预设，如 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`、`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`）。认证模式 `auth` 支持 `bearer`、`x_api_key`、`api_key`、`x_goog_api_key`、`bedrock_sigv4`、`bedrock_bearer`、`none`；不匹配协议、缺少凭据或在发请求前校验失败会直接报错。`headers` 可用于自定义非认证路由头，但禁止覆盖认证头、控制字符与超长值；日志和错误不输出凭据或头值。
+- 云厂商选项通过 `options` 对象提供：Azure OpenAI 需 `resource`（或显式 `base_url`）、`deployment`、`api_version`；Vertex 需 `project`、`location`；Bedrock 需 `region`。选项先校验后构造端点，缺失或非法值在启动前报错；未知字段也拒绝。
+- 旧配置的固定枚举/仅回环条款已由 ADR-0032 取代；字段、预设来源与安全边界详见 `docs/adr/0032-full-provider-support.md`、`docs/安全模型.md` 与规格文档。示例（凭据留在环境变量）：
+
+```json
+{
+  "protocol": "openai_chat",
+  "vendor": "custom",
+  "base_url": "https://gateway.example.com/v1",
+  "credential_env": "GATEWAY_API_KEY",
+  "auth": "bearer",
+  "model": "your-model",
+  "headers": { "X-Team": "platform" }
+}
+```
+
+```json
+{
+  "vendor": "azure_openai",
+  "protocol": "openai_chat",
+  "credential_env": "AZURE_OPENAI_API_KEY",
+  "model": "your-deployment-model",
+  "options": {
+    "resource": "my-resource",
+    "deployment": "my-deployment",
+    "api_version": "2024-10-21"
+  }
+}
+```
+
 - 其他配置项见 `docs/adr/0031-json-config-vendor-protocol.md` 与规格文档；`review` 可配置独立的审批模型，`models` 可覆盖模型能力，`mcp_servers` 配置 MCP 服务器，`tui.language` / `tui.status_mode` 控制界面语言和状态栏密度。
 
 ## 交互键位（TUI）
 
 - 界面语言：默认跟随系统语言（中文系统显示中文，其他系统显示英文），配置 `tui.language` 为 `zh` / `en` 或命令行 `--lang zh|en` 可指定
-- 状态栏密度：配置 `tui.status_mode` 或命令行 `--status` 设为 `full`（默认）、`compact` 或 `minimal`；`minimal` 只保留当前模型和上下文占用，`compact` 隐藏思考 token 与精确上下文用量。
+- 状态栏密度：配置 `tui.status_mode` 或命令行 `--status` 设为 `full`（默认）、`compact` 或 `minimal`；`minimal` 只保留当前模型和上下文占用，`compact` 隐藏思考 token 与精确上下文用量。设置 `NO_COLOR`（非空）会关闭所有颜色，界面仍靠文字和符号区分状态
 - `Enter`：提交输入 / 软退出（空闲时；回合结束收尾后退出）
+- `Shift+Enter`：在输入框中换行，不发送消息（终端需支持区分修饰键，如 Kitty、WezTerm、Ghostty、iTerm2 等）
 - 粘贴：启用括号粘贴，多行内容粘贴到输入框后保留换行、过滤终端控制字符且不自动发送或执行斜杠命令；审批、用量面板打开时忽略粘贴，问题面板聚焦 `Other` 时可粘贴自定义回答（最多 4000 个字符）
 - `Ctrl+V`：读取系统剪贴板图片并作为待发送附件加入输入框（Windows/WSL 同时接受 `Alt+V`）；仅在主输入框可用，审批、问题面板、用量面板打开时忽略。macOS 使用系统自带 `osascript`，Linux 依次尝试 `wl-paste`、`xclip`，Windows/WSL 使用 PowerShell；读取在后台线程执行并带超时，命令缺失或没有图片时提示改用图片文件路径
 - 图片附件：支持 PNG、JPEG、WebP、GIF；单条消息最多 10 张、单张解码后最多 5 MiB、合计最多 20 MiB，按实际字节校验格式，不信任扩展名。输入框上方显示编号附件摘要，文字为空时按 `Backspace` 删除最后一张；也可以把图片路径粘贴或拖入输入框转为附件，路径不会进入模型上下文
@@ -74,14 +105,16 @@ dilu
 - 键位：`↑` / `↓` 移动选项或 `Other`，`Space` 切换多选；单选 `Enter` 选中并确认，多选 `Enter` 确认当前题；`Other` 直接输入文本（最多 4000 个 Unicode 标量，纯空白不提交）；`Tab` / `Shift+Tab` 在选项、`Confirm` / `Submit`、`Cancel` 间移动，`Enter` 触发当前控件。面板严格向前，已确认的题不能返回修改。
 - 鼠标：单击单选即确认，多选单击切换；点击 `Other` 聚焦，点击 `Confirm` / `Submit` / `Cancel` 执行对应动作。
 - 取消：`Cancel` 只取消当前问题并让回合继续；`Esc` / `Ctrl+I` / `Ctrl+C` 取消当前问题后继续硬打断回合；问题待答时不打开用量面板（`Ctrl+O` 被忽略）。
-- 等待策略：默认 `DILU_USER_QUESTION_WAIT_MODE=wait_forever` 永久等待，没有超时；设为 `recommended_after_timeout` 时，`DILU_USER_QUESTION_TIMEOUT_SECS` 控制整组问题的超时秒数（默认 300，必须为 `1..=3600` 的整数，非法值启动失败）。定时模式会在界面上标记推荐项但从不预选，到期后丢弃整份未提交答卷，只按各题显式推荐项结算并标记 `recommended_timeout`。
+- 等待策略：配置 `user_question.wait_mode` 默认 `wait_forever` 永久等待，没有超时；设为 `recommended_after_timeout` 时，`user_question.timeout_secs` 控制整组问题的超时秒数（默认 300，必须为 `1..=3600` 的整数，非法值启动失败）。定时模式会在界面上标记推荐项但从不预选，到期后丢弃整份未提交答卷，只按各题显式推荐项结算并标记 `recommended_timeout`。
 - 隐私与界限：问题和答案会写入本地会话记录、发送给当前模型，不是安全输入框；模型被要求不要索取密码、API key、token 等凭据，请不要在 `Other` 或回答里填写凭据。`dilu run`、btw、子代理和 code mode `call_tool` 不提供此工具。
 
 ## 用量显示
 
 底栏显示最近一次完成 provider 请求的可选摘要，`Ctrl+O` 面板列出当前进程的逐请求与累计用量与费用。token 数值只取 provider 回报的 usage，缺失时显示未知，不做本地 token 估算也不按零累计；总量已包含缓存读写与 reasoning 子集，子集不重复相加。
 
-上下文窗口只采用内置目录里精确匹配模型的官方上限，并标明“仅输入 / 输入输出共享 / 未说明”口径；只有“仅输入”口径显示请求输入占上限比例，且它不是当前上下文占用率。速率是整次请求平均输出速率，不是生成 TPS。
+上下文窗口只采用内置目录里精确匹配模型的官方上限，并标明“仅输入 / 输入输出共享 / 未说明”口径；只有“仅输入”口径显示请求输入占上限比例，且它不是当前上下文占用率。底栏和用量面板把该比例画成 5 格进度条并显示百分比与“已用/窗口”数值（`0%–69%` 绿色、`70%–89%` 黄色、`90%` 以上红色）；`Ctrl+O` 面板中的“最近上下文”始终取最近一次已知请求，不受之后未知请求清空累计的影响。速率是整次请求平均输出速率，不是生成 TPS。
+
+回合进行中，底栏会显示当前工具名与已用时间（只记录工具名和耗时，不保存参数或结果），分支名后显示 `*`（有未提交改动）、`↑n` / `↓n`（领先/落后远端提交数）。回合结束后，对话区会追加一行非持久化的耗时与输出摘要，不写入会话记录。输入框的提交与排队行为保持不变。
 
 费用优先显示 provider 回报的实际金额，否则按带来源、核验日期和币种的内置价格规则计算本地估算，并明确标注不是账单；缺少计费条件或 token 拆分时显示未知，不填零。详见 [docs/用量与速度显示现状.md](docs/用量与速度显示现状.md)。
 

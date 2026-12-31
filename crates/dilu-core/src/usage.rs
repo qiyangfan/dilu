@@ -261,6 +261,8 @@ impl UsageSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageRequest {
     pub provider_id: Option<String>,
+    /// 线协议身份；与供应商 slug 分开保存，旧事件缺失时保持 None。
+    pub protocol: Option<String>,
     pub model: Option<String>,
     pub usage: Option<UsageSummary>,
 }
@@ -479,6 +481,7 @@ impl UsageStore {
     pub fn record_provider_completed(&self, summary: Option<UsageSummary>) {
         self.record(UsageRequest {
             provider_id: None,
+            protocol: None,
             model: None,
             usage: summary,
         });
@@ -489,6 +492,7 @@ impl EventSubscriber for UsageStore {
     fn on_event(&self, event: &LifecycleEvent) {
         if let Some(EventPayload::ProviderTurn {
             provider,
+            protocol,
             model,
             usage_summary,
             ..
@@ -496,6 +500,7 @@ impl EventSubscriber for UsageStore {
         {
             self.record(UsageRequest {
                 provider_id: Some(provider.clone()),
+                protocol: protocol.clone(),
                 model: Some(model.clone()),
                 usage: usage_summary.as_deref().cloned(),
             });
@@ -649,11 +654,13 @@ mod tests {
         let requests = vec![
             UsageRequest {
                 provider_id: None,
+                protocol: None,
                 model: None,
                 usage: Some(first),
             },
             UsageRequest {
                 provider_id: None,
+                protocol: None,
                 model: None,
                 usage: Some(second),
             },
@@ -679,6 +686,7 @@ mod tests {
     fn cost_totals_are_exact_and_require_complete_usd_values() {
         let with_cost = |input: u64, cost: Option<CostSummary>| UsageRequest {
             provider_id: None,
+            protocol: None,
             model: None,
             usage: Some(
                 UsageSummary::from_token_usage(&usage(input, 0), &metadata(), 1)
@@ -703,6 +711,7 @@ mod tests {
             ),
             UsageRequest {
                 provider_id: None,
+                protocol: None,
                 model: None,
                 usage: Some(zero),
             },
@@ -752,8 +761,9 @@ mod tests {
         let event = LifecycleEvent::provider_completed("provider.openai", "gpt-5", 10, None);
         store.on_event(&event);
         let summary = UsageSummary::from_token_usage(&usage(5, 1), &metadata(), 10);
-        store.on_event(&LifecycleEvent::provider_completed(
-            "provider.anthropic",
+        store.on_event(&LifecycleEvent::provider_completed_with_protocol(
+            "anthropic",
+            Some("anthropic"),
             "claude",
             10,
             summary,
@@ -766,6 +776,12 @@ mod tests {
             snapshot.requests[0].provider_id.as_deref(),
             Some("provider.openai")
         );
+        assert!(snapshot.requests[0].protocol.is_none());
+        assert_eq!(
+            snapshot.requests[1].provider_id.as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(snapshot.requests[1].protocol.as_deref(), Some("anthropic"));
         assert_eq!(snapshot.requests[1].model.as_deref(), Some("claude"));
         assert!(!store.snapshot().requests[0].usage.is_some());
     }

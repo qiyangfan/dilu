@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -23,16 +23,14 @@ use dilu_core::tools::{
     WebSearchTool, WriteFileTool,
 };
 use dilu_core::user_question::{UserQuestionPolicy, UserQuestionWaitMode};
-use dilu_core::{ModelCapability, Provider, ProviderError, ProviderId};
+use dilu_core::{ModelCapability, ProtocolId, Provider, ProviderError, VendorId};
 use dilu_mcp::{McpBridge, McpServerConfig};
 use dilu_providers::{
-    AnthropicProvider, DeepSeekProvider, GeminiProvider, GeminiWebSearchProvider,
-    OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiResponsesProvider,
+    GeminiWebSearchProvider, ProviderConfigInput, ResolvedProviderConfig, resolve_provider_config,
 };
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
-const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 
 /// 审批询问超时缺省（design D2）：120 秒。
 const APPROVAL_DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -59,6 +57,7 @@ pub enum ConfigError {
     InvalidConfig(&'static str),
     InvalidModelOverrides,
     ConfigFile(String),
+    ProviderConfig(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -111,6 +110,7 @@ impl fmt::Display for ConfigError {
                 "models must map \"provider/model\" to {image_input?, context_window?}",
             ),
             Self::ConfigFile(message) => write!(formatter, "config file error: {message}"),
+            Self::ProviderConfig(message) => write!(formatter, "{message}"),
         }
     }
 }
@@ -162,7 +162,8 @@ impl From<PluginRegistryError> for RegistryBuildError {
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
-    provider_id: ProviderId,
+    provider_vendor: VendorId,
+    provider_protocol: ProtocolId,
     model: String,
     permission_tier: PermissionTier,
     session_file: Option<PathBuf>,
@@ -181,31 +182,22 @@ pub struct RuntimeConfig {
     approval_mode: ApprovalMode,
     approval_timeout_secs: u64,
     question_policy: UserQuestionPolicy,
-    review_provider: Option<ProviderId>,
+    review_provider: Option<VendorId>,
     review_model: Option<String>,
     summary_executor: SummaryExecutorChoice,
     compat_claude: bool,
     subagent_prompts_dir: Option<PathBuf>,
     tui_language: Option<String>,
     tui_status_mode: Option<String>,
-    model_overrides: Vec<(ProviderId, String, dilu_core::ModelMetadataOverride)>,
+    model_overrides: Vec<(VendorId, String, dilu_core::ModelMetadataOverride)>,
     /// 显式或默认 JSON 配置路径；None 表示从环境构造或默认文件不存在。
     config_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
 struct ProviderTarget {
-    id: ProviderId,
-    api_key: Option<String>,
-    endpoint: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-struct ResolvedProvider {
-    id: ProviderId,
-    endpoint: Option<String>,
-    credential_env: String,
-    credential_optional: bool,
+    resolved: ResolvedProviderConfig,
+    values: HashMap<String, String>,
 }
 
 /// 摘要执行器选择（summary-executor-pluggable D3）：provider = 主模型
@@ -232,16 +224,12 @@ impl RuntimeConfig {
         values: &HashMap<String, String>,
         optional_credentials: bool,
     ) -> Result<Self, ConfigError> {
-        let resolved = resolve_provider(values, "")?;
-        let api_key = match non_empty(values, &resolved.credential_env) {
-            Some(value) => Some(value.to_owned()),
-            None if optional_credentials || resolved.credential_optional => None,
-            None => return Err(ConfigError::MissingCredential(resolved.credential_env)),
-        };
+        let provider_target = resolve_provider(values, "")?;
+        let resolved = &provider_target.resolved;
+        validate_provider_credentials(&provider_target, values, optional_credentials)?;
         let model = match non_empty(values, "model") {
             Some(model) => model.to_owned(),
-            None if resolved.id == ProviderId::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
-            None if resolved.id == ProviderId::DeepSeek => DEFAULT_DEEPSEEK_MODEL.to_owned(),
+            None if let Some(default_model) = resolved.default_model => default_model.to_owned(),
             None => return Err(ConfigError::MissingModel),
         };
         let permission_tier = match non_empty(values, "permission_tier") {
@@ -313,20 +301,13 @@ impl RuntimeConfig {
             || non_empty(values, "review_protocol").is_some()
             || non_empty(values, "review_base_url").is_some();
         let (review_provider, review_target) = if has_review_target {
-            let resolved_review = resolve_provider(values, "review_")?;
-            let review_key = non_empty(values, &resolved_review.credential_env).map(str::to_owned);
-            (
-                Some(resolved_review.id),
-                Some(ProviderTarget {
-                    id: resolved_review.id,
-                    api_key: review_key,
-                    endpoint: resolved_review.endpoint,
-                }),
-            )
+            let target = resolve_provider(values, "review_")?;
+            validate_provider_credentials(&target, values, true)?;
+            (Some(target.resolved.vendor.clone()), Some(target))
         } else {
             (None, None)
         };
-        let gemini_search_api_key = if resolved.id == ProviderId::Gemini {
+        let gemini_search_api_key = if resolved.vendor.as_str() == "google" {
             None
         } else {
             non_empty(values, "GEMINI_API_KEY").map(str::to_owned)
@@ -336,8 +317,11 @@ impl RuntimeConfig {
         let tui_language = parse_tui_language(non_empty(values, "tui_language"))?;
         let tui_status_mode = parse_tui_status_mode(non_empty(values, "tui_status_mode"))?;
         let model_overrides = parse_model_overrides(non_empty(values, "models").unwrap_or(""))?;
+        let provider_vendor = resolved.vendor.clone();
+        let provider_protocol = resolved.protocol;
         Ok(Self {
-            provider_id: resolved.id,
+            provider_vendor,
+            provider_protocol,
             model,
             permission_tier,
             session_file,
@@ -347,11 +331,7 @@ impl RuntimeConfig {
             lsp_server,
             sandbox_enabled,
             egress_allow,
-            provider_target: ProviderTarget {
-                id: resolved.id,
-                api_key,
-                endpoint: resolved.endpoint,
-            },
+            provider_target,
             review_target,
             gemini_search_api_key,
             shell_environment,
@@ -412,12 +392,22 @@ impl RuntimeConfig {
         Self::from_config_values(&values, true)
     }
 
-    pub fn provider_id(&self) -> ProviderId {
-        self.provider_id
+    pub fn provider_vendor(&self) -> &VendorId {
+        &self.provider_vendor
+    }
+
+    pub fn provider_protocol(&self) -> ProtocolId {
+        self.provider_protocol
     }
 
     pub fn provider_plugin_id(&self) -> &'static str {
-        provider_plugin_id(self.provider_id)
+        match self.provider_protocol {
+            ProtocolId::Anthropic => "provider.anthropic",
+            ProtocolId::OpenAiChat => "provider.openai_chat",
+            ProtocolId::OpenAiResponses => "provider.openai_responses",
+            ProtocolId::Gemini => "provider.gemini",
+            ProtocolId::BedrockConverse => "provider.aws_bedrock",
+        }
     }
 
     pub fn model(&self) -> &str {
@@ -442,12 +432,12 @@ impl RuntimeConfig {
 
     pub fn model_metadata_override(
         &self,
-        provider_id: ProviderId,
+        vendor: &VendorId,
         model: &str,
     ) -> Option<dilu_core::ModelMetadataOverride> {
         self.model_overrides
             .iter()
-            .find(|(id, name, _)| *id == provider_id && name == model)
+            .find(|(id, name, _)| id == vendor && name == model)
             .map(|(_, _, metadata_override)| metadata_override.clone())
     }
 
@@ -840,7 +830,7 @@ impl RuntimeConfig {
             .map(|provider| {
                 let mut metadata = provider.metadata(&self.model);
                 if let Some(metadata_override) =
-                    self.model_metadata_override(self.provider_id, &self.model)
+                    self.model_metadata_override(&self.provider_vendor, &self.model)
                 {
                     metadata_override.apply_to(&mut metadata);
                 }
@@ -877,8 +867,8 @@ impl RuntimeConfig {
         self.question_policy
     }
 
-    pub fn review_provider(&self) -> Option<ProviderId> {
-        self.review_provider
+    pub fn review_provider(&self) -> Option<&VendorId> {
+        self.review_provider.as_ref()
     }
 
     pub fn review_model(&self) -> Option<&str> {
@@ -899,7 +889,12 @@ impl RuntimeConfig {
             ApprovalMode::Off => return Ok(None),
             ApprovalMode::AlwaysAsk => Box::new(AlwaysAskInterceptor),
             ApprovalMode::AiReview => {
-                let provider_id = self.review_provider.unwrap_or(self.provider_id);
+                let provider_label = self
+                    .review_provider
+                    .as_ref()
+                    .unwrap_or(&self.provider_vendor)
+                    .as_str()
+                    .to_owned();
                 // 裁判 provider 独立构建（design D4）：不走注册表查引（Box 泛指无法
                 // Arc 化）；构建失败（缺凭据等）= 降级 always_ask，不 fail-open。
                 let model = self
@@ -912,8 +907,7 @@ impl RuntimeConfig {
                     )))),
                     Err(error) => {
                         return self.build_fallback_ask(workspace, event_bus, shared_cache, format!(
-                            "review provider {} unavailable ({error}); falling back to always_ask",
-                            provider_plugin_id(provider_id)
+                            "review provider {provider_label} unavailable ({error}); falling back to always_ask"
                         ));
                     }
                 }
@@ -944,8 +938,11 @@ impl RuntimeConfig {
     }
 
     fn gemini_search_api_key(&self) -> Option<&str> {
-        if self.provider_id == ProviderId::Gemini {
-            self.provider_target.api_key.as_deref()
+        if self.provider_vendor.as_str() == "google" {
+            self.provider_target
+                .values
+                .get("GEMINI_API_KEY")
+                .map(String::as_str)
         } else {
             self.gemini_search_api_key.as_deref()
         }
@@ -971,13 +968,6 @@ fn wrap_with_cache_and_events(
         caching = caching.with_event_bus(bus);
     }
     Box::new(caching)
-}
-
-/// ProviderId 的插件注册名（provider_plugin_id 的动态版）。
-pub(crate) fn provider_plugin_id(provider_id: ProviderId) -> &'static str {
-    // 注册表穷尽性由 tests::provider_registry_covers_all_ids 断言保证；
-    // 兜底名仅供测试失约时的静态路径不 panic（生产配置先经 by_name 校验）。
-    ProviderSpec::by_id(provider_id).map_or("provider.unknown", |spec| spec.plugin_id)
 }
 
 /// 裁判传输：把 Provider::complete 适配成 ReviewTransport。
@@ -1295,196 +1285,127 @@ pub(crate) struct McpRuntimeConnectionSet {
     pub connections: Vec<dilu_mcp::McpServerConnection>,
 }
 
-/// Provider 协议适配器静态注册表项（B4 单源）：新增协议只改这一行表。
-struct ProviderSpec {
-    /// 协议适配器配置名（兼容旧 `protocol` 值）。
-    name: &'static str,
-    id: ProviderId,
-    /// 默认凭据环境变量；compatible 允许缺省。
-    credential_env: Option<&'static str>,
-    /// 插件注册名（provider_plugin_id）。
-    plugin_id: &'static str,
-}
-
-impl ProviderSpec {
-    fn by_name(name: &str) -> Option<&'static Self> {
-        PROVIDERS.iter().find(|spec| spec.name == name)
-    }
-
-    fn by_id(id: ProviderId) -> Option<&'static Self> {
-        PROVIDERS.iter().find(|spec| spec.id == id)
-    }
-}
-
-const ANTHROPIC_SPEC: ProviderSpec = ProviderSpec {
-    name: "anthropic",
-    id: ProviderId::Anthropic,
-    credential_env: Some("ANTHROPIC_API_KEY"),
-    plugin_id: "provider.anthropic",
-};
-
-const OPENAI_CHAT_SPEC: ProviderSpec = ProviderSpec {
-    name: "openai-chat",
-    id: ProviderId::OpenAiChat,
-    credential_env: Some("OPENAI_API_KEY"),
-    plugin_id: "provider.openai_chat",
-};
-
-const OPENAI_RESPONSES_SPEC: ProviderSpec = ProviderSpec {
-    name: "openai-responses",
-    id: ProviderId::OpenAiResponses,
-    credential_env: Some("OPENAI_API_KEY"),
-    plugin_id: "provider.openai_responses",
-};
-
-const GEMINI_SPEC: ProviderSpec = ProviderSpec {
-    name: "gemini",
-    id: ProviderId::Gemini,
-    credential_env: Some("GEMINI_API_KEY"),
-    plugin_id: "provider.gemini",
-};
-
-const OPENAI_COMPATIBLE_SPEC: ProviderSpec = ProviderSpec {
-    name: "openai-compatible",
-    id: ProviderId::OpenAiCompatible,
-    credential_env: Some("OPENAI_API_KEY"),
-    plugin_id: "provider.openai_compatible",
-};
-
-const DEEPSEEK_SPEC: ProviderSpec = ProviderSpec {
-    name: "deepseek",
-    id: ProviderId::DeepSeek,
-    credential_env: Some("DEEPSEEK_API_KEY"),
-    plugin_id: "provider.deepseek",
-};
-
-/// 表序即历史 match 序（unknown 名错误面与遍历顺序无关，保持可读对齐）。
-const PROVIDERS: &[ProviderSpec] = &[
-    ANTHROPIC_SPEC,
-    OPENAI_CHAT_SPEC,
-    OPENAI_RESPONSES_SPEC,
-    GEMINI_SPEC,
-    OPENAI_COMPATIBLE_SPEC,
-    DEEPSEEK_SPEC,
-];
-
 fn resolve_provider(
     values: &HashMap<String, String>,
     prefix: &str,
-) -> Result<ResolvedProvider, ConfigError> {
+) -> Result<ProviderTarget, ConfigError> {
     let vendor_key = format!("{prefix}vendor");
     let protocol_key = format!("{prefix}protocol");
     let base_url_key = format!("{prefix}base_url");
     let credential_key = format!("{prefix}credential_env");
-    let vendor = non_empty(values, &vendor_key).map(|value| value.to_ascii_lowercase());
-    let protocol = non_empty(values, &protocol_key).map(|value| value.to_ascii_lowercase());
-    let base_url = non_empty(values, &base_url_key).map(str::to_owned);
-    if vendor.is_none() && protocol.is_none() {
-        return Err(ConfigError::MissingProvider);
-    }
-    let id = match (vendor.as_deref(), protocol.as_deref()) {
-        (
-            Some("anthropic"),
-            None | Some("anthropic" | "anthropic-messages" | "anthropic_messages"),
-        ) => ProviderId::Anthropic,
-        (Some("openai"), None | Some("openai-chat" | "openai_chat")) => ProviderId::OpenAiChat,
-        (Some("openai"), Some("openai-responses" | "openai_responses")) => {
-            ProviderId::OpenAiResponses
-        }
-        (Some("gemini" | "google"), None | Some("gemini")) => ProviderId::Gemini,
-        (Some("deepseek"), None | Some("openai-chat" | "openai_chat" | "deepseek")) => {
-            ProviderId::DeepSeek
-        }
-        (
-            Some("custom" | "openai-compatible" | "openai_compatible"),
-            None | Some("openai-chat" | "openai_chat" | "openai-compatible" | "openai_compatible"),
-        ) => ProviderId::OpenAiCompatible,
-        (Some(_), _) => return Err(ConfigError::UnknownProvider),
-        (None, Some("anthropic" | "anthropic-messages" | "anthropic_messages")) => {
-            ProviderId::Anthropic
-        }
-        (None, Some("openai-chat" | "openai_chat")) => ProviderId::OpenAiChat,
-        (None, Some("openai-responses" | "openai_responses")) => ProviderId::OpenAiResponses,
-        (None, Some("gemini")) => ProviderId::Gemini,
-        (None, Some("deepseek")) => ProviderId::DeepSeek,
-        (None, Some("openai-compatible" | "openai_compatible")) => ProviderId::OpenAiCompatible,
-        (None, Some(_)) => return Err(ConfigError::UnknownProvider),
-        (None, None) => return Err(ConfigError::MissingProvider),
-    };
-    let endpoint = match id {
-        ProviderId::OpenAiChat | ProviderId::DeepSeek => base_url.as_deref().map(|base| {
-            let trimmed = base.trim_end_matches('/');
-            if trimmed.ends_with("/chat/completions") {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}/chat/completions")
+    let auth_key = format!("{prefix}auth");
+    let options_key = format!("{prefix}options");
+    let headers_key = format!("{prefix}headers");
+    let mut vendor = non_empty(values, &vendor_key).map(str::to_owned);
+    let mut protocol = non_empty(values, &protocol_key).map(str::to_owned);
+    let mut auth = non_empty(values, &auth_key).map(str::to_owned);
+    // 兼容旧配置：`protocol` 单独写 deepseek / openai-compatible 时推导供应商。
+    if vendor.is_none() {
+        match protocol
+            .as_deref()
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("deepseek") => {
+                vendor = Some("deepseek".to_owned());
+                protocol = Some("openai_chat".to_owned());
             }
-        }),
-        ProviderId::Gemini
-        | ProviderId::OpenAiCompatible
-        | ProviderId::Anthropic
-        | ProviderId::OpenAiResponses => base_url,
-    };
-    if id == ProviderId::OpenAiCompatible && endpoint.is_none() {
-        return Err(ConfigError::MissingCompatibleEndpoint);
+            Some("openai-compatible" | "openai_compatible") => {
+                vendor = Some("custom".to_owned());
+                protocol = Some("openai_chat".to_owned());
+                // 旧本地兼容端点不携带凭据；显式 auth 仍优先。
+                if auth.is_none() {
+                    auth = Some("none".to_owned());
+                }
+            }
+            _ => {}
+        }
     }
-    let spec = ProviderSpec::by_id(id).ok_or(ConfigError::UnknownProvider)?;
-    let credential_env = non_empty(values, &credential_key)
-        .map(str::to_owned)
-        .or_else(|| spec.credential_env.map(str::to_owned))
-        .unwrap_or_else(|| "OPENAI_API_KEY".to_owned());
-    Ok(ResolvedProvider {
-        id,
-        endpoint,
-        credential_env,
-        credential_optional: id == ProviderId::OpenAiCompatible,
+    let input = ProviderConfigInput {
+        vendor,
+        protocol,
+        base_url: non_empty(values, &base_url_key).map(str::to_owned),
+        auth,
+        credential_env: non_empty(values, &credential_key).map(str::to_owned),
+        options: parse_string_map(values, &options_key)?,
+        headers: parse_string_map(values, &headers_key)?,
+    };
+    let resolved = resolve_provider_config(&input).map_err(map_resolve_error)?;
+    Ok(ProviderTarget {
+        resolved,
+        values: values.clone(),
     })
 }
 
-fn build_provider_instance(target: &ProviderTarget) -> Result<Arc<dyn Provider>, ProviderError> {
-    match target.id {
-        ProviderId::Anthropic => {
-            let key = required_key(target.api_key.as_deref())?;
-            match target.endpoint.as_deref() {
-                Some(endpoint) => Ok(Arc::new(AnthropicProvider::with_endpoint(endpoint, key)?)),
-                None => Ok(Arc::new(AnthropicProvider::new(key)?)),
+fn map_resolve_error(error: dilu_providers::resolve::ResolveError) -> ConfigError {
+    if error.field == "vendor" && error.message == "vendor or protocol is required" {
+        return ConfigError::MissingProvider;
+    }
+    if error.field == "protocol"
+        && (error.message == "protocol is invalid"
+            || error.message.contains("not supported by vendor"))
+        && !error.message.contains("without base_url")
+    {
+        return ConfigError::UnknownProvider;
+    }
+    if error.field == "base_url" && error.message == "base_url is required for an unknown vendor" {
+        return ConfigError::MissingCompatibleEndpoint;
+    }
+    ConfigError::ProviderConfig(error.to_string())
+}
+
+fn parse_string_map(
+    values: &HashMap<String, String>,
+    key: &str,
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    let Some(raw) = non_empty(values, key) else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|_| {
+        ConfigError::ProviderConfig(format!(
+            "invalid config field `{key}`: expected a JSON object of strings"
+        ))
+    })
+}
+
+fn validate_provider_credentials(
+    target: &ProviderTarget,
+    values: &HashMap<String, String>,
+    optional_credentials: bool,
+) -> Result<(), ConfigError> {
+    if optional_credentials {
+        return Ok(());
+    }
+    let resolved = &target.resolved;
+    let nonempty = |name: &str| non_empty(values, name).is_some();
+    match resolved.auth {
+        dilu_core::AuthMode::None => Ok(()),
+        dilu_core::AuthMode::BedrockSigv4 => {
+            for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"] {
+                if !nonempty(name) {
+                    return Err(ConfigError::MissingCredential(name.to_owned()));
+                }
             }
+            Ok(())
         }
-        ProviderId::OpenAiChat => {
-            let key = required_key(target.api_key.as_deref())?;
-            match target.endpoint.as_deref() {
-                Some(endpoint) => Ok(Arc::new(OpenAiChatProvider::with_endpoint(endpoint, key)?)),
-                None => Ok(Arc::new(OpenAiChatProvider::new(key)?)),
-            }
-        }
-        ProviderId::OpenAiResponses => {
-            let key = required_key(target.api_key.as_deref())?;
-            match target.endpoint.as_deref() {
-                Some(endpoint) => Ok(Arc::new(OpenAiResponsesProvider::with_endpoint(
-                    endpoint, key,
-                )?)),
-                None => Ok(Arc::new(OpenAiResponsesProvider::new(key)?)),
-            }
-        }
-        ProviderId::Gemini => {
-            let key = required_key(target.api_key.as_deref())?;
-            match target.endpoint.as_deref() {
-                Some(base_url) => Ok(Arc::new(GeminiProvider::with_base_url(base_url, key)?)),
-                None => Ok(Arc::new(GeminiProvider::new(key)?)),
-            }
-        }
-        ProviderId::OpenAiCompatible => Ok(Arc::new(OpenAiCompatibleProvider::new(
-            target.endpoint.as_deref().unwrap_or_default(),
-            target.api_key.as_deref(),
-        )?)),
-        ProviderId::DeepSeek => {
-            let key = required_key(target.api_key.as_deref())?;
-            match target.endpoint.as_deref() {
-                Some(endpoint) => Ok(Arc::new(DeepSeekProvider::with_endpoint(endpoint, key)?)),
-                None => Ok(Arc::new(DeepSeekProvider::new(key)?)),
+        _ => {
+            let Some(name) = resolved.credential_env.as_deref() else {
+                return Err(ConfigError::ProviderConfig(
+                    "provider config field `credential_env`: credential_env is required".to_owned(),
+                ));
+            };
+            if nonempty(name) {
+                Ok(())
+            } else {
+                Err(ConfigError::MissingCredential(name.to_owned()))
             }
         }
     }
+}
+
+fn build_provider_instance(target: &ProviderTarget) -> Result<Arc<dyn Provider>, ProviderError> {
+    let lookup = |name: &str| target.values.get(name).cloned();
+    dilu_providers::build_provider(&target.resolved, &lookup)
 }
 
 fn parse_bool_opt(
@@ -1529,23 +1450,9 @@ fn parse_tui_status_mode(raw: Option<&str>) -> Result<Option<String>, ConfigErro
     }
 }
 
-fn override_provider_id(name: &str) -> Option<ProviderId> {
-    let normalized = name.to_ascii_lowercase();
-    if let Some(spec) = ProviderSpec::by_name(&normalized) {
-        return Some(spec.id);
-    }
-    match normalized.as_str() {
-        "anthropic-messages" => Some(ProviderId::Anthropic),
-        "openai" => Some(ProviderId::OpenAiChat),
-        "google" => Some(ProviderId::Gemini),
-        "custom" => Some(ProviderId::OpenAiCompatible),
-        _ => None,
-    }
-}
-
 fn parse_model_overrides(
     raw: &str,
-) -> Result<Vec<(ProviderId, String, dilu_core::ModelMetadataOverride)>, ConfigError> {
+) -> Result<Vec<(VendorId, String, dilu_core::ModelMetadataOverride)>, ConfigError> {
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -1561,8 +1468,16 @@ fn parse_model_overrides(
         if model.trim().is_empty() {
             return Err(ConfigError::InvalidModelOverrides);
         }
-        let provider_id =
-            override_provider_id(provider_name).ok_or(ConfigError::InvalidModelOverrides)?;
+        let normalized_name = provider_name.trim().to_ascii_lowercase();
+        let normalized_name = match normalized_name.as_str() {
+            "anthropic-messages" => "anthropic",
+            "openai" => "openai",
+            "google" => "google",
+            "custom" => "custom",
+            _ => normalized_name.as_str(),
+        };
+        let vendor =
+            VendorId::parse(normalized_name).map_err(|_| ConfigError::InvalidModelOverrides)?;
         let fields = entry
             .as_object()
             .ok_or(ConfigError::InvalidModelOverrides)?;
@@ -1583,7 +1498,7 @@ fn parse_model_overrides(
                 _ => return Err(ConfigError::InvalidModelOverrides),
             }
         }
-        overrides.push((provider_id, model.to_owned(), metadata_override));
+        overrides.push((vendor, model.to_owned(), metadata_override));
     }
     Ok(overrides)
 }
@@ -1639,6 +1554,16 @@ fn merge_environment_for_config(
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(name));
         let credential = name.ends_with("_API_KEY")
+            || matches!(
+                name.as_str(),
+                "AWS_ACCESS_KEY_ID"
+                    | "AWS_SECRET_ACCESS_KEY"
+                    | "AWS_SESSION_TOKEN"
+                    | "AWS_REGION"
+                    | "AWS_DEFAULT_REGION"
+                    | "AWS_BEARER_TOKEN_BEDROCK"
+                    | "GOOGLE_ACCESS_TOKEN"
+            )
             || configured_credentials
                 .iter()
                 .any(|configured| configured.eq_ignore_ascii_case(name));
@@ -1659,6 +1584,7 @@ fn flatten_file_config(json: &Value) -> Result<HashMap<String, String>, ConfigEr
         "protocol",
         "base_url",
         "credential_env",
+        "auth",
         "model",
         "permission_tier",
         "session_file",
@@ -1684,6 +1610,7 @@ fn flatten_file_config(json: &Value) -> Result<HashMap<String, String>, ConfigEr
         "review_protocol",
         "review_base_url",
         "review_credential_env",
+        "review_auth",
         "review_model",
         "tui_language",
         "tui_status_mode",
@@ -1710,6 +1637,9 @@ fn flatten_file_config(json: &Value) -> Result<HashMap<String, String>, ConfigEr
                     "models".to_owned(),
                     serde_json::to_string(value).map_err(|_| ConfigError::InvalidModelOverrides)?,
                 );
+            }
+            "options" | "headers" => {
+                insert_string_object(&mut values, key, value)?;
             }
             "approval" => flatten_config_section(
                 value,
@@ -1747,17 +1677,66 @@ fn flatten_file_config(json: &Value) -> Result<HashMap<String, String>, ConfigEr
                 ],
                 &mut values,
             )?,
-            "review" => flatten_config_section(
-                value,
-                &[
-                    ("vendor", "review_vendor"),
-                    ("protocol", "review_protocol"),
-                    ("base_url", "review_base_url"),
-                    ("model", "review_model"),
-                    ("credential_env", "review_credential_env"),
-                ],
-                &mut values,
-            )?,
+            "review" => {
+                let object = value.as_object().ok_or_else(|| {
+                    ConfigError::ConfigFile("config section must be a JSON object".to_owned())
+                })?;
+                flatten_config_section(
+                    value,
+                    &[
+                        ("vendor", "review_vendor"),
+                        ("protocol", "review_protocol"),
+                        ("base_url", "review_base_url"),
+                        ("model", "review_model"),
+                        ("credential_env", "review_credential_env"),
+                        ("auth", "review_auth"),
+                    ],
+                    &mut values,
+                )
+                .or_else(|error| {
+                    // options/headers 是对象而不是标量，单独处理后再继续。
+                    if object.contains_key("options") || object.contains_key("headers") {
+                        let known = [
+                            "vendor",
+                            "protocol",
+                            "base_url",
+                            "model",
+                            "credential_env",
+                            "auth",
+                            "options",
+                            "headers",
+                        ];
+                        for key in object.keys() {
+                            if !known.contains(&key.as_str()) {
+                                return Err(ConfigError::ConfigFile(format!(
+                                    "unknown config section field: {key}"
+                                )));
+                            }
+                        }
+                        flatten_config_section(
+                            value,
+                            &[
+                                ("vendor", "review_vendor"),
+                                ("protocol", "review_protocol"),
+                                ("base_url", "review_base_url"),
+                                ("model", "review_model"),
+                                ("credential_env", "review_credential_env"),
+                                ("auth", "review_auth"),
+                            ],
+                            &mut values,
+                        )?;
+                        if let Some(options) = object.get("options") {
+                            insert_string_object(&mut values, "review_options", options)?;
+                        }
+                        if let Some(headers) = object.get("headers") {
+                            insert_string_object(&mut values, "review_headers", headers)?;
+                        }
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })?;
+            }
             "tui" => flatten_config_section(
                 value,
                 &[
@@ -1792,6 +1771,28 @@ fn flatten_config_section(
         };
         insert_config_scalar(values, target, value)?;
     }
+    Ok(())
+}
+
+fn insert_string_object(
+    values: &mut HashMap<String, String>,
+    key: &str,
+    value: &Value,
+) -> Result<(), ConfigError> {
+    let object = value.as_object().ok_or_else(|| {
+        ConfigError::ConfigFile(format!("config field `{key}` must be an object"))
+    })?;
+    for (name, item) in object {
+        if !item.is_string() {
+            return Err(ConfigError::ConfigFile(format!(
+                "config field `{key}.{name}` must be a string"
+            )));
+        }
+    }
+    let encoded = serde_json::to_string(value).map_err(|error| {
+        ConfigError::ConfigFile(format!("config field `{key}` is invalid: {error}"))
+    })?;
+    values.insert(key.to_owned(), encoded);
     Ok(())
 }
 
@@ -1914,10 +1915,6 @@ fn parse_guard_tier(variables: &HashMap<String, String>) -> Result<GuardTierConf
     Ok(config)
 }
 
-fn required_key(api_key: Option<&str>) -> Result<&str, ProviderError> {
-    api_key.ok_or_else(|| ProviderError::new(dilu_core::ProviderErrorKind::MissingCredential, None))
-}
-
 #[cfg(test)]
 mod tests {
     #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
@@ -1925,8 +1922,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use dilu_core::ProviderErrorKind;
-    use dilu_core::ProviderId;
     use dilu_core::tools::PermissionTier;
     use dilu_mcp::McpServerConfig;
 
@@ -2099,7 +2094,7 @@ mod tests {
             false,
         )?;
 
-        assert_eq!(config.provider_id(), ProviderId::Gemini);
+        assert_eq!(config.provider_vendor().as_str(), "google");
         assert_eq!(config.provider_plugin_id(), "provider.gemini");
         assert_eq!(config.model(), "gemini-3.5-flash-lite");
         assert_eq!(config.permission_tier(), PermissionTier::ReadOnly);
@@ -2137,16 +2132,12 @@ mod tests {
     #[test]
     fn parses_each_provider_and_permission_tier() -> Result<(), Box<dyn std::error::Error>> {
         let cases = [
-            ("anthropic", "ANTHROPIC_API_KEY", ProviderId::Anthropic),
-            ("openai-chat", "OPENAI_API_KEY", ProviderId::OpenAiChat),
-            (
-                "openai-responses",
-                "OPENAI_API_KEY",
-                ProviderId::OpenAiResponses,
-            ),
-            ("gemini", "GEMINI_API_KEY", ProviderId::Gemini),
+            ("anthropic", "ANTHROPIC_API_KEY", "anthropic"),
+            ("openai-chat", "OPENAI_API_KEY", "openai"),
+            ("openai-responses", "OPENAI_API_KEY", "openai"),
+            ("gemini", "GEMINI_API_KEY", "google"),
         ];
-        for (provider, credential_name, provider_id) in cases {
+        for (provider, credential_name, vendor) in cases {
             let config = RuntimeConfig::from_config_values(
                 &env(&[
                     ("DILU_PROVIDER", provider),
@@ -2156,7 +2147,7 @@ mod tests {
                 ]),
                 false,
             )?;
-            assert_eq!(config.provider_id(), provider_id);
+            assert_eq!(config.provider_vendor().as_str(), vendor);
             assert_eq!(config.model(), "chosen-model");
             assert_eq!(config.permission_tier(), PermissionTier::WorkspaceWrite);
         }
@@ -2173,7 +2164,7 @@ mod tests {
             ]),
             false,
         )?;
-        assert_eq!(local.provider_id(), ProviderId::OpenAiCompatible);
+        assert_eq!(local.provider_vendor().as_str(), "custom");
         assert_eq!(local.model(), "local-model");
         assert_eq!(local.permission_tier(), PermissionTier::CommandExecution);
         Ok(())
@@ -2492,8 +2483,8 @@ for line in sys.stdin:
             false,
         )?;
 
-        assert_eq!(config.provider_id(), ProviderId::DeepSeek);
-        assert_eq!(config.provider_plugin_id(), "provider.deepseek");
+        assert_eq!(config.provider_vendor().as_str(), "deepseek");
+        assert_eq!(config.provider_plugin_id(), "provider.openai_chat");
         assert_eq!(config.model(), "deepseek-flash");
 
         let with_model = RuntimeConfig::from_config_values(
@@ -2508,7 +2499,7 @@ for line in sys.stdin:
 
         let workspace = temp_workspace();
         let registry = config.build_registry(&workspace)?;
-        assert!(registry.provider("provider.deepseek").is_some());
+        assert!(registry.provider("provider.openai_chat").is_some());
 
         let missing = RuntimeConfig::from_config_values(
             &env(&[
@@ -2723,7 +2714,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn rejects_remote_openai_compatible_endpoints() -> Result<(), Box<dyn std::error::Error>> {
+    fn accepts_explicit_https_compatible_endpoints() -> Result<(), Box<dyn std::error::Error>> {
         let config = RuntimeConfig::from_config_values(
             &env(&[
                 ("DILU_PROVIDER", "openai-compatible"),
@@ -2736,11 +2727,7 @@ for line in sys.stdin:
             false,
         )?;
 
-        let error = config
-            .build_provider()
-            .err()
-            .ok_or_else(|| std::io::Error::other("remote compatible endpoint was accepted"))?;
-        assert_eq!(error.kind, ProviderErrorKind::InvalidEndpoint);
+        assert!(config.build_provider().is_ok());
         Ok(())
     }
 
@@ -3056,7 +3043,10 @@ mod approval_config_tests {
             ]),
             false,
         )?;
-        assert_eq!(config.review_provider(), Some(ProviderId::Anthropic));
+        assert_eq!(
+            config.review_provider().map(VendorId::as_str),
+            Some("anthropic")
+        );
         assert_eq!(config.review_model(), Some("claude-haiku"));
 
         let bad = RuntimeConfig::from_config_values(
@@ -3142,7 +3132,7 @@ mod approval_config_tests {
             ("OPENAI_API_KEY".to_owned(), "review-secret".to_owned()),
         ]);
         let config = RuntimeConfig::load_from_path(&path, &environment, false)?;
-        assert_eq!(config.provider_id(), ProviderId::Gemini);
+        assert_eq!(config.provider_vendor().as_str(), "google");
         assert_eq!(config.model(), "vision-model");
         assert_eq!(config.permission_tier(), PermissionTier::WorkspaceWrite);
         assert!(config.sandbox_enabled());
@@ -3158,13 +3148,16 @@ mod approval_config_tests {
             dilu_core::user_question::UserQuestionWaitMode::RecommendedAfterTimeout
         );
         assert_eq!(config.question_policy().timeout_secs, 60);
-        assert_eq!(config.review_provider(), Some(ProviderId::OpenAiResponses));
+        assert_eq!(
+            config.review_provider().map(VendorId::as_str),
+            Some("openai")
+        );
         assert_eq!(config.review_model(), Some("review-model"));
         assert_eq!(config.mcp_servers().len(), 1);
         assert_eq!(config.mcp_servers()[0].name, "echo");
         assert!(config.image_input_supported());
         assert_eq!(
-            config.model_metadata_override(ProviderId::Gemini, "vision-model"),
+            config.model_metadata_override(&VendorId::from_static("google"), "vision-model"),
             Some(dilu_core::ModelMetadataOverride {
                 image_input: Some(true),
                 context_window: Some(128000),
@@ -3221,7 +3214,7 @@ mod approval_config_tests {
         )?;
         let environment = HashMap::from([("OPENAI_API_KEY".to_owned(), "k".to_owned())]);
         let config = RuntimeConfig::load_from_path(&path, &environment, false)?;
-        assert_eq!(config.provider_id(), ProviderId::OpenAiChat);
+        assert_eq!(config.provider_vendor().as_str(), "openai");
 
         let bad = dir.join("bad-section.json");
         std::fs::write(&bad, r#"{"protocol":"gemini","tui":{"mystery":true}}"#)?;
@@ -3276,40 +3269,36 @@ mod approval_config_tests {
         Ok(())
     }
 
-    /// B4 注册表穷尽断言：每个 ProviderId 变体在表中恰一次，name/plugin_id
-    /// 全局唯一，非 compatible 项均有凭据环境变量。新增 provider 漏登表时
-    /// 在此红，而非在五处 match 各自漏一处。
     #[test]
-    fn provider_registry_covers_all_ids() {
-        let all_ids = [
-            ProviderId::Anthropic,
-            ProviderId::OpenAiChat,
-            ProviderId::OpenAiResponses,
-            ProviderId::Gemini,
-            ProviderId::OpenAiCompatible,
-            ProviderId::DeepSeek,
+    fn provider_plugin_ids_follow_wire_protocol() {
+        let cases = [
+            ("anthropic", "provider.anthropic"),
+            ("openai-chat", "provider.openai_chat"),
+            ("openai-responses", "provider.openai_responses"),
+            ("gemini", "provider.gemini"),
         ];
-        assert_eq!(PROVIDERS.len(), all_ids.len());
-        for id in all_ids {
-            let spec = ProviderSpec::by_id(id)
-                .unwrap_or_else(|| panic!("provider id {id:?} missing from registry"));
-            assert!(!spec.name.is_empty());
-            assert!(spec.plugin_id.starts_with("provider."));
-            if spec.id != ProviderId::OpenAiCompatible {
-                let env = spec
-                    .credential_env
-                    .unwrap_or_else(|| panic!("non-compatible provider {id:?} lacks env"));
-                assert!(env.ends_with("_API_KEY"), "unexpected env name {env}");
-            }
-        }
-        // name 与 plugin_id 全局唯一（配置面与注册面都不许重名）。
-        for (index, spec) in PROVIDERS.iter().enumerate() {
-            assert!(
-                PROVIDERS[..index]
-                    .iter()
-                    .all(|other| other.name != spec.name && other.plugin_id != spec.plugin_id),
-                "duplicate name/plugin_id for {}",
-                spec.name
+        for (provider, plugin_id) in cases {
+            let credential = if provider == "anthropic" {
+                "ANTHROPIC_API_KEY"
+            } else if provider == "gemini" {
+                "GEMINI_API_KEY"
+            } else {
+                "OPENAI_API_KEY"
+            };
+            let mut values = env(&[(credential, "k")]);
+            values.insert("protocol".to_owned(), provider.to_owned());
+            values.insert("model".to_owned(), "test-model".to_owned());
+            let config = RuntimeConfig::from_config_values(&values, false)
+                .unwrap_or_else(|error| panic!("{provider}: {error}"));
+            assert_eq!(config.provider_plugin_id(), plugin_id);
+            assert_eq!(
+                config.provider_protocol(),
+                match provider {
+                    "anthropic" => ProtocolId::Anthropic,
+                    "openai-chat" => ProtocolId::OpenAiChat,
+                    "openai-responses" => ProtocolId::OpenAiResponses,
+                    _ => ProtocolId::Gemini,
+                }
             );
         }
     }

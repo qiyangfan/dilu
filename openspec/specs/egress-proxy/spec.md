@@ -43,7 +43,7 @@ DNS 解析 SHALL 只发生在域名通过放行判定之后；被拒绝的请求
 
 ### Requirement: 不依赖环境变量
 
-代理配置 SHALL 只来自显式清单（`DILU_EGRESS_ALLOW`），SHALL NOT 读取 `HTTP_PROXY`、
+代理配置 SHALL 只来自显式清单（配置 `egress_allow`），SHALL NOT 读取 `HTTP_PROXY`、
 `HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 等环境变量。
 
 #### Scenario: 环境变量不影响行为

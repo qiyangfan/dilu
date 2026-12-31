@@ -4,10 +4,19 @@
 
 定义项目指令（AGENTS.md 逐目录发现）进入模型上下文的行为契约：新会话首个 system
 消息快照一次「仓库根 → 工作目录」逐级 AGENTS.md（根优先、越深越后），单文件 64 KiB
-截断，`.claude/CLAUDE.md` 仅在 `DILU_COMPAT_CLAUDE=1` 时逐级回退且永不写、永不读
+截断，`.claude/CLAUDE.md` 仅在配置 `compat_claude: true` 时逐级回退且永不写、永不读
 用户级目录、拒读符号链接。对应 ADR-0003。
 
 ## Requirements
+
+### Requirement: 项目指令作为上下文加载，不设内容哈希审批
+
+系统 SHALL 把 AGENTS.md 及启用的兼容项目指令作为普通上下文加载，SHALL NOT 对其内容做哈希信任基线或改动拦截；指令文件新增、修改或删除后，下一次新会话 SHALL 正常加载当前内容并启动。
+
+#### Scenario: 修改项目指令后正常启动
+
+- **WHEN** 已有会话之后 AGENTS.md 内容被修改
+- **THEN** 新会话正常启动并加载修改后的指令，不要求删除任何信任记录文件
 
 ### Requirement: 逐目录发现 AGENTS.md 并注入系统提示
 
@@ -34,18 +43,18 @@
 ### Requirement: `.claude` 兼容只读且默认关闭
 
 系统 SHALL 支持读取 `.claude/CLAUDE.md` 作为 AGENTS.md 缺失时的兼容回退（每目录级独立
-回退），但 SHALL 默认关闭、仅在 `DILU_COMPAT_CLAUDE=1` 时开启；兼容面 SHALL 只读——
+回退），但 SHALL 默认关闭、仅在配置 `compat_claude: true` 时开启；兼容面 SHALL 只读——
 系统 SHALL NOT 写入、删除或修改 `.claude` 下任何文件；系统 SHALL NOT 读取任何用户级
 兼容目录（`~/.claude`、`~/.codex` 等）。
 
 #### Scenario: opt-in 开启后回退读取 CLAUDE.md
 
-- **WHEN** `DILU_COMPAT_CLAUDE=1` 且某目录只有 `.claude/CLAUDE.md` 没有 AGENTS.md
+- **WHEN** 配置 `compat_claude: true` 且某目录只有 `.claude/CLAUDE.md` 没有 AGENTS.md
 - **THEN** 该目录级使用 `.claude/CLAUDE.md` 内容
 
 #### Scenario: 默认关闭时不读 .claude
 
-- **WHEN** 未设置 `DILU_COMPAT_CLAUDE` 且目录只有 `.claude/CLAUDE.md`
+- **WHEN** 配置 `compat_claude` 为 false 或未设置且目录只有 `.claude/CLAUDE.md`
 - **THEN** 该目录级无指令文本
 
 #### Scenario: 兼容读取绝不写入

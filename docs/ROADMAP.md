@@ -12,7 +12,10 @@
       计量字段归一化（缓存读/写 token、TTFT/流式时长 → TPS，ADR-0004）
       （2026-12-22：四 provider + OpenAiCompatible 本地端点（loopback 校验）落地；计量字段 TokenUsage
       归一化；流式 TTFT/TPS 留待流式接口任务，不在 M0 判据内——见 HANDOFF 待确认项；
-      2026-12-29 explicit-provider-selection 归档：运行时必须显式设置 `DILU_PROVIDER`，缺失即报错）
+      2026-12-29 explicit-provider-selection 归档：运行时必须显式设置 `DILU_PROVIDER`，缺失即报错；
+      2026-12-31 add-full-provider-support 进行中：供应商/协议解耦为字符串供应商与显式协议，补全 22 个供应商预设、
+      云选项校验、Bedrock Converse + SigV4，并有意将自定义端点边界由“仅本机回环”调整为“远程 HTTPS 或回环 HTTP”
+      （ADR-0032，部分取代 ADR-0031 的固定枚举与仅回环条款））
 - [x] 工具五件套：读、写、哈希锚点编辑、bash、搜索（文件 + 网页；文件搜索 =
       ripgrep 内嵌 + agent 形化层，ADR-0019）
       （2026-12-22：read/write/edit（SHA-256 行锚点）/bash/search 落地；文件搜索为目录遍历形化层，
@@ -151,8 +154,9 @@ ADR-0016 验收：工具文档门禁在注入漂移时红一次；热启停验�
       沙箱启动器，现行规格只写应用层权限，与 ADR-0005 的受限令牌决策冲突；M2 闸门未通过）
 - [x] 进程级网络出口代理：默认拒绝、按域名放行、放行后才解析 DNS、不依赖环境变量
       （2026-12-23 egress-proxy change 归档 2026-12-23-egress-proxy；Linux 侧 ADR-0020 namespace+relay）
-- [x] hooks / 配置 / 技能哈希信任 + 项目信任闸（2026-12-23 project-trust change 归档
-      2026-12-23-project-trust；.dilu/trust.json 基线 + fail closed + 显式重信任）
+- [x] hooks / 配置哈希信任（2026-12-23 project-trust change 归档
+      2026-12-23-project-trust；hooks.lock 基线 + fail closed + 显式重信任；
+      2026-12-30 起项目指令与技能不进入内容哈希信任闸，见 ADR-0029）
 - [x] 审计决策事件流：记决策而非调用；本地 JSONL 记录后台任务生命周期事件，
       审计与 trace 语义分开（ADR-0016/0018）
       （2026-12-23 audit-event-stream change 归档；现行审计规格把导出锁定为 `none`，

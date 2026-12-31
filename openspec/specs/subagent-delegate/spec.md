@@ -212,12 +212,12 @@ profile（research/review/implement）与角色提示词数据资源（ADR-0018�
 
 #### Scenario: 使用默认角色提示词
 
-- **WHEN** 未设置 `DILU_AGENT_PROMPTS_DIR` 且请求一个内置 profile
+- **WHEN** 未设置 `subagent_prompts_dir` 且请求一个内置 profile
 - **THEN** 系统使用该 profile 的默认英文提示词
 
 #### Scenario: 使用外部提示词覆盖
 
-- **WHEN** `DILU_AGENT_PROMPTS_DIR` 指向有效目录，且其中存在对应角色的有效 Markdown 文件
+- **WHEN** 配置 `subagent_prompts_dir` 指向有效目录，且其中存在对应角色的有效 Markdown 文件
 - **THEN** 后续该角色委托使用文件内容，权限和工具范围保持由 profile 元数据决定
 
 #### Scenario: 覆盖提示词无效

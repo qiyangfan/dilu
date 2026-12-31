@@ -9,6 +9,15 @@
 
 ## Requirements
 
+### Requirement: 技能索引不设内容哈希审批
+
+系统 SHALL 把技能索引作为模型上下文直接加载，SHALL NOT 对技能目录或索引文本做哈希信任基线或改动拦截；新增、删除或更新技能 SHALL NOT 阻断会话启动。
+
+#### Scenario: 新增或更新技能后正常启动
+
+- **WHEN** 已有会话之后 `.agents/skills` 新增或修改了有效技能
+- **THEN** 新会话正常启动并加载更新后的技能索引，不要求删除任何信任记录文件
+
 ### Requirement: 技能索引扫描遵循开放标准布局
 
 系统 SHALL 扫描工作区下 `.agents/skills/*/SKILL.md`（单层），SHALL 从每个 SKILL.md 的

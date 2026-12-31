@@ -47,7 +47,7 @@
 ### Requirement: Fallback summary restores working context and stops after repeated failure
 当前两层整理仍不能满足预算时，系统 SHALL 使用可替换的摘要执行器；成功后恢复最近 5 个文件、当前启用的技能和可用工具定义。连续 3 次失败后，系统 SHALL 熔断并停止调用摘要执行器，熔断后按视图占用分派：仍在硬窗口内返回未压缩视图；越过守护触发线由守护层接管移出；无可移内容以类型化错误终止本轮，不得静默发送注定被拒收的超窗请求。
 
-摘要执行器 SHALL 为以下两种之一，由 `DILU_SUMMARY_EXECUTOR` 配置选择（`provider` 缺省 / `local`；非法值拒绝启动）：本地抽取式执行器（local，确定性、同输入同输出、显式截断标注、不访问网络与凭据）或模型摘要执行器（provider，复用主 provider 通道，凭据只在请求头；调用失败时回退 local 并标注来源，不向调用方返回失败）。
+摘要执行器 SHALL 为以下两种之一，由配置 `summary_executor` 选择（`provider` 缺省 / `local`；非法值拒绝启动）：本地抽取式执行器（local，确定性、同输入同输出、显式截断标注、不访问网络与凭据）或模型摘要执行器（provider，复用主 provider 通道，凭据只在请求头；调用失败时回退 local 并标注来源，不向调用方返回失败）。
 
 生产构建的插件注册表 SHALL 注册摘要执行器；未注册的生产路径 SHALL 视为实现缺陷（测试桩不受此约束）。
 
@@ -69,7 +69,7 @@
 - **THEN** 两次输出逐字符一致且包含截断标注
 
 #### Scenario: Production registry always has a summarizer
-- **WHEN** 生产路径构建插件注册表且 `DILU_SUMMARY_EXECUTOR` 为缺省或合法值
+- **WHEN** 生产路径构建插件注册表且 `summary_executor` 为缺省或合法值
 - **THEN** 注册表中存在可用的摘要执行器（provider 不可用时降级注册 local 并告警）
 
 #### Scenario: Circuit-open with oversized view hands over to guard tier
@@ -122,10 +122,10 @@
 
 ### Requirement: Guard tier configuration rejects invalid ratios
 
-守护触发线与目标线 SHALL 由 `DILU_GUARD_TRIGGER_RATIO` / `DILU_GUARD_TARGET_RATIO` 配置（缺省 0.9 / 0.8）；取值超出 (0,1) 区间或目标线不小于触发线时 SHALL 拒绝启动。
+守护触发线与目标线 SHALL 由配置 `guard.trigger_ratio` / `guard.target_ratio` 配置（缺省 0.9 / 0.8）；取值超出 (0,1) 区间或目标线不小于触发线时 SHALL 拒绝启动。
 
 #### Scenario: Invalid ratio refuses startup
-- **WHEN** 配置 `DILU_GUARD_TRIGGER_RATIO=1.2` 或目标线大于等于触发线
+- **WHEN** 配置 `guard.trigger_ratio: 1.2` 或目标线大于等于触发线
 - **THEN** 启动失败并给出非法配置说明
 
 #### Scenario: Guard events are observable in status

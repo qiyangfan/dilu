@@ -771,13 +771,15 @@ impl AgentLoop {
                 crate::usage::UsageSummary::from_token_usage(usage, &metadata, duration_ms)
                     .map(|summary| summary.with_cost(cost))
             });
-            self.event_bus
-                .emit(&crate::events::LifecycleEvent::provider_completed(
-                    &self.provider_id,
+            self.event_bus.emit(
+                &crate::events::LifecycleEvent::provider_completed_with_protocol(
+                    provider.vendor().as_str(),
+                    Some(provider.protocol().as_str()),
                     &self.model,
                     duration_ms,
                     usage_summary,
-                ));
+                ),
+            );
             // 任务预算记账（1.4）：每个模型回合的 token 与轮次都计入同一预算。
             if let Some(budget) = self.task_budget.as_ref() {
                 budget.record_round(response.usage);
@@ -1468,8 +1470,8 @@ mod tests {
         ToolError,
     };
     use crate::{
-        Message, ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError,
-        ProviderErrorKind, ProviderId, Role, ToolCall, ToolDefinition,
+        Message, ModelMetadata, ModelRequest, ModelResponse, ProtocolId, Provider, ProviderError,
+        ProviderErrorKind, Role, ToolCall, ToolDefinition, VendorId,
     };
 
     static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
@@ -1607,8 +1609,13 @@ mod tests {
     }
 
     impl Provider for MockProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiChat
+        fn vendor(&self) -> &VendorId {
+            static VENDOR: std::sync::OnceLock<VendorId> = std::sync::OnceLock::new();
+            VENDOR.get_or_init(|| VendorId::from_static("openai"))
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::OpenAiChat
         }
 
         fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -1926,8 +1933,13 @@ mod tests {
     }
 
     impl Provider for ImageMockProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiChat
+        fn vendor(&self) -> &VendorId {
+            static VENDOR: std::sync::OnceLock<VendorId> = std::sync::OnceLock::new();
+            VENDOR.get_or_init(|| VendorId::from_static("openai"))
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::OpenAiChat
         }
 
         fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -4332,8 +4344,13 @@ mod tests {
     }
 
     impl Provider for FileTouchesProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiChat
+        fn vendor(&self) -> &VendorId {
+            static VENDOR: std::sync::OnceLock<VendorId> = std::sync::OnceLock::new();
+            VENDOR.get_or_init(|| VendorId::from_static("openai"))
+        }
+
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::OpenAiChat
         }
 
         fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {

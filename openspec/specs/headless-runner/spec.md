@@ -7,7 +7,7 @@
 会话持久化），不复制简化运行时；无人值守时 Ask 类审批动作 fail closed
 立即拒绝并留审计；输出提供 text（人读）与 jsonl（版本化事件序列，包含
 run.started/lifecycle/run.completed/run.failed）两种格式；`--session-file`
-覆盖 DILU_SESSION_FILE 以支持并行隔离，会话复用既有 append-only 格式。
+覆盖配置 `session_file` 以支持并行隔离，会话复用既有 append-only 格式。
 
 ## Requirements
 
@@ -92,7 +92,7 @@ Errors before the JSONL event stream starts SHALL be reported to stderr. Any fai
 
 ### Requirement: Session selection reuses the existing append-only journal
 
-The command SHALL accept `--session-file PATH`; when supplied, this value SHALL override `DILU_SESSION_FILE` for that invocation. When omitted, the command SHALL use the existing runtime session path rules. New and existing session files SHALL continue to use the existing versioned append-only session format; the headless command SHALL NOT rewrite prior records or treat its stdout event stream as a session journal.
+The command SHALL accept `--session-file PATH`; when supplied, this value SHALL override config `session_file` for that invocation. When omitted, the command SHALL use the existing runtime session path rules. New and existing session files SHALL continue to use the existing versioned append-only session format; the headless command SHALL NOT rewrite prior records or treat its stdout event stream as a session journal.
 
 #### Scenario: Create a session at an explicit path
 
@@ -164,7 +164,7 @@ The command SHALL accept `--session-file PATH`; when supplied, this value SHALL 
 
 ### Requirement: Headless runs reject unexpected question calls
 
-If a headless run receives an `ask_user_question` call despite the tool being hidden, it SHALL immediately reject it with a typed `interactive_input_unavailable` result including matching error `code`. It SHALL NOT wait, apply `DILU_USER_QUESTION_TIMEOUT_SECS`, or choose a recommended answer even when the configured wait mode is `recommended_after_timeout`.
+If a headless run receives an `ask_user_question` call despite the tool being hidden, it SHALL immediately reject it with a typed `interactive_input_unavailable` result including matching error `code`. It SHALL NOT wait, apply `user_question.timeout_secs`, or choose a recommended answer even when the configured wait mode is `recommended_after_timeout`.
 
 #### Scenario: Reject an unexpected question call
 - **GIVEN** a headless run receives an `ask_user_question` call despite the tool being hidden
@@ -172,6 +172,6 @@ If a headless run receives an `ask_user_question` call despite the tool being hi
 - **THEN** it immediately returns `interactive_input_unavailable` with matching error `code` without opening a prompt, waiting, or selecting a recommendation
 
 #### Scenario: Timed wait configuration does not affect headless runs
-- **GIVEN** a headless run configured with `DILU_USER_QUESTION_WAIT_MODE=recommended_after_timeout` and a valid timeout
+- **GIVEN** a headless run configured with `user_question.wait_mode: recommended_after_timeout` and a valid timeout
 - **WHEN** a stale context invokes `ask_user_question`
 - **THEN** the call fails immediately as `interactive_input_unavailable` without waiting for the timeout or applying recommendations

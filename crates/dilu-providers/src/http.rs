@@ -1,5 +1,4 @@
 use std::io::Read;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use dilu_core::{ProviderError, ProviderErrorKind};
@@ -7,51 +6,9 @@ use serde_json::Value;
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) fn validate_loopback_endpoint(endpoint: &str) -> Result<(), ProviderError> {
-    let invalid_endpoint = || ProviderError::new(ProviderErrorKind::InvalidEndpoint, None);
-    let Some((scheme, remainder)) = endpoint.split_once("://") else {
-        return Err(invalid_endpoint());
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err(invalid_endpoint());
-    }
-
-    let authority = remainder.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return Err(invalid_endpoint());
-    }
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = bracketed.split_once(']') else {
-            return Err(invalid_endpoint());
-        };
-        let port = if suffix.is_empty() {
-            None
-        } else {
-            Some(suffix.strip_prefix(':').ok_or_else(invalid_endpoint)?)
-        };
-        (host, port)
-    } else {
-        let mut parts = authority.split(':');
-        let host = parts.next().unwrap_or_default();
-        let port = parts.next();
-        if parts.next().is_some() {
-            return Err(invalid_endpoint());
-        }
-        (host, port)
-    };
-    if port.is_some_and(|port| port.parse::<u16>().is_err()) {
-        return Err(invalid_endpoint());
-    }
-
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    if loopback {
-        Ok(())
-    } else {
-        Err(invalid_endpoint())
-    }
+pub(crate) fn validate_provider_endpoint(endpoint: &str) -> Result<(), ProviderError> {
+    crate::resolve::validate_url(endpoint, false)
+        .map_err(|_| ProviderError::new(ProviderErrorKind::InvalidEndpoint, None))
 }
 
 pub(crate) struct ProviderHttpClient {

@@ -5,7 +5,7 @@ use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, Plugi
 use dilu_core::tools::{WebSearchError, WebSearchProvider, WebSearchResult};
 use serde_json::{Value, json};
 
-use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
+use crate::http::{ProviderHttpClient, validate_provider_endpoint};
 use crate::util::require_api_key;
 
 pub struct GeminiWebSearchProvider {
@@ -33,7 +33,7 @@ impl GeminiWebSearchProvider {
         model: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         let endpoint = endpoint.into();
-        validate_loopback_endpoint(&endpoint)?;
+        validate_provider_endpoint(&endpoint)?;
         Self::build(endpoint, api_key.into(), model.into())
     }
 

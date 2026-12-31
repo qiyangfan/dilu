@@ -246,10 +246,10 @@ The system SHALL provide a `context_status` tool that reports the total message 
 
 ### Requirement: Context tools respect the enable switch
 
-The four context tools SHALL be registered by default and SHALL be omitted when the `DILU_CONTEXT_TOOLS` environment switch is set to `off`. Without a context control handle the tools SHALL return typed errors instead of panicking.
+The four context tools SHALL be registered by default and SHALL be omitted when config `context_tools` is set to `false`. Without a context control handle the tools SHALL return typed errors instead of panicking.
 
 #### Scenario: Switch off removes the tools
-- **WHEN** the runtime starts with `DILU_CONTEXT_TOOLS=off`
+- **WHEN** the runtime starts with config `context_tools: false`
 - **THEN** none of the four context tools appears in the tool list
 
 #### Scenario: Missing handle degrades to a typed error

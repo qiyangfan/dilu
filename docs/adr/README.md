@@ -30,8 +30,10 @@
 | [0026](0026-provider-ureq3-native-tls.md) | provider 使用 ureq 3.6.0 与 native-tls-no-default 系统证书校验 | 已接受（2026-12-27，补记 98dcb20 已落地翻转） |
 | [0027](0027-plugin-permission-metadata.md) | 插件权限声明面降级为声明性元数据，授权锚定动作面 | 已接受（2026-12-27，推翻 ADR-0016 决策 4 接线方向） |
 | [0028](0028-user-question-channel-unattended-policy.md) | 问答面与审批授权面分离、无人值守不代答、交互提问默认无限等待 | 已接受（2026-12-29） |
+| [0029](0029-project-context-excluded-from-trust.md) | 项目指令与技能不进入内容哈希信任闸；hooks 保留独立哈希信任 | 已接受（2026-12-30） |
 | [0030](0030-image-input.md) | 图片输入走直接附件：内联会话版本 2、显式模型能力、四协议内容块、后台剪贴板读取 | 已接受（2026-12-30） |
 | [0031](0031-json-config-vendor-protocol.md) | 运行配置改为 JSON 文件，拆开供应商与协议，移除普通 DILU_* 配置环境变量 | 已接受（2026-12-30） |
+| [0032](0032-full-provider-support.md) | 供应商字符串身份、多协议预设、显式远程 HTTPS 端点与 Bedrock Converse/SigV4 | 已接受（2026-12-31，部分取代 ADR-0031 固定枚举与仅回环条款） |
 
 约定：
 

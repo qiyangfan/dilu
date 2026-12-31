@@ -1,13 +1,39 @@
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
-use dilu_core::{ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId};
+use std::collections::BTreeMap;
 
-use crate::http::validate_loopback_endpoint;
+use dilu_core::{
+    ModelMetadata, ModelRequest, ModelResponse, ProtocolId, Provider, ProviderError, VendorId,
+};
+
+use crate::auth::ProviderAuth;
+use crate::http::validate_provider_endpoint;
 use crate::openai_compat::{OpenAiCompatClient, OpenAiCompatConfig};
 use crate::util::require_api_key;
 
-pub struct OpenAiChatProvider(OpenAiCompatClient);
+pub struct OpenAiChatProvider {
+    inner: OpenAiCompatClient,
+    vendor: VendorId,
+}
 
-pub struct OpenAiCompatibleProvider(OpenAiCompatClient);
+pub struct OpenAiCompatibleProvider {
+    inner: OpenAiCompatClient,
+    vendor: VendorId,
+}
+
+impl OpenAiChatProvider {
+    pub(crate) fn build_configured(
+        endpoint: String,
+        auth: ProviderAuth,
+        headers: BTreeMap<String, String>,
+        config: OpenAiCompatConfig,
+        vendor: VendorId,
+    ) -> Result<Self, ProviderError> {
+        Ok(Self {
+            inner: OpenAiCompatClient::new_configured(endpoint, auth, headers, config)?,
+            vendor,
+        })
+    }
+}
 
 impl OpenAiChatProvider {
     pub fn new(api_key: impl Into<String>) -> Result<Self, ProviderError> {
@@ -19,35 +45,40 @@ impl OpenAiChatProvider {
         api_key: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         let endpoint = endpoint.into();
-        validate_loopback_endpoint(&endpoint)?;
+        validate_provider_endpoint(&endpoint)?;
         Self::build(&endpoint, api_key.into())
     }
 
     fn build(endpoint: &str, api_key: String) -> Result<Self, ProviderError> {
         let api_key = require_api_key(api_key)?;
-        Ok(Self(OpenAiCompatClient::new(
+        Self::build_configured(
             endpoint.to_owned(),
-            Some(api_key),
+            ProviderAuth::bearer(api_key),
+            BTreeMap::new(),
             OpenAiCompatConfig::OPENAI,
-        )?))
+            VendorId::from_static("openai"),
+        )
     }
 }
 
 impl OpenAiCompatibleProvider {
     pub fn new(base_url: impl AsRef<str>, api_key: Option<&str>) -> Result<Self, ProviderError> {
         let base_url = base_url.as_ref().trim_end_matches('/');
-        validate_loopback_endpoint(base_url)?;
+        validate_provider_endpoint(base_url)?;
         let api_key = api_key
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        Ok(Self(OpenAiCompatClient::new(
-            format!("{base_url}/chat/completions"),
-            api_key,
-            // 本地/网关场景走旧口径档位（P2）：该 provider 正是为不认
-            // OpenAI 新口径的端点存在的，差异配置必须覆盖它。
-            OpenAiCompatConfig::COMPAT,
-        )?))
+        Ok(Self {
+            inner: OpenAiCompatClient::new(
+                format!("{base_url}/chat/completions"),
+                api_key,
+                // 本地/网关场景走旧口径档位（P2）：该 provider 正是为不认
+                // OpenAI 新口径的端点存在的，差异配置必须覆盖它。
+                OpenAiCompatConfig::COMPAT,
+            )?,
+            vendor: VendorId::from_static("custom"),
+        })
     }
 }
 
@@ -78,16 +109,20 @@ impl NativePlugin for OpenAiCompatibleProvider {
 }
 
 impl Provider for OpenAiChatProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::OpenAiChat
+    fn vendor(&self) -> &VendorId {
+        &self.vendor
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::OpenAiChat
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
-        self.0.complete(request)
+        self.inner.complete(request)
     }
 
     fn metadata(&self, model: &str) -> ModelMetadata {
-        crate::catalog::metadata(self.id(), model)
+        crate::catalog::metadata(self.vendor(), model)
     }
 
     fn cost_summary(
@@ -96,21 +131,25 @@ impl Provider for OpenAiChatProvider {
         usage: Option<&dilu_core::usage::UsageRecord>,
         conditions: &dilu_core::usage::BillingConditions,
     ) -> Option<dilu_core::usage::CostSummary> {
-        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
+        crate::pricing::estimate_cost(self.vendor(), model, usage, conditions)
     }
 }
 
 impl Provider for OpenAiCompatibleProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::OpenAiCompatible
+    fn vendor(&self) -> &VendorId {
+        &self.vendor
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::OpenAiChat
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
-        self.0.complete(request)
+        self.inner.complete(request)
     }
 
     fn metadata(&self, model: &str) -> ModelMetadata {
-        crate::catalog::metadata(self.id(), model)
+        crate::catalog::metadata(self.vendor(), model)
     }
 
     fn cost_summary(
@@ -119,6 +158,6 @@ impl Provider for OpenAiCompatibleProvider {
         usage: Option<&dilu_core::usage::UsageRecord>,
         conditions: &dilu_core::usage::BillingConditions,
     ) -> Option<dilu_core::usage::CostSummary> {
-        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
+        crate::pricing::estimate_cost(self.vendor(), model, usage, conditions)
     }
 }

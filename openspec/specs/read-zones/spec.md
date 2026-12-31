@@ -5,7 +5,7 @@
 通用读路径（read_file / search_files）的读禁区策略：保留区 `.dilu/**` 与
 凭据形态路径默认拒读，项目可用 `.dilu/read-policy.json` 追加禁区（只增不减），
 策略损坏即全拒（fail closed）。填补「写管得严、读基本不管」的行业失守点，
-保证记忆、审计、信任基线等机制数据不被通用读绕过各自的专用守护。
+保证记忆、审计、hooks 配置与锁等机制数据不被通用读绕过各自的专用守护。
 
 ## Requirements
 
@@ -19,7 +19,7 @@ bypassed by generic reads.
 
 #### Scenario: Reading a reserved-zone file is denied
 
-- **WHEN** `read_file` is called with `.dilu/trust.json`
+- **WHEN** `read_file` is called with `.dilu/hooks.lock`
 - **THEN** the read is denied with a deterministic error naming the read policy
 - **AND** a `read_policy_denial` audit record is written through the existing
   `authorization_decision` event kind with decision `denied` and source
@@ -27,7 +27,7 @@ bypassed by generic reads.
 
 #### Scenario: Disguised paths cannot reach the reserved zone
 
-- **WHEN** `read_file` is called with `./.dilu/trust.json` or `a/../.dilu/trust.json`
+- **WHEN** `read_file` is called with `./.dilu/hooks.lock` or `a/../.dilu/hooks.lock`
 - **THEN** the path is normalized before matching and the read is denied
   identically to the direct form
 

@@ -20,7 +20,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("provider={:?}", config.provider_id());
+    println!("provider={}", config.provider_vendor());
     // 无头专用入口（headless-runner）：执行类动作 fail-closed 立即拒绝，
     // 不经交互审批网关（ad15d62 收敛遗留回补：旧例走 respond 交互路径）。
     match backend

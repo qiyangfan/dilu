@@ -5,7 +5,6 @@
 pub mod approval_gate;
 pub mod clipboard_image;
 pub mod config;
-pub mod instructions_compat;
 pub mod pair_rollback;
 pub mod question_gate;
 pub mod runtime;

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-LSP 适配器缝：opt-in 默认关闭（DILU_LSP_SERVER 单变量），独立进程、硬超时 5 秒、崩溃自动降级 AST 层；符号查询带 source 标注透明降级，环境减法不透传密钥（ADR-0014）。
+LSP 适配器缝：opt-in 默认关闭（配置 `lsp_server`），独立进程、硬超时 5 秒、崩溃自动降级 AST 层；符号查询带 source 标注透明降级，环境减法不透传密钥（ADR-0014）。
 
 ## Requirements
 

@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 
 use dilu_core::plugins::{NativePlugin, PluginCapability, PluginDescriptor, PluginPermission};
 use dilu_core::{
-    ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId, Role,
-    TokenUsage, ToolCall, base64_encode_image,
+    ModelMetadata, ModelRequest, ModelResponse, ProtocolId, Provider, ProviderError, Role,
+    TokenUsage, ToolCall, VendorId, base64_encode_image,
 };
 use serde_json::{Value, json};
 
-use crate::http::{ProviderHttpClient, validate_loopback_endpoint};
+use crate::auth::{ProviderAuth, post_json_authenticated};
+use crate::http::{ProviderHttpClient, validate_provider_endpoint};
 use crate::util::{
     invalid_response, is_empty_assistant, optional_u64, parse_named_usage, require_api_key,
     required_string, validate_usage,
@@ -29,7 +30,9 @@ fn next_call_id() -> String {
 pub struct GeminiProvider {
     client: ProviderHttpClient,
     base_url: String,
-    api_key: String,
+    auth: ProviderAuth,
+    headers: BTreeMap<String, String>,
+    vendor: VendorId,
 }
 
 impl GeminiProvider {
@@ -45,16 +48,32 @@ impl GeminiProvider {
         api_key: impl Into<String>,
     ) -> Result<Self, ProviderError> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
-        validate_loopback_endpoint(&base_url)?;
+        validate_provider_endpoint(&base_url)?;
         Self::build(base_url, api_key.into())
     }
 
     fn build(base_url: String, api_key: String) -> Result<Self, ProviderError> {
         let api_key = require_api_key(api_key)?;
+        Self::build_configured(
+            base_url,
+            ProviderAuth::x_goog_api_key(api_key),
+            BTreeMap::new(),
+            VendorId::from_static("google"),
+        )
+    }
+
+    pub(crate) fn build_configured(
+        base_url: String,
+        auth: ProviderAuth,
+        headers: BTreeMap<String, String>,
+        vendor: VendorId,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: ProviderHttpClient::new()?,
-            base_url,
-            api_key,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            auth,
+            headers,
+            vendor,
         })
     }
 }
@@ -73,8 +92,16 @@ impl NativePlugin for GeminiProvider {
 }
 
 impl Provider for GeminiProvider {
-    fn id(&self) -> ProviderId {
-        ProviderId::Gemini
+    fn vendor(&self) -> &VendorId {
+        &self.vendor
+    }
+
+    fn protocol(&self) -> ProtocolId {
+        ProtocolId::Gemini
+    }
+
+    fn default_model(&self) -> Option<&'static str> {
+        Some("gemini-3.5-flash-lite")
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
@@ -177,19 +204,23 @@ impl Provider for GeminiProvider {
             body["generationConfig"] = Value::Object(generation_config);
         }
 
-        let endpoint = format!(
-            "{}/models/{}:generateContent",
-            self.base_url,
-            percent_encode(&request.model),
-        );
+        let endpoint = if self.base_url.contains("{model}") {
+            self.base_url
+                .replace("{model}", &percent_encode(&request.model))
+        } else {
+            format!(
+                "{}/models/{}:generateContent",
+                self.base_url,
+                percent_encode(&request.model),
+            )
+        };
         let response =
-            self.client
-                .post_json(&endpoint, &[("x-goog-api-key", &self.api_key)], &body)?;
+            post_json_authenticated(&self.client, &endpoint, &self.auth, &self.headers, &body)?;
         parse_response(response)
     }
 
     fn metadata(&self, model: &str) -> ModelMetadata {
-        crate::catalog::metadata(self.id(), model)
+        crate::catalog::metadata(self.vendor(), model)
     }
 
     fn cost_summary(
@@ -198,7 +229,7 @@ impl Provider for GeminiProvider {
         usage: Option<&dilu_core::usage::UsageRecord>,
         conditions: &dilu_core::usage::BillingConditions,
     ) -> Option<dilu_core::usage::CostSummary> {
-        crate::pricing::estimate_cost(self.id(), model, usage, conditions)
+        crate::pricing::estimate_cost(self.vendor(), model, usage, conditions)
     }
 }
 

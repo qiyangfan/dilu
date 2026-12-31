@@ -17,7 +17,7 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 
 /// 收集仓库内逐目录项目指令，根优先、越深越后，段间双换行。
 ///
-/// `compat_env` 传 `DILU_COMPAT_CLAUDE` 的值（`Some("1")` 开启 `.claude` 回退）。
+/// `compat_env` 为配置 `compat_claude` 的布尔值（`true` 开启 `.claude` 回退）。
 /// 仓库边界 = 向上最近的含 `.git` 的祖先；找不到则以 workspace 为界。
 pub fn collect_project_instructions(
     workspace: &Path,

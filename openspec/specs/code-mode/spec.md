@@ -58,15 +58,15 @@ Every code-mode task SHALL enforce four limits by default: memory cap, stack cap
 
 ### Requirement: 默认开启、显式关闭
 
-Code mode SHALL be enabled by default; `DILU_CODE_MODE=off` SHALL disable it. When disabled, the model tool surface SHALL revert to full per-tool definitions and the `code_mode` tool SHALL NOT be registered.
+Code mode SHALL be enabled by default; config `code_mode: false` SHALL disable it. When disabled, the model tool surface SHALL revert to full per-tool definitions and the `code_mode` tool SHALL NOT be registered.
 
-- 场景：默认环境变量下 build_registry 含 code_mode 工具。
-- 场景：`DILU_CODE_MODE=off` 时 build_registry 不含 code_mode，
+- 场景：默认配置下 build_registry 含 code_mode 工具。
+- 场景：配置 `code_mode: false` 时 build_registry 不含 code_mode，
   且所有工具以完整定义直接暴露。
 
 #### Scenario: off 关闭沙箱入口
 
-- **WHEN** DILU_CODE_MODE=off
+- **WHEN** 配置 `code_mode: false`
 - **THEN** 注册表无 code_mode 工具，模型工具面为逐条全量定义
 
 ### Requirement: tool_search 渐进披露

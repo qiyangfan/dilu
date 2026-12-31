@@ -929,8 +929,12 @@ mod tests {
             }
         }
         impl crate::Provider for StubProvider {
-            fn id(&self) -> crate::ProviderId {
-                crate::ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(
                 &self,
@@ -1231,7 +1235,6 @@ mod tests {
         use crate::plugins::{PluginRegistry, PluginRegistryError};
         use crate::{
             ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-            ProviderId,
         };
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
@@ -1248,8 +1251,13 @@ mod tests {
             }
         }
         impl Provider for ScriptedProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 self.0
@@ -1355,9 +1363,7 @@ mod tests {
     #[test]
     fn background_delegate_inherits_interceptor_and_blocks_denied_tool() {
         use crate::approval::ApprovalDecision;
-        use crate::{
-            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId,
-        };
+        use crate::{ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError};
         use std::sync::Arc as StdArc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1374,8 +1380,13 @@ mod tests {
             }
         }
         impl Provider for DenyWebSearch {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 Ok(ModelResponse {
@@ -1515,8 +1526,7 @@ mod tests {
     #[test]
     fn background_delegate_propagates_sandbox_to_child_tool() {
         use crate::{
-            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId,
-            ToolCall,
+            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ToolCall,
         };
         use std::sync::Arc as StdArc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1534,8 +1544,13 @@ mod tests {
             }
         }
         impl Provider for ScriptProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 let call = self.0.fetch_add(1, Ordering::SeqCst);
@@ -1664,7 +1679,7 @@ mod tests {
     fn end_to_end_delegate_round_trip_returns_subagent_summary() {
         use crate::{
             ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-            ProviderId, Role, ToolCall,
+            Role, ToolCall,
         };
         use std::collections::VecDeque;
         use std::sync::atomic::Ordering;
@@ -1683,8 +1698,13 @@ mod tests {
             }
         }
         impl Provider for ScriptProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 self.0
@@ -1883,7 +1903,7 @@ mod tests {
     fn subagent_tool_decision_lands_in_inherited_audit_stream() {
         use crate::{
             ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-            ProviderId, ToolCall,
+            ToolCall,
         };
         use std::collections::VecDeque;
         use std::sync::atomic::Ordering;
@@ -1902,8 +1922,13 @@ mod tests {
             }
         }
         impl Provider for ScriptProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 self.0
@@ -2068,8 +2093,7 @@ mod tests {
     #[test]
     fn subagent_inner_delegate_via_agent_loop_is_rejected() {
         use crate::{
-            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderId, Role,
-            ToolCall,
+            ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, Role, ToolCall,
         };
         use std::sync::Arc as StdArc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2092,8 +2116,13 @@ mod tests {
             }
         }
         impl Provider for DepthProbeProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, _request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -2265,7 +2294,7 @@ mod tests {
     fn profiled_end_to_end_keeps_parent_tree_clean_and_labels_role() {
         use crate::{
             ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-            ProviderId, Role, ToolCall,
+            Role, ToolCall,
         };
         use std::collections::VecDeque;
         use std::sync::atomic::Ordering;
@@ -2290,8 +2319,13 @@ mod tests {
             }
         }
         impl Provider for ScriptProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 let mut state = self
@@ -2541,7 +2575,7 @@ mod tests {
         use crate::tools::WriteFileTool;
         use crate::{
             ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-            ProviderId, Role, ToolCall,
+            Role, ToolCall,
         };
         use std::collections::VecDeque;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
@@ -2564,8 +2598,13 @@ mod tests {
             }
         }
         impl Provider for ScriptProvider {
-            fn id(&self) -> ProviderId {
-                ProviderId::OpenAiChat
+            fn vendor(&self) -> &crate::VendorId {
+                static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+                VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+            }
+
+            fn protocol(&self) -> crate::ProtocolId {
+                crate::ProtocolId::OpenAiChat
             }
             fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
                 let mut state = self
@@ -2754,7 +2793,6 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
     use crate::tools::ApplicationAuthorizer;
     use crate::{
         ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-        ProviderId,
     };
     use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
@@ -2771,8 +2809,13 @@ fn background_delegate_inherits_full_seam_set() -> Result<(), Box<dyn std::error
         }
     }
     impl Provider for ScriptedProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiChat
+        fn vendor(&self) -> &crate::VendorId {
+            static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+            VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+        }
+
+        fn protocol(&self) -> crate::ProtocolId {
+            crate::ProtocolId::OpenAiChat
         }
         fn complete(&self, _: &ModelRequest) -> Result<ModelResponse, ProviderError> {
             self.0
@@ -2939,7 +2982,7 @@ fn subagent_does_not_inherit_question_gateway() {
     };
     use crate::{
         ModelMetadata, ModelRequest, ModelResponse, Provider, ProviderError, ProviderErrorKind,
-        ProviderId, ToolCall,
+        ToolCall,
     };
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2961,8 +3004,13 @@ fn subagent_does_not_inherit_question_gateway() {
         }
     }
     impl Provider for ScriptProvider {
-        fn id(&self) -> ProviderId {
-            ProviderId::OpenAiChat
+        fn vendor(&self) -> &crate::VendorId {
+            static VENDOR: std::sync::OnceLock<crate::VendorId> = std::sync::OnceLock::new();
+            VENDOR.get_or_init(|| crate::VendorId::from_static("openai"))
+        }
+
+        fn protocol(&self) -> crate::ProtocolId {
+            crate::ProtocolId::OpenAiChat
         }
         fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, ProviderError> {
             self.requests

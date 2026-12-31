@@ -10,6 +10,9 @@ use dilu_core::{
 };
 use serde_json::{Value, json};
 
+use std::collections::BTreeMap;
+
+use crate::auth::{ProviderAuth, post_json_authenticated};
 use crate::http::ProviderHttpClient;
 use crate::util::{
     invalid_response, is_empty_assistant, nested_optional_u64, optional_reported_cost_microusd,
@@ -46,8 +49,8 @@ impl OpenAiCompatConfig {
 pub(crate) struct OpenAiCompatClient {
     client: ProviderHttpClient,
     endpoint: String,
-    /// None 表示匿名请求（本地兼容端点允许无 key）。
-    api_key: Option<String>,
+    auth: ProviderAuth,
+    headers: BTreeMap<String, String>,
     max_tokens_field: &'static str,
     usage_cache_fallback: bool,
 }
@@ -58,10 +61,21 @@ impl OpenAiCompatClient {
         api_key: Option<String>,
         config: OpenAiCompatConfig,
     ) -> Result<Self, ProviderError> {
+        let auth = api_key.map_or(ProviderAuth::None, ProviderAuth::bearer);
+        Self::new_configured(endpoint, auth, BTreeMap::new(), config)
+    }
+
+    pub(crate) fn new_configured(
+        endpoint: String,
+        auth: ProviderAuth,
+        headers: BTreeMap<String, String>,
+        config: OpenAiCompatConfig,
+    ) -> Result<Self, ProviderError> {
         Ok(Self {
             client: ProviderHttpClient::new()?,
             endpoint,
-            api_key,
+            auth,
+            headers,
             max_tokens_field: config.max_tokens_field,
             usage_cache_fallback: config.usage_cache_fallback,
         })
@@ -97,16 +111,13 @@ impl OpenAiCompatClient {
             body["temperature"] = json!(temperature);
         }
 
-        let headers = self
-            .api_key
-            .as_deref()
-            .map(|key| vec![("Authorization", format!("Bearer {key}"))])
-            .unwrap_or_default();
-        let headers: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        let response = self.client.post_json(&self.endpoint, &headers, &body)?;
+        let response = post_json_authenticated(
+            &self.client,
+            &self.endpoint,
+            &self.auth,
+            &self.headers,
+            &body,
+        )?;
         parse_chat_response(response, self.usage_cache_fallback)
     }
 }
