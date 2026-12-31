@@ -54,7 +54,7 @@ jobs:
       - name: 关闭 AppArmor 非特权 userns 限制（沙箱 namespace 测试需要）
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: 安装 openspec（spec-check 门禁工具）
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
       - name: 安装 openspec CLI
